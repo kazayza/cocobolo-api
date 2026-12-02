@@ -601,24 +601,33 @@ async function checkDeliveryReminders() {
             ? `لديك ${overdue} فاتورة متأخرة عن موعد التسليم`
             : `لديك ${today} فاتورة موعد تسليمها اليوم`;
 
-        // حفظ في الجدول (ليظهر في شاشة الإشعارات)
-        await pool.request()
+        // حفظ في الجدول (ليظهر في شاشة الإشعارات) — نلتقط رقم الصف الجديد
+        // لتمريره في بيانات الدفعة، فيربط التطبيق الدفعة بصفّها ولا يعرض
+        // الحدث مرتين (دفعة + إشعار محلي من الاستطلاع).
+        const insertRes = await pool.request()
           .input('title', sql.NVarChar(200), title)
           .input('msg', sql.NVarChar(sql.MAX), message)
           .input('username', sql.NVarChar(100), username)
           .query(`
             INSERT INTO Notifications (Title, Message, RecipientUser, CreatedBy, FormName, RelatedTable, IsRead, CreatedAt)
+            OUTPUT INSERTED.NotificationID
             VALUES (@title, @msg, @username, 'System', 'frmInvoiceDeliveryStatus', 'Delivery', 0, GETDATE())
           `);
+        const newNotificationId = insertRes.recordset[0]?.NotificationID ?? null;
 
-        // FCM فوري
+        // FCM فوري — ببيانات canonical تحمل notificationId دائمًا كبقية المسارات
         if (isFirebaseReady()) {
           const token = await notificationsQueries.getFcmToken(username);
           if (token) {
-            await sendPushNotification(token, title, message, {
-              formName: 'frmInvoiceDeliveryStatus',
-              filter: overdue > 0 ? 'overdue' : 'today',
-            });
+            await sendPushNotification(token, title, message,
+              notificationsQueries.canonicalPushData(
+                {
+                  formName: 'frmInvoiceDeliveryStatus',
+                  relatedTable: 'Delivery',
+                  relatedId: null,
+                },
+                newNotificationId,
+              ));
           }
         }
       } catch (e) {

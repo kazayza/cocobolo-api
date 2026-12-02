@@ -1,0 +1,87 @@
+diff --git a/modules/notifications/notification.scheduler.js b/modules/notifications/notification.scheduler.js
+index 764cbe4..f1adda3 100644
+--- a/modules/notifications/notification.scheduler.js
++++ b/modules/notifications/notification.scheduler.js
+@@ -601,24 +601,33 @@ async function checkDeliveryReminders() {
+             ? `لديك ${overdue} فاتورة متأخرة عن موعد التسليم`
+             : `لديك ${today} فاتورة موعد تسليمها اليوم`;
+ 
+-        // حفظ في الجدول (ليظهر في شاشة الإشعارات)
+-        await pool.request()
++        // حفظ في الجدول (ليظهر في شاشة الإشعارات) — نلتقط رقم الصف الجديد
++        // لتمريره في بيانات الدفعة، فيربط التطبيق الدفعة بصفّها ولا يعرض
++        // الحدث مرتين (دفعة + إشعار محلي من الاستطلاع).
++        const insertRes = await pool.request()
+           .input('title', sql.NVarChar(200), title)
+           .input('msg', sql.NVarChar(sql.MAX), message)
+           .input('username', sql.NVarChar(100), username)
+           .query(`
+             INSERT INTO Notifications (Title, Message, RecipientUser, CreatedBy, FormName, RelatedTable, IsRead, CreatedAt)
++            OUTPUT INSERTED.NotificationID
+             VALUES (@title, @msg, @username, 'System', 'frmInvoiceDeliveryStatus', 'Delivery', 0, GETDATE())
+           `);
++        const newNotificationId = insertRes.recordset[0]?.NotificationID ?? null;
+ 
+-        // FCM فوري
++        // FCM فوري — ببيانات canonical تحمل notificationId دائمًا كبقية المسارات
+         if (isFirebaseReady()) {
+           const token = await notificationsQueries.getFcmToken(username);
+           if (token) {
+-            await sendPushNotification(token, title, message, {
+-              formName: 'frmInvoiceDeliveryStatus',
+-              filter: overdue > 0 ? 'overdue' : 'today',
+-            });
++            await sendPushNotification(token, title, message,
++              notificationsQueries.canonicalPushData(
++                {
++                  formName: 'frmInvoiceDeliveryStatus',
++                  relatedTable: 'Delivery',
++                  relatedId: null,
++                },
++                newNotificationId,
++              ));
+           }
+         }
+       } catch (e) {
+diff --git a/modules/notifications/notifications-push-data.test.js b/modules/notifications/notifications-push-data.test.js
+new file mode 100644
+index 0000000..14bffa6
+--- /dev/null
++++ b/modules/notifications/notifications-push-data.test.js
+@@ -0,0 +1,36 @@
++// اختبارات منطق لبيانات دفعات الإشعارات — بلا قاعدة بيانات ولا Firebase حي.
++// الهدف: ضمان أن كل دفعة (ومنها تذكيرات التسليم من المجدول) تحمل
++// notificationId دائمًا حتى يربط التطبيق الدفعة بصفّها ولا يعرض الحدث مرتين.
++// التشغيل: node --test modules/notifications/notifications-push-data.test.js
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++const { canonicalPushData } = require('./notifications.queries');
++
++test('canonicalPushData: يحمل notificationId كنص مع routeVersion', () => {
++  const data = canonicalPushData(
++    { formName: 'frmInvoiceDeliveryStatus', relatedTable: 'Delivery', relatedId: null },
++    123,
++  );
++  assert.equal(data.notificationId, '123');
++  assert.equal(data.routeVersion, '2');
++  assert.equal(data.formName, 'frmInvoiceDeliveryStatus');
++  assert.equal(data.relatedTable, 'Delivery');
++  assert.equal(data.relatedId, '');
++  assert.equal(data.entityType, 'Delivery');
++});
++
++test('canonicalPushData: relatedId رقمي يتحول لنص', () => {
++  const data = canonicalPushData(
++    { formName: 'sales-delivery-status', relatedTable: 'Transactions', relatedId: 77 },
++    555,
++  );
++  assert.equal(data.notificationId, '555');
++  assert.equal(data.relatedId, '77');
++});
++
++test('canonicalPushData: بلا رقم إشعار يبقى الحقل موجودًا وفارغًا (لا يختفي)', () => {
++  const data = canonicalPushData({ formName: 'broadcast' }, null);
++  assert.ok('notificationId' in data);
++  assert.equal(data.notificationId, '');
++});
