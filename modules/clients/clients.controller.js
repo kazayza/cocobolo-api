@@ -86,12 +86,9 @@ async function create(req, res) {
       return errorResponse(res, 'اسم العميل مطلوب', 400);
     }
 
-    // التحقق من تكرار الاسم
-    const exists = await clientsQueries.checkClientNameExists(partyName);
-    if (exists) {
-      return res.json({ success: false, message: 'اسم العميل موجود مسبقاً' });
-    }
-
+    // تحققات بلازور (صيغة الهاتف + رفض التكرار المتقاطع + الاسم والهاتف)
+    // تُفرض داخل طبقة الاستعلامات عند الحفظ نفسه (PartyService.SavePartyAsync)
+    // فتصل رسائلها هنا وترجع برمزها — لا قاعدة «الاسم وحده» في بلازور.
     // إضافة العميل — المنشئ هو مستخدم التوكن (أي createdBy في الجسم يُتجاهل)
     const partyId = await clientsQueries.createClient({ ...req.body, createdBy: req.auth?.username || req.body.createdBy });
 
@@ -102,6 +99,7 @@ async function create(req, res) {
     });
   } catch (err) {
     console.error('خطأ في إضافة العميل:', err);
+    if (err.statusCode) return errorResponse(res, err.message, err.statusCode);
     return errorResponse(res, 'فشل إضافة العميل', 500, err.message);
   }
 }
@@ -117,12 +115,8 @@ async function update(req, res) {
       return errorResponse(res, 'اسم العميل مطلوب', 400);
     }
 
-    // التحقق من تكرار الاسم (مع استثناء العميل الحالي)
-    const exists = await clientsQueries.checkClientNameExists(partyName, id);
-    if (exists) {
-      return res.json({ success: false, message: 'اسم العميل موجود مسبقاً' });
-    }
-
+    // تحققات بلازور عند التعديل (صيغة الهاتف + رفض التكرار المتقاطع مع
+    // استثناء العميل نفسه) تُفرض داخل طبقة الاستعلامات عند الحفظ.
     // تعديل العميل — آخر معدِّل هو مستخدم التوكن (LastUpdatedBy في بلازور)
     await clientsQueries.updateClient(id, { ...req.body, updatedBy: req.auth?.username || req.body.updatedBy });
 
@@ -132,6 +126,7 @@ async function update(req, res) {
     });
   } catch (err) {
     console.error('خطأ في تعديل العميل:', err);
+    if (err.statusCode) return errorResponse(res, err.message, err.statusCode);
     return errorResponse(res, 'فشل تعديل العميل', 500, err.message);
   }
 }

@@ -57,7 +57,7 @@ function normalizeSqlTime(value) {
 // جلب كل المهام (شامل التعديلات الجديدة)
 async function getAllTasks(filters = {}) {
   const pool = await connectDB();
-  const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId } = filters;
+  const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId, accessFrom } = filters;
 
   let query = `
     SELECT 
@@ -114,6 +114,16 @@ async function getAllTasks(filters = {}) {
   else if (assignedTo) {
     query += ` AND t.AssignedTo = @assignedTo`;
     request.input('assignedTo', sql.Int, assignedTo);
+  }
+
+  // CRM-03: القطع الزمني من الجلسة — مرآة TaskService.GetTasksAsync
+  // (TaskService.cs:34-35: t.CreatedAt >= crmAccess على قائمة المهام).
+  if (accessFrom) {
+    const af = new Date(accessFrom);
+    if (!Number.isNaN(af.getTime())) {
+      query += ` AND t.CreatedAt >= @accessFrom`;
+      request.input('accessFrom', sql.DateTime, af);
+    }
   }
 
   // باقي الفلاتر العادية

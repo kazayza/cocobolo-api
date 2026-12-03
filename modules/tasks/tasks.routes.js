@@ -1,9 +1,17 @@
 const express = require('express');
 const router = express.Router();
 const tasksController = require('./tasks.controller');
-const { authenticate } = require('../../core/auth.middleware');
+const { authenticate, requirePolicy } = require('../../core/auth.middleware');
+const policy = require('../../shared/authorization.policy');
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
 router.use(authenticate);
+
+// CRM-11(أ): بوابة وحدة مهام المتابعة frmDailyTasks:View على مسارات مهام
+// CRM (بلا مطالبات كتابة منفصلة في بلازور). التكليفات العامة وإشاراتي
+// محروسة أصلًا بحرّاسها الخاصة من التوكن داخل المتحكم/الاستعلامات فلا
+// تُقفل هنا حتى لا تُضيَّق عن بلازور.
+const canViewTasks = requirePolicy(policy.crm.tasks.canView);
+const canMutateTasks = requirePolicy(policy.crm.tasks.canMutate);
 
 // ===================================
 // Tasks Routes
@@ -13,7 +21,7 @@ router.use(authenticate);
 
 // ملخص المهام
 // GET /api/tasks/summary?assignedTo=xxx
-router.get('/summary', tasksController.getSummary);
+router.get('/summary', canViewTasks, tasksController.getSummary);
 
 // عدّاد إشاراتي (@) لشريط «مهامي» — الهوية من التوكن فقط
 // GET /api/tasks/my-mentions-count
@@ -25,11 +33,11 @@ router.get('/my-mentions', tasksController.getMyMentions);
 
 // مهام اليوم
 // GET /api/tasks/today?assignedTo=xxx
-router.get('/today', tasksController.getToday);
+router.get('/today', canViewTasks, tasksController.getToday);
 
 // المهام المتأخرة
 // GET /api/tasks/overdue?assignedTo=xxx
-router.get('/overdue', tasksController.getOverdue);
+router.get('/overdue', canViewTasks, tasksController.getOverdue);
 
 // التكليفات العامة - مطابقة بلازور GeneralTasks
 router.get('/general', tasksController.getGeneral);
@@ -37,15 +45,15 @@ router.post('/general', tasksController.createGeneral);
 
 // جلب كل المهام
 // GET /api/tasks?assignedTo=xxx&status=xxx&priority=xxx&startDate=xxx&endDate=xxx
-router.get('/', tasksController.getAll);
+router.get('/', canViewTasks, tasksController.getAll);
 
 // إنشاء مهمة جديدة
 // POST /api/tasks
-router.post('/', tasksController.create);
+router.post('/', canMutateTasks, tasksController.create);
 
 // جلب مهمة بالـ ID
 // GET /api/tasks/:id
-router.get('/:id', tasksController.getById);
+router.get('/:id', canViewTasks, tasksController.getById);
 
 // تعديل مهمة
 // PUT /api/tasks/:id
@@ -53,11 +61,11 @@ router.put('/:id', tasksController.update);
 
 // تحديث حالة المهمة
 // PUT /api/tasks/:id/status
-router.put('/:id/status', tasksController.updateStatus);
+router.put('/:id/status', canMutateTasks, tasksController.updateStatus);
 
 // حذف مهمة
 // DELETE /api/tasks/:id
-router.delete('/:id', tasksController.remove);
+router.delete('/:id', canMutateTasks, tasksController.remove);
 
 router.post('/:id/start', tasksController.startTask);
 router.post('/:id/complete', tasksController.completeTask);

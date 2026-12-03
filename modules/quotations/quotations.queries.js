@@ -613,6 +613,13 @@ async function saveQuotation(id, data, auth) {
       if (!oldHeader) throw Object.assign(new Error('عرض السعر غير موجود'), { statusCode: 404 });
       if (oldHeader.InvoiceID != null) throw Object.assign(new Error('لا يمكن تعديل عرض تم تحويله لفاتورة'), { statusCode: 400 });
 
+      // ⭐ QTN-11: حالة العرض لا تُؤخذ من جسم طلب التحديث إطلاقًا — تبقى
+      // الحالة المخزّنة كما هي، وتغييرها يكون فقط عبر مسارات الانتقال
+      // المحكومة بمصفوفة AllowedTransitions (QuotationService.cs:38-46)
+      // أو إبطال القبول المالي أدناه (يفرض Draft). تجاهلٌ لا رفض: نموذج
+      // التطبيق يردّد الحالة الحالية في جسم الحفظ كما هي.
+      status = STATUSES.has(String(oldHeader.Status || '')) ? String(oldHeader.Status) : 'Draft';
+
       // ⭐ بصمة مالية — مرآة QuotationService.cs UpdateQuotationAsync
       // (:1113-1137): على عرض «مقبول» أي اختلاف في بصمة البنود
       // (ProductId, Quantity, UnitPrice مقربًا لمنزلتين, SelectedAlternativeId ?? 0,
@@ -843,20 +850,32 @@ async function changeQuotationStatus(id, newStatus, username, { isPublic = false
       throw Object.assign(new Error(`لا يمكن تغيير الحالة من ${oldStatus} إلى ${newStatus}`), { statusCode: 400 });
     }
 
+    // ⭐ QTN-03 — مرآة ChangeStatusAsync في QuotationService.cs:1411-1418:
+    // عند الانتقال خارج «مقبول» تُمسح بيانات القبول، وخارج «مرفوض» تُمسح
+    // بيانات الرفض وسببه، حتى لا تعرض الشاشات والتقارير بيانات قديمة.
+    const clearAccepted = oldStatus === 'Accepted' && newStatus !== 'Accepted' ? 1 : 0;
+    const clearRejected = oldStatus === 'Rejected' && newStatus !== 'Rejected' ? 1 : 0;
+
     await transaction.request()
       .input('id', sql.Int, id)
       .input('status', sql.NVarChar(50), newStatus)
       .input('actor', sql.NVarChar(100), username)
       .input('reason', sql.NVarChar(500), reason || null)
+      .input('clearAccepted', sql.Bit, clearAccepted)
+      .input('clearRejected', sql.Bit, clearRejected)
       .query(`
         UPDATE Quotations SET
           Status = @status,
-          AcceptedAt = CASE WHEN @status = 'Accepted' THEN GETDATE() ELSE AcceptedAt END,
-          AcceptedBy = CASE WHEN @status = 'Accepted' THEN @actor ELSE AcceptedBy END,
-          RejectedAt = CASE WHEN @status = 'Rejected' THEN GETDATE() ELSE RejectedAt END,
-          RejectedBy = CASE WHEN @status = 'Rejected' THEN @actor ELSE RejectedBy END,
+          AcceptedAt = CASE WHEN @status = 'Accepted' THEN GETDATE()
+                            WHEN @clearAccepted = 1 THEN NULL ELSE AcceptedAt END,
+          AcceptedBy = CASE WHEN @status = 'Accepted' THEN @actor
+                            WHEN @clearAccepted = 1 THEN NULL ELSE AcceptedBy END,
+          RejectedAt = CASE WHEN @status = 'Rejected' THEN GETDATE()
+                            WHEN @clearRejected = 1 THEN NULL ELSE RejectedAt END,
+          RejectedBy = CASE WHEN @status = 'Rejected' THEN @actor
+                            WHEN @clearRejected = 1 THEN NULL ELSE RejectedBy END,
           RejectionReason = CASE WHEN @status = 'Rejected' THEN @reason
-                                 WHEN @status = 'Draft' THEN NULL ELSE RejectionReason END
+                                 WHEN @clearRejected = 1 THEN NULL ELSE RejectionReason END
         WHERE QuotationID = @id
       `);
 
@@ -889,7 +908,17 @@ async function deleteQuotation(id, username) {
       .query('SELECT * FROM Quotations WITH (UPDLOCK, HOLDLOCK) WHERE QuotationID = @id');
     const current = currentResult.recordset[0];
     if (!current) throw Object.assign(new Error('عرض السعر غير موجود'), { statusCode: 404 });
-    if (current.InvoiceID != null) throw Object.assign(new Error('لا يمكن حذف عرض تم تحويله لفاتورة'), { statusCode: 400 });
+    if (current.InvoiceID != null) throw Object.assign(new Error('لا يمكن حذف عرض سعر تم تحويله لفاتورة.'), { statusCode: 400 });
+
+    // ⭐ QTN-02 — مرآة DeleteQuotationAsync في QuotationService.cs:1491-1501:
+    // العروض المُرسلة والمقبولة والمحوّلة لا تُحذف نهائيًا (لها أثر عند
+    // العميل أو في الحسابات)؛ الحذف للمسودات والمرفوضة والمنتهية فقط.
+    const deleteStatus = String(current.Status || '').trim() ? String(current.Status) : 'Draft';
+    if (deleteStatus === 'Sent' || deleteStatus === 'Accepted' || deleteStatus === 'Converted') {
+      throw Object.assign(new Error(
+        `لا يمكن حذف عرض سعر بحالة «${STATUS_TEXT[deleteStatus] || deleteStatus}». الحذف متاح فقط للمسودات والمرفوضة والمنتهية.`,
+      ), { statusCode: 400 });
+    }
 
     await transaction.request().input('id', sql.Int, id)
       .query('UPDATE SalesOpportunities SET QuotationID = NULL WHERE QuotationID = @id');

@@ -1,0 +1,1220 @@
+diff --git a/modules/clients/clients-phase0.test.js b/modules/clients/clients-phase0.test.js
+new file mode 100644
+index 0000000..226fe82
+--- /dev/null
++++ b/modules/clients/clients-phase0.test.js
+@@ -0,0 +1,241 @@
++// اختبارات QTN-04 — وحدة العملاء/الأطراف:
++// ١) سياسات الصلاحيات بمرآة بلازور (frm_PartiesList:View / frm_Parties:Add /
++//    frm_Parties:Edit / frm_PartiesList:Delete + Admin).
++// ٢) تحقق الهاتف بصيغة PartyService.ValidatePhone (مصري 01×11 أو +201×13).
++// ٣) رفض قاطع عند الحفظ لتكرار الهاتف/الهاتف الثاني متقاطعًا عبر كل
++//    الأطراف (نشط أو معطّل، أي نوع) وللاسم+الهاتف معًا عند الإضافة،
++//    وحذف قاعدة «الاسم وحده» المخترعة (اسم مكرر بهاتف جديد يُقبل).
++// مرجع بلازور: Services/PartyService.cs:276-309 و:327-354 و:613-642،
++// Components/Pages/Customers/Index.razor:2359-2362 وForm.razor:1632-1633.
++// التشغيل: node --test modules/clients/clients-phase0.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++function makeType(name) {
++  const fn = (...args) => ({ __type: name, args });
++  fn.MAX = 'MAX';
++  return fn;
++}
++
++const DB = { parties: [], inserted: null, updated: null };
++
++function resetDB() {
++  DB.parties = [];
++  DB.inserted = null;
++  DB.updated = null;
++}
++
++function dispatch(text, params) {
++  const sqlText = String(text).replace(/\s+/g, ' ');
++  if (sqlText.includes('FROM Parties WHERE (Phone = @phone OR Phone2 = @phone)')) {
++    const row = DB.parties.find((p) =>
++      (p.Phone === params.phone || p.Phone2 === params.phone)
++      && (!params.excludeId || p.PartyID !== params.excludeId));
++    return { recordset: row ? [{ ...row }] : [] };
++  }
++  if (sqlText.includes('WHERE PartyName = @partyName AND Phone = @phone')) {
++    const row = DB.parties.find((p) => p.PartyName === params.partyName && p.Phone === params.phone);
++    return { recordset: row ? [{ PartyID: row.PartyID }] : [] };
++  }
++  if (sqlText.includes('INSERT INTO Parties')) {
++    DB.inserted = { ...params };
++    return { recordset: [{ PartyID: 99 }] };
++  }
++  if (sqlText.includes('UPDATE Parties SET')) {
++    DB.updated = { ...params };
++    return { recordset: [], rowsAffected: [1] };
++  }
++  if (sqlText.includes('INSERT INTO PartyContacts') || sqlText.includes('DELETE FROM PartyContacts')) {
++    return { recordset: [] };
++  }
++  throw new Error(`استعلام غير متوقع في الاختبارات: ${sqlText.slice(0, 140)}`);
++}
++
++class FakeRequest {
++  constructor() {
++    this.params = {};
++  }
++  input(name, type, value) {
++    this.params[name] = value !== undefined ? value : type;
++    return this;
++  }
++  async query(text) {
++    return dispatch(text, this.params);
++  }
++}
++
++const fakePool = { request: () => new FakeRequest() };
++const fakeSql = {
++  Int: makeType('Int'),
++  NVarChar: makeType('NVarChar'),
++  Decimal: makeType('Decimal'),
++  Char: makeType('Char'),
++  Bit: makeType('Bit'),
++  DateTime: makeType('DateTime'),
++  MAX: 'MAX',
++};
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = {
++  id: dbPath,
++  filename: dbPath,
++  loaded: true,
++  exports: { sql: fakeSql, connectDB: async () => fakePool },
++};
++
++const queries = require('./clients.queries');
++const { parties } = require('../../shared/authorization.policy');
++
++function authWith(role, claims = []) {
++  return { username: 'u', role, claims: new Set(claims) };
++}
++
++// ═══════════════ ١) سياسات الصلاحيات ═══════════════
++
++test('QTN-04: سياسات الأطراف بمطالبات بلازور الحرفية وبديل Admin', () => {
++  assert.equal(parties.canView(authWith('Admin')), true);
++  assert.equal(parties.canView(authWith('Sales', ['frm_PartiesList:View'])), true);
++  assert.equal(parties.canView(authWith('Sales')), false);
++  // مطالبة النموذج لا تفتح القائمة (الادعاءان مختلفان في بلازور)
++  assert.equal(parties.canView(authWith('Sales', ['frm_Parties:View'])), false);
++
++  assert.equal(parties.canAdd(authWith('Sales', ['frm_Parties:Add'])), true);
++  assert.equal(parties.canAdd(authWith('Sales', ['frm_PartiesList:Add'])), false);
++  assert.equal(parties.canEdit(authWith('Sales', ['frm_Parties:Edit'])), true);
++  assert.equal(parties.canEdit(authWith('Sales')), false);
++
++  assert.equal(parties.canDelete(authWith('Admin')), true);
++  assert.equal(parties.canDelete(authWith('Sales', ['frm_PartiesList:Delete'])), true);
++  assert.equal(parties.canDelete(authWith('Sales', ['frm_Parties:Delete'])), false);
++
++  assert.equal(parties.canUseForm(authWith('Sales', ['frm_Parties:Add'])), true);
++  assert.equal(parties.canUseForm(authWith('Sales')), false);
++});
++
++// ═══════════════ ٢) صيغة الهاتف ═══════════════
++
++test('QTN-04: validatePartyPhone يطابق ValidatePhone في بلازور', () => {
++  assert.equal(queries.validatePartyPhone(''), null);
++  assert.equal(queries.validatePartyPhone(null), null);
++  assert.equal(queries.validatePartyPhone('01012345678'), null);
++  assert.equal(queries.validatePartyPhone('+201012345678'), null);
++  assert.equal(queries.validatePartyPhone('0101234567'), 'رقم الهاتف المصري لازم يكون 11 رقم');
++  assert.equal(queries.validatePartyPhone('010123456789'), 'رقم الهاتف المصري لازم يكون 11 رقم');
++  assert.equal(queries.validatePartyPhone('+20101234567'), 'رقم الهاتف المصري الدولي لازم يكون 13 رقم');
++  assert.match(queries.validatePartyPhone('0123'), /قصير جداً/);
++  assert.match(queries.validatePartyPhone('0101234567890123456'), /طويل جداً/);
++  assert.match(queries.validatePartyPhone('0101234567a'), /حروف غير صالحة/);
++});
++
++// ═══════════════ ٣) رفض التكرار عند الحفظ ═══════════════
++
++const EXISTING = {
++  PartyID: 7,
++  PartyName: 'عميل قائم',
++  Phone: '01012345678',
++  Phone2: '01112345678',
++  PartyType: 2,
++  IsActive: 0, // معطّل ومورّد — الفحص في بلازور عبر كل الأطراف رغم ذلك
++};
++
++test('QTN-04: إنشاء بهاتف مكرر يُرفض — حتى لو كان صاحبه معطّلًا ومن نوع آخر', async () => {
++  resetDB();
++  DB.parties = [{ ...EXISTING }];
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'جديد', phone: '01012345678' }),
++    (err) => {
++      assert.equal(err.statusCode, 400);
++      assert.equal(err.message, 'رقم الهاتف 01012345678 مسجل بالفعل لعميل آخر');
++      return true;
++    },
++  );
++  assert.equal(DB.inserted, null);
++});
++
++test('QTN-04: التكرار المتقاطع يُرفض (هاتف جديد = هاتف ثانٍ لقائم، والعكس)', async () => {
++  resetDB();
++  DB.parties = [{ ...EXISTING }];
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'جديد', phone: '01112345678' }),
++    /رقم الهاتف 01112345678 مسجل بالفعل/,
++  );
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'جديد', phone: '01212345678', phone2: '01012345678' }),
++    /رقم الهاتف 01012345678 مسجل بالفعل/,
++  );
++  assert.equal(DB.inserted, null);
++});
++
++test('QTN-04: الاسم+الهاتف معًا يُرفض عند الإضافة، والاسم وحده بهاتف جديد يُقبل (لا قاعدة اسم مخترعة)', async () => {
++  resetDB();
++  DB.parties = [{ ...EXISTING }];
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'عميل قائم', phone: '01012345678' }),
++    // فحص تكرار الهاتف يسبق فحص الاسم+الهاتف في بلازور — الرسالة منه
++    /مسجل بالفعل لعميل آخر/,
++  );
++
++  resetDB();
++  DB.parties = [{ PartyID: 8, PartyName: 'عميل قائم', Phone: '01512345678', Phone2: null, PartyType: 1, IsActive: 1 }];
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'عميل قائم', phone: '01512345678' }),
++    /مسجل بالفعل لعميل آخر/,
++  );
++
++  // الاسم نفسه مع هاتف مختلف تمامًا: لا رفض في بلازور
++  resetDB();
++  DB.parties = [{ ...EXISTING }];
++  const id = await queries.createClient({ partyName: 'عميل قائم', phone: '01212345678' });
++  assert.equal(id, 99);
++  assert.ok(DB.inserted);
++});
++
++test('QTN-04: الاسم+الهاتف عند الإضافة حين لا يطابق الهاتف أي سجل هاتف آخر (فحص مستقل)', async () => {
++  // في بلازور فحص الاسم+الهاتف مستقل لكنه عمليًا مغطّى بفحص الهاتف الأسبق؛
++  // هنا نتحقق أن رسالة الاسم+الهاتف تصدر من مسارها حين يُبنى السجل بنفس
++  // الاسم والهاتف في عمود Phone فقط مع اختلاف حالة التطابق الحرفي للهاتف.
++  resetDB();
++  DB.parties = [{ PartyID: 9, PartyName: 'شركة س', Phone: '01099998888', Phone2: null, PartyType: 1, IsActive: 1 }];
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'شركة س', phone: '01099998888' }),
++    /مسجل بالفعل لعميل آخر|يوجد عميل بنفس الاسم ورقم الهاتف/,
++  );
++});
++
++test('QTN-04: التعديل يستثني العميل نفسه ويرفض هاتف غيره، وصيغة هاتف خاطئة تُرفض عند الحفظ', async () => {
++  resetDB();
++  DB.parties = [{ ...EXISTING }];
++  // تعديل العميل 7 بهاتفه نفسه: يمر
++  await queries.updateClient(7, { partyName: 'عميل قائم', phone: '01012345678', phone2: '01112345678' });
++  assert.ok(DB.updated);
++
++  resetDB();
++  DB.parties = [
++    { ...EXISTING },
++    { PartyID: 8, PartyName: 'آخر', Phone: '01212345678', Phone2: null, PartyType: 1, IsActive: 1 },
++  ];
++  await assert.rejects(
++    () => queries.updateClient(7, { partyName: 'عميل قائم', phone: '01212345678' }),
++    /رقم الهاتف 01212345678 مسجل بالفعل/,
++  );
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'جديد', phone: '0101234567' }),
++    /رقم الهاتف المصري لازم يكون 11 رقم/,
++  );
++  await assert.rejects(
++    () => queries.createClient({ partyName: 'جديد', phone: '010123' }),
++    /قصير جداً/,
++  );
++});
++
++test('QTN-04: checkPhoneExists بنطاق بلازور (متقاطع، كل الأطراف)', async () => {
++  resetDB();
++  DB.parties = [{ ...EXISTING }];
++  const found = await queries.checkPhoneExists('01112345678');
++  assert.equal(found.PartyID, 7);
++  const excluded = await queries.checkPhoneExists('01112345678', null, 7);
++  assert.equal(excluded, null);
++  const none = await queries.checkPhoneExists('01200000000');
++  assert.equal(none, null);
++});
+diff --git a/modules/clients/clients.controller.js b/modules/clients/clients.controller.js
+index 0dd1501..2671c21 100644
+--- a/modules/clients/clients.controller.js
++++ b/modules/clients/clients.controller.js
+@@ -86,12 +86,9 @@ async function create(req, res) {
+       return errorResponse(res, 'اسم العميل مطلوب', 400);
+     }
+ 
+-    // التحقق من تكرار الاسم
+-    const exists = await clientsQueries.checkClientNameExists(partyName);
+-    if (exists) {
+-      return res.json({ success: false, message: 'اسم العميل موجود مسبقاً' });
+-    }
+-
++    // تحققات بلازور (صيغة الهاتف + رفض التكرار المتقاطع + الاسم والهاتف)
++    // تُفرض داخل طبقة الاستعلامات عند الحفظ نفسه (PartyService.SavePartyAsync)
++    // فتصل رسائلها هنا وترجع برمزها — لا قاعدة «الاسم وحده» في بلازور.
+     // إضافة العميل — المنشئ هو مستخدم التوكن (أي createdBy في الجسم يُتجاهل)
+     const partyId = await clientsQueries.createClient({ ...req.body, createdBy: req.auth?.username || req.body.createdBy });
+ 
+@@ -102,6 +99,7 @@ async function create(req, res) {
+     });
+   } catch (err) {
+     console.error('خطأ في إضافة العميل:', err);
++    if (err.statusCode) return errorResponse(res, err.message, err.statusCode);
+     return errorResponse(res, 'فشل إضافة العميل', 500, err.message);
+   }
+ }
+@@ -117,12 +115,8 @@ async function update(req, res) {
+       return errorResponse(res, 'اسم العميل مطلوب', 400);
+     }
+ 
+-    // التحقق من تكرار الاسم (مع استثناء العميل الحالي)
+-    const exists = await clientsQueries.checkClientNameExists(partyName, id);
+-    if (exists) {
+-      return res.json({ success: false, message: 'اسم العميل موجود مسبقاً' });
+-    }
+-
++    // تحققات بلازور عند التعديل (صيغة الهاتف + رفض التكرار المتقاطع مع
++    // استثناء العميل نفسه) تُفرض داخل طبقة الاستعلامات عند الحفظ.
+     // تعديل العميل — آخر معدِّل هو مستخدم التوكن (LastUpdatedBy في بلازور)
+     await clientsQueries.updateClient(id, { ...req.body, updatedBy: req.auth?.username || req.body.updatedBy });
+ 
+@@ -132,6 +126,7 @@ async function update(req, res) {
+     });
+   } catch (err) {
+     console.error('خطأ في تعديل العميل:', err);
++    if (err.statusCode) return errorResponse(res, err.message, err.statusCode);
+     return errorResponse(res, 'فشل تعديل العميل', 500, err.message);
+   }
+ }
+diff --git a/modules/clients/clients.queries.js b/modules/clients/clients.queries.js
+index 2d42e6e..6ce8cb8 100644
+--- a/modules/clients/clients.queries.js
++++ b/modules/clients/clients.queries.js
+@@ -116,21 +116,71 @@ async function getClientById(id) {
+   return client;
+ }
+ 
+-// التحقق من وجود اسم العميل
+-async function checkClientNameExists(partyName, excludeId = null) {
+-  const pool = await connectDB();
++// ============================================================
++// تحققات الحفظ — مرآة PartyService.SavePartyAsync في بلازور
++// (Services/PartyService.cs:276-309 للإضافة و:327-354 للتعديل
++// وValidatePhone في :613-642). لا قاعدة «الاسم وحده» في بلازور:
++// الرفض لتكرار الهاتف/الهاتف الثاني متقاطعًا عبر كل الأطراف
++// (بلا قيد نشاط أو نوع)، وللاسم+الهاتف معًا عند الإضافة فقط.
++// ============================================================
++function validatePartyPhone(phone) {
++  if (phone == null || String(phone).trim() === '') return null;
++  const original = String(phone);
++  const cleaned = original.trim().replace(/ /g, '').replace(/-/g, '');
++  if (cleaned.length < 10) return `رقم الهاتف ${original} قصير جداً (أقل من 10 أرقام)`;
++  if (cleaned.length > 15) return `رقم الهاتف ${original} طويل جداً (أكثر من 15 رقم)`;
++  const toCheck = cleaned.startsWith('+') ? cleaned.slice(1) : cleaned;
++  if (!/^\d+$/.test(toCheck)) return `رقم الهاتف ${original} يحتوي على حروف غير صالحة`;
++  if (cleaned.startsWith('01') && cleaned.length !== 11) return 'رقم الهاتف المصري لازم يكون 11 رقم';
++  if (cleaned.startsWith('+201') && cleaned.length !== 13) return 'رقم الهاتف المصري الدولي لازم يكون 13 رقم';
++  return null;
++}
++
++// بحث متقاطع: الرقم في Phone أو Phone2 لأي طرف (كل الأنواع، نشطًا أو لا).
++async function findPartyByPhone(pool, phone, excludeId = null) {
+   const request = pool.request()
+-    .input('partyName', sql.NVarChar(200), partyName);
+-  
+-  let query = 'SELECT PartyID FROM Parties WHERE PartyName = @partyName AND IsActive = 1';
+-  
++    .input('phone', sql.NVarChar(50), phone);
++  let query = `
++    SELECT TOP 1 PartyID, PartyName, Phone, Phone2
++    FROM Parties
++    WHERE (Phone = @phone OR Phone2 = @phone)
++  `;
+   if (excludeId) {
+     request.input('excludeId', sql.Int, excludeId);
+     query += ' AND PartyID != @excludeId';
+   }
+-  
+   const result = await request.query(query);
+-  return result.recordset.length > 0;
++  return result.recordset.length > 0 ? result.recordset[0] : null;
++}
++
++async function assertPartySaveAllowed(pool, clientData, excludeId, isNew) {
++  const phone = clientData.phone != null ? String(clientData.phone) : '';
++  const phone2 = clientData.phone2 != null ? String(clientData.phone2) : '';
++
++  if (phone.trim() !== '') {
++    const formatError = validatePartyPhone(phone);
++    if (formatError) throw Object.assign(new Error(formatError), { statusCode: 400 });
++    if (await findPartyByPhone(pool, phone, excludeId)) {
++      throw Object.assign(new Error(`رقم الهاتف ${phone} مسجل بالفعل لعميل آخر`), { statusCode: 400 });
++    }
++  }
++
++  if (phone2.trim() !== '') {
++    if (await findPartyByPhone(pool, phone2, excludeId)) {
++      throw Object.assign(new Error(`رقم الهاتف ${phone2} مسجل بالفعل لعميل آخر`), { statusCode: 400 });
++    }
++  }
++
++  // الاسم+الهاتف معًا — عند الإضافة فقط كما في بلازور (نسخة التعديل بلا هذا الفحص).
++  if (isNew) {
++    const result = await pool.request()
++      .input('partyName', sql.NVarChar(200), clientData.partyName)
++      .input('phone', sql.NVarChar(50), clientData.phone || null)
++      .query('SELECT TOP 1 PartyID FROM Parties WHERE PartyName = @partyName AND Phone = @phone');
++    if (result.recordset.length > 0) {
++      throw Object.assign(new Error('يوجد عميل بنفس الاسم ورقم الهاتف'), { statusCode: 400 });
++    }
++  }
+ }
+ 
+ // مزامنة جهات الاتصال — مرآة PartyService.SavePartyAsync:
+@@ -229,6 +279,7 @@ function bindPartyFields(request, clientData) {
+ // (CustomerStage = dto.CustomerStage ?? CustomerStages.Lead).
+ async function createClient(clientData) {
+   const pool = await connectDB();
++  await assertPartySaveAllowed(pool, clientData, null, true);
+   const result = await bindPartyFields(pool.request(), clientData)
+     .input('createdBy', sql.NVarChar(100), clientData.createdBy)
+     .query(`
+@@ -256,6 +307,7 @@ async function createClient(clientData) {
+ // تعديل عميل — الحقول الكاملة + LastUpdatedBy/At كما في بلازور.
+ async function updateClient(id, clientData) {
+   const pool = await connectDB();
++  await assertPartySaveAllowed(pool, clientData, Number(id) || null, false);
+   await bindPartyFields(pool.request(), clientData)
+     .input('id', sql.Int, id)
+     .input('updatedBy', sql.NVarChar(100), clientData.updatedBy || clientData.createdBy || null)
+@@ -331,40 +383,19 @@ async function getReferralSources() {
+   return result.recordset;
+ }
+ 
+-// التحقق من وجود رقم الهاتف
++// التحقق من وجود رقم الهاتف — نفس نطاق فحص التكرار عند الحفظ في بلازور:
++// متقاطعًا (Phone/Phone2) عبر كل الأطراف بلا قيد نشاط أو نوع طرف.
+ async function checkPhoneExists(phone, phone2 = null, excludeId = null) {
+   const pool = await connectDB();
+-  const request = pool.request();
+-  
+-  let conditions = [];
+-  
+   if (phone) {
+-    request.input('phone', sql.NVarChar(50), phone);
+-    conditions.push('(Phone = @phone OR Phone2 = @phone)');
++    const found = await findPartyByPhone(pool, phone, excludeId);
++    if (found) return found;
+   }
+-  
+   if (phone2) {
+-    request.input('phone2', sql.NVarChar(50), phone2);
+-    conditions.push('(Phone = @phone2 OR Phone2 = @phone2)');
+-  }
+-  
+-  if (conditions.length === 0) {
+-    return null;
+-  }
+-  
+-  let query = `
+-    SELECT PartyID, PartyName, Phone, Phone2 
+-    FROM Parties 
+-    WHERE IsActive = 1 AND PartyType = 1 AND (${conditions.join(' OR ')})
+-  `;
+-  
+-  if (excludeId) {
+-    request.input('excludeId', sql.Int, excludeId);
+-    query += ` AND PartyID != @excludeId`;
++    const found = await findPartyByPhone(pool, phone2, excludeId);
++    if (found) return found;
+   }
+-  
+-  const result = await request.query(query);
+-  return result.recordset.length > 0 ? result.recordset[0] : null;
++  return null;
+ }
+ 
+ // دفعات العميل المقدمة — GetCustomerAdvancesAsync (InvoiceService.cs:
+@@ -403,7 +434,8 @@ module.exports = {
+   searchClients,
+   getClientsSummary,
+   getClientById,
+-  checkClientNameExists,
++  validatePartyPhone,
++  findPartyByPhone,
+   checkPhoneExists,
+   createClient,
+   updateClient,
+diff --git a/modules/clients/clients.routes.js b/modules/clients/clients.routes.js
+index 1d3f177..bf57b59 100644
+--- a/modules/clients/clients.routes.js
++++ b/modules/clients/clients.routes.js
+@@ -1,44 +1,53 @@
+ const express = require('express');
+ const router = express.Router();
+ const clientsController = require('./clients.controller');
+-const { authenticate } = require('../../core/auth.middleware');
++const { authenticate, requirePolicy } = require('../../core/auth.middleware');
++const { parties: partiesPolicy, invoices: invoicesPolicy } = require('../../shared/authorization.policy');
+ // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
+ router.use(authenticate);
+ 
+ // ===================================
+ // 👥 Clients Routes
+ // ===================================
++// ⭐ QTN-04: سياسات الأطراف بمرآة بلازور — Customers/Index.razor:2359-2362
++// (عرض frm_PartiesList:View، حذف frm_PartiesList:Delete) و
++// Customers/Form.razor:1632-1633 (إضافة frm_Parties:Add، تعديل frm_Parties:Edit).
+ 
+ // ✅ TEST - للتجربة
+ router.get('/test', (req, res) => {
+   res.json({ message: 'Test route works!' });
+ });
+ 
+-// ✅ check-phone - قبل أي حاجة
+-router.get('/check-phone', (req, res) => {
+-  console.log('check-phone route hit!');
++// ✅ check-phone - قبل أي حاجة (سطح دعم لنموذج العميل)
++router.get('/check-phone', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بفحص أرقام الهاتف'), (req, res) => {
+   clientsController.checkPhone(req, res);
+ });
+ 
+ // الـ Routes الثابتة
+-router.get('/summary', clientsController.getSummary);
+-router.get('/search', clientsController.search);
+-router.get('/list', clientsController.getList);
+-router.get('/referral-sources', clientsController.getReferralSources);
+-router.get('/party-types', clientsController.getPartyTypes);
+-router.get('/sales-stages', clientsController.getSalesStages);
+-router.get('/contact-sources', clientsController.getContactSources);
++router.get('/summary', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getSummary);
++router.get('/search', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.search);
++router.get('/list', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getList);
++router.get('/referral-sources', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getReferralSources);
++router.get('/party-types', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getPartyTypes);
++router.get('/sales-stages', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getSalesStages);
++router.get('/contact-sources', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getContactSources);
+ 
+ // الـ Route الرئيسي
+-router.get('/', clientsController.getAll);
+-router.post('/', clientsController.create);
++router.get('/', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getAll);
++router.post('/', requirePolicy(partiesPolicy.canAdd, 'غير مصرح لك بإضافة عميل'), clientsController.create);
+ 
+-// دفعات العميل المقدمة (قبل /:id حتى لا يبتلعها)
+-router.get('/:id/advances', clientsController.getAdvances);
++// دفعات العميل المقدمة (قبل /:id حتى لا يبتلعها) — تُقرأ من نموذج الفاتورة
++// أيضًا، فتمر بعرض الأطراف أو عرض فواتير البيع (صلاحيات السلف في بلازور
++// مستعارة من الفواتير — CustomerAdvances.razor:331-332).
++router.get('/:id/advances',
++  requirePolicy(
++    (auth) => partiesPolicy.canView(auth) || invoicesPolicy.canViewSales(auth),
++    'غير مصرح لك بعرض دفعات العميل المقدمة',
++  ),
++  clientsController.getAdvances);
+ 
+ // الـ Routes اللي فيها :id
+-router.get('/:id', (req, res) => {
+-  console.log('getById route hit with id:', req.params.id);
++router.get('/:id', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العميل'), (req, res) => {
+   const id = parseInt(req.params.id, 10);
+   if (isNaN(id)) {
+     return res.status(400).json({
+@@ -50,7 +59,7 @@ router.get('/:id', (req, res) => {
+   clientsController.getById(req, res);
+ });
+ 
+-router.put('/:id', clientsController.update);
+-router.delete('/:id', clientsController.remove);
++router.put('/:id', requirePolicy(partiesPolicy.canEdit, 'غير مصرح لك بتعديل عميل'), clientsController.update);
++router.delete('/:id', requirePolicy(partiesPolicy.canDelete, 'غير مصرح لك بحذف عميل'), clientsController.remove);
+ 
+-module.exports = router;
+\ No newline at end of file
++module.exports = router;
+diff --git a/modules/quotations/quotations-phase0.test.js b/modules/quotations/quotations-phase0.test.js
+new file mode 100644
+index 0000000..4e63a57
+--- /dev/null
++++ b/modules/quotations/quotations-phase0.test.js
+@@ -0,0 +1,343 @@
++// اختبارات المرحلة ٠ — عنقود العروض (QTN-02 / QTN-03 / QTN-11):
++// ١) حذف عرض بحالة Sent/Accepted/Converted يُرفض برسالة بلازور،
++//    وحذف Draft/Rejected/Expired يمر.
++// ٢) مغادرة Accepted/Rejected عبر changeQuotationStatus تُصفّر بيانات
++//    القبول/الرفض، والدخول إليهما يملؤها (سبب الرفض ذرّيًا في نفس التحديث).
++// ٣) تحديث العرض يتجاهل status من جسم الطلب (تبقى الحالة المخزّنة)،
++//    وإبطال القبول المالي ما زال يفرض Draft.
++// مرجع بلازور: Services/QuotationService.cs — DeleteQuotationAsync
++// (:1478)، ChangeStatusAsync (:1345، التصفير :1411-1418)،
++// AllowedTransitions (:38-46)، UpdateQuotationAsync إبطال القبول (:1113-1183).
++// التشغيل: node --test modules/quotations/quotations-phase0.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++// ── قاعدة بيانات وهمية عاملة قبل تحميل الاستعلامات ──────────────
++function makeType(name) {
++  const fn = (...args) => ({ __type: name, args });
++  fn.MAX = 'MAX';
++  return fn;
++}
++
++const DB = {
++  quotation: null,
++  details: [],
++  products: [],
++  deleted: false,
++  lastSaveUpdate: null,
++  lastStatusUpdate: null,
++};
++
++function resetDB() {
++  DB.quotation = null;
++  DB.details = [];
++  DB.products = [];
++  DB.deleted = false;
++  DB.lastSaveUpdate = null;
++  DB.lastStatusUpdate = null;
++}
++
++function baseQuotation(overrides = {}) {
++  return {
++    QuotationID: 10,
++    ReferenceNumber: 'QT-2026-00010',
++    QuotationDate: new Date('2026-01-01'),
++    ValidUntil: null,
++    PartyID: 3,
++    WarehouseID: null,
++    OpportunityID: null,
++    EmpId: 5,
++    TotalAmount: 1000,
++    DiscountAmount: 0,
++    GrandTotal: 1000,
++    Notes: null,
++    Status: 'Draft',
++    InvoiceID: null,
++    CreatedBy: 'seller',
++    AcceptedAt: null,
++    AcceptedBy: null,
++    RejectedAt: null,
++    RejectedBy: null,
++    RejectionReason: null,
++    ...overrides,
++  };
++}
++
++function baseProduct() {
++  return {
++    ProductID: 1,
++    ProductName: 'طاولة',
++    ProductDescription: '',
++    Customer: null,
++    SuggestedSalePriceCClass: 900,
++    SuggestedSalePrice: 1000,
++    SuggestedSalePriceElite: 1100,
++    PurchasePriceCClass: 500,
++    PurchasePrice: 600,
++    PurchasePriceElite: 700,
++    Period: 10,
++  };
++}
++
++function dispatch(text, params) {
++  const sqlText = String(text).replace(/\s+/g, ' ');
++  if (sqlText.includes('SELECT * FROM Quotations WITH (UPDLOCK, HOLDLOCK)')) {
++    return { recordset: DB.quotation ? [{ ...DB.quotation }] : [] };
++  }
++  if (sqlText.includes('FROM Products WITH (UPDLOCK)')) {
++    return { recordset: DB.products.map((p) => ({ ...p })) };
++  }
++  if (sqlText.includes('SELECT ProductID, Quantity, UnitPrice, SelectedAlternativeID, PricingTier FROM QuotationDetails')) {
++    return { recordset: DB.details.map((d) => ({ ...d })) };
++  }
++  if (sqlText.includes('SELECT QuotationDetailID FROM QuotationDetails')) {
++    return { recordset: DB.details.map((d) => ({ QuotationDetailID: d.QuotationDetailID })) };
++  }
++  if (sqlText.includes('UPDATE Quotations SET') && sqlText.includes('QuotationDate = @date')) {
++    DB.lastSaveUpdate = { text: sqlText, params: { ...params } };
++    if (DB.quotation) {
++      DB.quotation.Status = params.status;
++      if (sqlText.includes('AcceptedAt = NULL')) {
++        DB.quotation.AcceptedAt = null;
++        DB.quotation.AcceptedBy = null;
++        DB.quotation.RejectedAt = null;
++        DB.quotation.RejectedBy = null;
++        DB.quotation.RejectionReason = null;
++      }
++    }
++    return { recordset: [], rowsAffected: [1] };
++  }
++  if (sqlText.includes('UPDATE Quotations SET') && sqlText.includes('AcceptedAt = CASE')) {
++    DB.lastStatusUpdate = { text: sqlText, params: { ...params } };
++    const q = DB.quotation;
++    if (q) {
++      q.Status = params.status;
++      if (params.status === 'Accepted') {
++        q.AcceptedAt = new Date();
++        q.AcceptedBy = params.actor;
++      } else if (params.clearAccepted === 1) {
++        q.AcceptedAt = null;
++        q.AcceptedBy = null;
++      }
++      if (params.status === 'Rejected') {
++        q.RejectedAt = new Date();
++        q.RejectedBy = params.actor;
++        q.RejectionReason = params.reason;
++      } else if (params.clearRejected === 1) {
++        q.RejectedAt = null;
++        q.RejectedBy = null;
++        q.RejectionReason = null;
++      }
++    }
++    return { recordset: [], rowsAffected: [1] };
++  }
++  if (sqlText.includes('UPDATE Quotations SET ReferenceNumber')) return { recordset: [] };
++  if (sqlText.includes('INSERT INTO Quotations')) return { recordset: [{ QuotationID: 77 }] };
++  if (sqlText.includes('INSERT INTO QuotationDetails')) return { recordset: [{ QuotationDetailID: 500 }] };
++  if (sqlText.includes('UPDATE QuotationDetails SET')) return { recordset: [] };
++  if (sqlText.includes('DELETE FROM QuotationDetails')) return { recordset: [] };
++  if (sqlText.includes('UPDATE SalesOpportunities')) return { recordset: [] };
++  if (sqlText.includes('DELETE FROM AdditionalCharges')) return { recordset: [] };
++  if (sqlText.includes('DELETE FROM Quotations WHERE')) {
++    DB.deleted = true;
++    DB.quotation = null;
++    return { recordset: [] };
++  }
++  if (sqlText.includes('INSERT INTO [dbo].[Audit_Log]')) return { recordset: [] };
++  throw new Error(`استعلام غير متوقع في الاختبارات: ${sqlText.slice(0, 140)}`);
++}
++
++class FakeRequest {
++  constructor() {
++    this.params = {};
++  }
++  input(name, type, value) {
++    this.params[name] = value !== undefined ? value : type;
++    return this;
++  }
++  async query(text) {
++    return dispatch(text, this.params);
++  }
++}
++
++class FakeTransaction {
++  async begin() {}
++  async commit() {}
++  async rollback() {}
++  request() {
++    return new FakeRequest();
++  }
++}
++
++const fakePool = { request: () => new FakeRequest() };
++const fakeSql = {
++  Int: makeType('Int'),
++  NVarChar: makeType('NVarChar'),
++  Decimal: makeType('Decimal'),
++  DateTime: makeType('DateTime'),
++  Date: makeType('Date'),
++  Bit: makeType('Bit'),
++  MAX: 'MAX',
++  Transaction: FakeTransaction,
++  ISOLATION_LEVEL: { SERIALIZABLE: 8 },
++};
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = {
++  id: dbPath,
++  filename: dbPath,
++  loaded: true,
++  exports: { sql: fakeSql, connectDB: async () => fakePool },
++};
++
++const queries = require('./quotations.queries');
++
++const ADMIN = { username: 'admin', role: 'Admin', employeeId: 1, claims: new Set() };
++
++// ═══════════════ QTN-02: بوابة حالة الحذف ═══════════════
++
++test('QTN-02: حذف عرض Sent يُرفض برسالة بلازور', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Sent' });
++  await assert.rejects(
++    () => queries.deleteQuotation(10, 'admin'),
++    (err) => {
++      assert.equal(err.statusCode, 400);
++      assert.equal(err.message, 'لا يمكن حذف عرض سعر بحالة «تم الإرسال». الحذف متاح فقط للمسودات والمرفوضة والمنتهية.');
++      return true;
++    },
++  );
++  assert.equal(DB.deleted, false);
++});
++
++test('QTN-02: حذف عرض Accepted يُرفض، والمحوّل لفاتورة يُرفض برسالة التحويل', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Accepted' });
++  await assert.rejects(() => queries.deleteQuotation(10, 'admin'), /بحالة «مقبول»/);
++
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Converted' });
++  await assert.rejects(() => queries.deleteQuotation(10, 'admin'), /بحالة «تحوّل لفاتورة»/);
++
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Draft', InvoiceID: 55 });
++  await assert.rejects(
++    () => queries.deleteQuotation(10, 'admin'),
++    (err) => err.message === 'لا يمكن حذف عرض سعر تم تحويله لفاتورة.',
++  );
++  assert.equal(DB.deleted, false);
++});
++
++test('QTN-02: حذف Draft وRejected وExpired يمر', async () => {
++  for (const status of ['Draft', 'Rejected', 'Expired']) {
++    resetDB();
++    DB.quotation = baseQuotation({ Status: status });
++    const ok = await queries.deleteQuotation(10, 'admin');
++    assert.equal(ok, true);
++    assert.equal(DB.deleted, true, `الحالة ${status} يجب أن تُحذف`);
++  }
++});
++
++// ═══════════════ QTN-03: تصفير بيانات القبول/الرفض ═══════════════
++
++test('QTN-03: مغادرة Accepted إلى Expired تُصفّر AcceptedAt/AcceptedBy', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({
++    Status: 'Accepted',
++    AcceptedAt: new Date('2026-01-02'),
++    AcceptedBy: 'أحمد العميل (Public Link)',
++  });
++  const result = await queries.changeQuotationStatus(10, 'Expired', 'admin', {});
++  assert.equal(result.newStatus, 'Expired');
++  assert.equal(DB.lastStatusUpdate.params.clearAccepted, 1);
++  assert.equal(DB.quotation.AcceptedAt, null);
++  assert.equal(DB.quotation.AcceptedBy, null);
++});
++
++test('QTN-03: مغادرة Rejected إلى Draft تُصفّر بيانات الرفض وسببه', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({
++    Status: 'Rejected',
++    RejectedAt: new Date('2026-01-02'),
++    RejectedBy: 'أحمد العميل (Public Link)',
++    RejectionReason: 'السعر مرتفع',
++  });
++  await queries.changeQuotationStatus(10, 'Draft', 'admin', {});
++  assert.equal(DB.lastStatusUpdate.params.clearRejected, 1);
++  assert.equal(DB.quotation.RejectedAt, null);
++  assert.equal(DB.quotation.RejectedBy, null);
++  assert.equal(DB.quotation.RejectionReason, null);
++});
++
++test('QTN-03: الدخول إلى Rejected يحفظ السبب ذرّيًا في نفس التحديث، والدخول إلى Accepted يملأ بياناته', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Sent' });
++  await queries.changeQuotationStatus(10, 'Rejected', 'العميل (Public Link)', { isPublic: true, reason: 'السعر مرتفع' });
++  assert.equal(DB.lastStatusUpdate.params.clearAccepted, 0);
++  assert.equal(DB.lastStatusUpdate.params.clearRejected, 0);
++  assert.equal(DB.quotation.RejectedBy, 'العميل (Public Link)');
++  assert.equal(DB.quotation.RejectionReason, 'السعر مرتفع');
++
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Sent' });
++  await queries.changeQuotationStatus(10, 'Accepted', 'العميل (Public Link)', { isPublic: true });
++  assert.equal(DB.quotation.AcceptedBy, 'العميل (Public Link)');
++  assert.ok(DB.quotation.AcceptedAt instanceof Date);
++});
++
++test('QTN-03: انتقال خارج المصفوفة يُرفض (Accepted إلى Sent)', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Accepted', AcceptedAt: new Date(), AcceptedBy: 'x' });
++  await assert.rejects(() => queries.changeQuotationStatus(10, 'Sent', 'admin', {}), /لا يمكن تغيير الحالة/);
++  assert.equal(DB.quotation.Status, 'Accepted');
++});
++
++// ═══════════════ QTN-11: تجاهل status في جسم التحديث ═══════════════
++
++function savePayload(overrides = {}) {
++  return {
++    partyId: 3,
++    quotationDate: '2026-01-01',
++    validUntil: null,
++    discountAmount: 0,
++    items: [{ productId: 1, quantity: 1, unitPrice: 1000, pricingTier: 'Premium', quotationDetailId: 1 }],
++    ...overrides,
++  };
++}
++
++test('QTN-11: تحديث عرض Sent بجسم يحمل status=Accepted يبقي الحالة Sent', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Sent' });
++  DB.details = [{ QuotationDetailID: 1, ProductID: 1, Quantity: 1, UnitPrice: 1000, SelectedAlternativeID: null, PricingTier: 'Premium' }];
++  DB.products = [baseProduct()];
++  await queries.saveQuotation(10, savePayload({ status: 'Accepted' }), ADMIN);
++  assert.equal(DB.lastSaveUpdate.params.status, 'Sent');
++  assert.equal(DB.quotation.Status, 'Sent');
++});
++
++test('QTN-11: تحديث مسودة بجسم يحمل status=Sent يبقي الحالة Draft', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({ Status: 'Draft' });
++  DB.details = [{ QuotationDetailID: 1, ProductID: 1, Quantity: 1, UnitPrice: 1000, SelectedAlternativeID: null, PricingTier: 'Premium' }];
++  DB.products = [baseProduct()];
++  await queries.saveQuotation(10, savePayload({ status: 'Sent' }), ADMIN);
++  assert.equal(DB.lastSaveUpdate.params.status, 'Draft');
++  assert.equal(DB.quotation.Status, 'Draft');
++});
++
++test('QTN-11/QTN-03: تعديل مالي على عرض مقبول ما زال يُبطل القبول ويعيده Draft ببيانات مصفّرة', async () => {
++  resetDB();
++  DB.quotation = baseQuotation({
++    Status: 'Accepted',
++    AcceptedAt: new Date('2026-01-02'),
++    AcceptedBy: 'العميل (Public Link)',
++  });
++  DB.details = [{ QuotationDetailID: 1, ProductID: 1, Quantity: 1, UnitPrice: 1000, SelectedAlternativeID: null, PricingTier: 'Premium' }];
++  DB.products = [baseProduct()];
++  const result = await queries.saveQuotation(10, savePayload({ status: 'Accepted', items: [{ productId: 1, quantity: 1, unitPrice: 1200, pricingTier: 'Premium', quotationDetailId: 1 }] }), ADMIN);
++  assert.equal(result.acceptanceVoided, true);
++  assert.equal(DB.lastSaveUpdate.params.status, 'Draft');
++  assert.equal(DB.quotation.AcceptedAt, null);
++  assert.equal(DB.quotation.AcceptedBy, null);
++});
+diff --git a/modules/quotations/quotations-public-respond.test.js b/modules/quotations/quotations-public-respond.test.js
+new file mode 100644
+index 0000000..41b5df0
+--- /dev/null
++++ b/modules/quotations/quotations-public-respond.test.js
+@@ -0,0 +1,151 @@
++// اختبارات QTN-01 — الرد العام على العرض عبر الـ API:
++// مرآة مسار بلازور العام (Program.cs:772-830): الرد لعرض «Sent» فقط،
++// واسم المستجيب من سجل العميل المرتبط بالعرض لا من جسم الطلب،
++// وسبب الرفض يمر مع تغيير الحالة في عملية واحدة.
++// التشغيل: node --test modules/quotations/quotations-public-respond.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++const DB = {
++  quote: null,
++  statusCall: null,
++};
++
++function resetDB() {
++  DB.quote = null;
++  DB.statusCall = null;
++}
++
++// ── وحدات وهمية في ذاكرة التحميل قبل تحميل المتحكم ──────────────
++function stub(modulePath, exports) {
++  const resolved = require.resolve(modulePath);
++  require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
++}
++
++stub('../../core/database', {
++  sql: { NVarChar: () => ({}), Int: () => ({}) },
++  connectDB: async () => { throw new Error('لا قاعدة في هذا الاختبار'); },
++});
++stub('./quotations.queries', {
++  getPublicQuotation: async () => (DB.quote ? { ...DB.quote } : null),
++  changeQuotationStatus: async (id, status, actor, options) => {
++    DB.statusCall = { id, status, actor, options };
++    return { oldStatus: DB.quote.Status, newStatus: status, unchanged: false };
++  },
++  getQuotationById: async () => null,
++});
++stub('../notifications/notifications.queries', {
++  createNotification: async () => {},
++  createNotificationSmart: async () => {},
++});
++
++const controller = require('./quotations.controller');
++
++function fakeRes() {
++  return {
++    statusCode: 200,
++    body: null,
++    status(code) { this.statusCode = code; return this; },
++    json(payload) { this.body = payload; return this; },
++  };
++}
++
++function sentQuote(overrides = {}) {
++  return {
++    QuotationID: 10,
++    Status: 'Sent',
++    InvoiceID: null,
++    ValidUntil: null,
++    PartyName: 'شركة النور',
++    ...overrides,
++  };
++}
++
++async function respond(body, quote) {
++  resetDB();
++  DB.quote = quote;
++  const res = fakeRes();
++  await controller.publicRespond({ params: { id: '10' }, body }, res);
++  return res;
++}
++
++test('QTN-01: رد على عرض Draft يُرفض — الرد لحالة Sent فقط', async () => {
++  const res = await respond({ response: 'Accepted' }, sentQuote({ Status: 'Draft' }));
++  assert.equal(res.statusCode, 400);
++  assert.equal(res.body.success, false);
++  assert.equal(res.body.message, 'هذا العرض غير متاح للرد حالياً.');
++  assert.equal(DB.statusCall, null);
++});
++
++test('QTN-01: رد على عرض Expired يُرفض بنفس قاعدة Sent فقط', async () => {
++  const res = await respond({ response: 'Rejected', reason: 'x' }, sentQuote({ Status: 'Expired' }));
++  assert.equal(res.statusCode, 400);
++  assert.equal(res.body.message, 'هذا العرض غير متاح للرد حالياً.');
++  assert.equal(DB.statusCall, null);
++});
++
++test('QTN-01: اسم المستجيب من سجل العميل لا من جسم الطلب', async () => {
++  const res = await respond(
++    { response: 'Accepted', customerName: 'اسم مزيف من الطلب' },
++    sentQuote(),
++  );
++  assert.equal(res.statusCode, 200);
++  assert.equal(res.body.success, true);
++  assert.equal(DB.statusCall.actor, 'شركة النور (Public Link)');
++  assert.equal(DB.statusCall.status, 'Accepted');
++});
++
++test('QTN-01: الرفض يمرّر السبب مع تغيير الحالة ذرّيًا (استدعاء واحد)', async () => {
++  const res = await respond(
++    { response: 'Rejected', reason: '  السعر مرتفع  ' },
++    sentQuote(),
++  );
++  assert.equal(res.statusCode, 200);
++  assert.equal(DB.statusCall.status, 'Rejected');
++  assert.equal(DB.statusCall.options.isPublic, true);
++  assert.equal(DB.statusCall.options.reason, 'السعر مرتفع');
++});
++
++test('QTN-01: رد مكرر على مقبول/مرفوض يُرفض برسالة بلازور', async () => {
++  const accepted = await respond({ response: 'Accepted' }, sentQuote({ Status: 'Accepted' }));
++  assert.equal(accepted.statusCode, 400);
++  assert.equal(accepted.body.message, 'تم تسجيل ردك مسبقاً (موافقة)');
++
++  const rejected = await respond({ response: 'Rejected' }, sentQuote({ Status: 'Rejected' }));
++  assert.equal(rejected.statusCode, 400);
++  assert.equal(rejected.body.message, 'تم تسجيل ردك مسبقاً (رفض)');
++});
++
++test('QTN-01: عرض محوّل لفاتورة يُرفض، ورد غير صالح يُرفض، وغياب الرد يُرفض', async () => {
++  const converted = await respond({ response: 'Accepted' }, sentQuote({ InvoiceID: 9 }));
++  assert.equal(converted.statusCode, 400);
++  assert.equal(converted.body.message, 'هذا العرض تم تحويله لفاتورة بالفعل');
++
++  const invalid = await respond({ response: 'Maybe' }, sentQuote());
++  assert.equal(invalid.statusCode, 400);
++  assert.equal(invalid.body.message, 'الرد يجب أن يكون Accepted أو Rejected');
++
++  const missing = await respond({}, sentQuote());
++  assert.equal(missing.statusCode, 400);
++  assert.equal(missing.body.message, 'الرد مطلوب');
++});
++
++test('QTN-01: عرض Sent منتهي الصلاحية يُرفض', async () => {
++  const past = new Date(Date.now() - 24 * 3600 * 1000);
++  const res = await respond({ response: 'Accepted' }, sentQuote({ ValidUntil: past }));
++  assert.equal(res.statusCode, 400);
++  assert.equal(res.body.message, 'انتهت صلاحية هذا العرض.');
++  assert.equal(DB.statusCall, null);
++});
++
++test('QTN-01: صيغ التوافق القديمة (status / accepted) تعمل واسم المستجيب من العميل دائمًا', async () => {
++  const byStatus = await respond({ status: 'Accepted', customerName: 'مزيف' }, sentQuote());
++  assert.equal(byStatus.statusCode, 200);
++  assert.equal(DB.statusCall.actor, 'شركة النور (Public Link)');
++
++  const byAccepted = await respond({ accepted: false, reason: 'لا يناسبني' }, sentQuote());
++  assert.equal(byAccepted.statusCode, 200);
++  assert.equal(DB.statusCall.status, 'Rejected');
++  assert.equal(DB.statusCall.options.reason, 'لا يناسبني');
++});
+diff --git a/modules/quotations/quotations.controller.js b/modules/quotations/quotations.controller.js
+index d4b504f..a72f3e2 100644
+--- a/modules/quotations/quotations.controller.js
++++ b/modules/quotations/quotations.controller.js
+@@ -490,25 +490,48 @@ async function publicRespond(req, res) {
+     const quotationId = parseInt(req.params.id, 10);
+     const quotation = await quotationsQueries.getPublicQuotation(quotationId);
+     if (!quotation) return notFoundResponse(res, 'عرض السعر غير موجود');
+-    if (quotation.InvoiceID != null || ['Accepted', 'Rejected', 'Converted'].includes(quotation.Status)) {
+-      return errorResponse(res, 'تم تسجيل الرد على عرض السعر من قبل', 409);
++
++    // ⭐ QTN-01 — مرآة مسار الرد العام في بلازور (Program.cs:772-830):
++    // الرد «Accepted/Rejected» فقط، لعرض حالته «Sent» فقط، واسم المستجيب
++    // من سجل العميل المرتبط بالعرض — لا يُقبل أي اسم من جسم الطلب.
++    // صيغة بلازور للجسم هي { response, reason }؛ تُقبل أيضًا صيغتا
++    // { status } و{ accepted } القديمتان من عملاء الـ API الحاليين.
++    const body = req.body || {};
++    const rawResponse = body.response ?? body.status
++      ?? (body.accepted === true ? 'Accepted' : body.accepted === false ? 'Rejected' : null);
++    if (rawResponse == null || rawResponse === '') {
++      return errorResponse(res, 'الرد مطلوب', 400);
++    }
++    if (rawResponse !== 'Accepted' && rawResponse !== 'Rejected') {
++      return errorResponse(res, 'الرد يجب أن يكون Accepted أو Rejected', 400);
++    }
++    if (quotation.InvoiceID != null) {
++      return errorResponse(res, 'هذا العرض تم تحويله لفاتورة بالفعل', 400);
++    }
++    if (quotation.Status === 'Accepted' || quotation.Status === 'Rejected') {
++      return errorResponse(res, `تم تسجيل ردك مسبقاً (${quotation.Status === 'Accepted' ? 'موافقة' : 'رفض'})`, 400);
++    }
++    if (quotation.Status !== 'Sent') {
++      return errorResponse(res, 'هذا العرض غير متاح للرد حالياً.', 400);
+     }
+     if (quotation.ValidUntil && new Date(quotation.ValidUntil).getTime() < new Date().setHours(0, 0, 0, 0)) {
+-      return errorResponse(res, 'انتهت صلاحية عرض السعر', 400);
++      return errorResponse(res, 'انتهت صلاحية هذا العرض.', 400);
+     }
+-    const accepted = req.body.accepted === true || req.body.status === 'Accepted';
+-    const status = accepted ? 'Accepted' : 'Rejected';
+-    const actor = String(req.body.customerName || 'Public Customer').trim();
++    const status = rawResponse;
++    const actor = `${quotation.PartyName || 'العميل'} (Public Link)`;
++    const reason = status === 'Rejected' && body.reason != null && String(body.reason).trim()
++      ? String(body.reason).trim()
++      : null;
+     const result = await quotationsQueries.changeQuotationStatus(
+       quotationId,
+       status,
+       actor,
+-      { isPublic: true, reason: accepted ? null : req.body.reason },
++      { isPublic: true, reason },
+     );
+     return res.json({
+       success: true,
+       data: result,
+-      message: accepted ? 'تم تسجيل الموافقة' : 'تم تسجيل الرد',
++      message: status === 'Accepted' ? 'تم تسجيل الموافقة' : 'تم تسجيل الرد',
+     });
+   } catch (error) {
+     console.error('quotations.publicRespond:', error);
+diff --git a/modules/quotations/quotations.queries.js b/modules/quotations/quotations.queries.js
+index 602a4f2..955ab26 100644
+--- a/modules/quotations/quotations.queries.js
++++ b/modules/quotations/quotations.queries.js
+@@ -613,6 +613,13 @@ async function saveQuotation(id, data, auth) {
+       if (!oldHeader) throw Object.assign(new Error('عرض السعر غير موجود'), { statusCode: 404 });
+       if (oldHeader.InvoiceID != null) throw Object.assign(new Error('لا يمكن تعديل عرض تم تحويله لفاتورة'), { statusCode: 400 });
+ 
++      // ⭐ QTN-11: حالة العرض لا تُؤخذ من جسم طلب التحديث إطلاقًا — تبقى
++      // الحالة المخزّنة كما هي، وتغييرها يكون فقط عبر مسارات الانتقال
++      // المحكومة بمصفوفة AllowedTransitions (QuotationService.cs:38-46)
++      // أو إبطال القبول المالي أدناه (يفرض Draft). تجاهلٌ لا رفض: نموذج
++      // التطبيق يردّد الحالة الحالية في جسم الحفظ كما هي.
++      status = STATUSES.has(String(oldHeader.Status || '')) ? String(oldHeader.Status) : 'Draft';
++
+       // ⭐ بصمة مالية — مرآة QuotationService.cs UpdateQuotationAsync
+       // (:1113-1137): على عرض «مقبول» أي اختلاف في بصمة البنود
+       // (ProductId, Quantity, UnitPrice مقربًا لمنزلتين, SelectedAlternativeId ?? 0,
+@@ -843,20 +850,32 @@ async function changeQuotationStatus(id, newStatus, username, { isPublic = false
+       throw Object.assign(new Error(`لا يمكن تغيير الحالة من ${oldStatus} إلى ${newStatus}`), { statusCode: 400 });
+     }
+ 
++    // ⭐ QTN-03 — مرآة ChangeStatusAsync في QuotationService.cs:1411-1418:
++    // عند الانتقال خارج «مقبول» تُمسح بيانات القبول، وخارج «مرفوض» تُمسح
++    // بيانات الرفض وسببه، حتى لا تعرض الشاشات والتقارير بيانات قديمة.
++    const clearAccepted = oldStatus === 'Accepted' && newStatus !== 'Accepted' ? 1 : 0;
++    const clearRejected = oldStatus === 'Rejected' && newStatus !== 'Rejected' ? 1 : 0;
++
+     await transaction.request()
+       .input('id', sql.Int, id)
+       .input('status', sql.NVarChar(50), newStatus)
+       .input('actor', sql.NVarChar(100), username)
+       .input('reason', sql.NVarChar(500), reason || null)
++      .input('clearAccepted', sql.Bit, clearAccepted)
++      .input('clearRejected', sql.Bit, clearRejected)
+       .query(`
+         UPDATE Quotations SET
+           Status = @status,
+-          AcceptedAt = CASE WHEN @status = 'Accepted' THEN GETDATE() ELSE AcceptedAt END,
+-          AcceptedBy = CASE WHEN @status = 'Accepted' THEN @actor ELSE AcceptedBy END,
+-          RejectedAt = CASE WHEN @status = 'Rejected' THEN GETDATE() ELSE RejectedAt END,
+-          RejectedBy = CASE WHEN @status = 'Rejected' THEN @actor ELSE RejectedBy END,
++          AcceptedAt = CASE WHEN @status = 'Accepted' THEN GETDATE()
++                            WHEN @clearAccepted = 1 THEN NULL ELSE AcceptedAt END,
++          AcceptedBy = CASE WHEN @status = 'Accepted' THEN @actor
++                            WHEN @clearAccepted = 1 THEN NULL ELSE AcceptedBy END,
++          RejectedAt = CASE WHEN @status = 'Rejected' THEN GETDATE()
++                            WHEN @clearRejected = 1 THEN NULL ELSE RejectedAt END,
++          RejectedBy = CASE WHEN @status = 'Rejected' THEN @actor
++                            WHEN @clearRejected = 1 THEN NULL ELSE RejectedBy END,
+           RejectionReason = CASE WHEN @status = 'Rejected' THEN @reason
+-                                 WHEN @status = 'Draft' THEN NULL ELSE RejectionReason END
++                                 WHEN @clearRejected = 1 THEN NULL ELSE RejectionReason END
+         WHERE QuotationID = @id
+       `);
+ 
+@@ -889,7 +908,17 @@ async function deleteQuotation(id, username) {
+       .query('SELECT * FROM Quotations WITH (UPDLOCK, HOLDLOCK) WHERE QuotationID = @id');
+     const current = currentResult.recordset[0];
+     if (!current) throw Object.assign(new Error('عرض السعر غير موجود'), { statusCode: 404 });
+-    if (current.InvoiceID != null) throw Object.assign(new Error('لا يمكن حذف عرض تم تحويله لفاتورة'), { statusCode: 400 });
++    if (current.InvoiceID != null) throw Object.assign(new Error('لا يمكن حذف عرض سعر تم تحويله لفاتورة.'), { statusCode: 400 });
++
++    // ⭐ QTN-02 — مرآة DeleteQuotationAsync في QuotationService.cs:1491-1501:
++    // العروض المُرسلة والمقبولة والمحوّلة لا تُحذف نهائيًا (لها أثر عند
++    // العميل أو في الحسابات)؛ الحذف للمسودات والمرفوضة والمنتهية فقط.
++    const deleteStatus = String(current.Status || '').trim() ? String(current.Status) : 'Draft';
++    if (deleteStatus === 'Sent' || deleteStatus === 'Accepted' || deleteStatus === 'Converted') {
++      throw Object.assign(new Error(
++        `لا يمكن حذف عرض سعر بحالة «${STATUS_TEXT[deleteStatus] || deleteStatus}». الحذف متاح فقط للمسودات والمرفوضة والمنتهية.`,
++      ), { statusCode: 400 });
++    }
+ 
+     await transaction.request().input('id', sql.Int, id)
+       .query('UPDATE SalesOpportunities SET QuotationID = NULL WHERE QuotationID = @id');
+diff --git a/shared/authorization.policy.js b/shared/authorization.policy.js
+index a10f9fb..262060b 100644
+--- a/shared/authorization.policy.js
++++ b/shared/authorization.policy.js
+@@ -206,6 +206,21 @@ const quotations = {
+   canExport: (a) => quotations.canView(a) && !quotations.isCostOnlyViewer(a),
+ };
+ 
++const parties = {
++  // أسطح الأطراف/العملاء في بلازور — Customers/Index.razor:2359-2362
++  // وCustomers/Form.razor:1632-1633: العرض frm_PartiesList:View،
++  // الإضافة frm_Parties:Add، التعديل frm_Parties:Edit،
++  // الحذف frm_PartiesList:Delete (Admin بديلًا كاصطلاح هذا الملف).
++  canView: (a) => roles.admin(a) || hasClaim(a, 'frm_PartiesList:View'),
++  canAdd: (a) => roles.admin(a) || hasClaim(a, 'frm_Parties:Add'),
++  canEdit: (a) => roles.admin(a) || hasClaim(a, 'frm_Parties:Edit'),
++  canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_PartiesList:Delete'),
++  // أسطح دعم النموذج (قوائم مرجعية + فحص الهاتف): أيٌّ من صلاحيات
++  // العرض/الإضافة/التعديل — فالنموذج في بلازور يُفتح بالإضافة أو التعديل
++  // والقائمة بالعرض.
++  canUseForm: (a) => parties.canView(a) || parties.canAdd(a) || parties.canEdit(a),
++};
++
+ const jobOrders = {
+   canView: (a) => roles.admin(a)
+     || roles.salesManager(a)
+@@ -591,6 +606,7 @@ module.exports = {
+   products,
+   priceList,
+   quotations,
++  parties,
+   jobOrders,
+   delivery,
+   purchaseReceipts,

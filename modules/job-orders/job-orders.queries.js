@@ -8,9 +8,12 @@ const intValue = (value, fallback = 0) => {
 function buildWhere(request, filters = {}, options = {}) {
   const clauses = [
     `(t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')`,
+    // تعريف قائمة الأوامر — مرآة JobOrders.razor:610-613 حرفيًا (INV-11):
+    // بيع غير ملغاة + شراء غير ملغاة بشرط ألا تكون مرآة
+    // (ReferenceType لا يبدأ بـ "MirrorOf:").
     `(
       t.TransactionType = 'Sale'
-      OR (t.TransactionType = 'Purchase' AND t.ReferenceType = 'PurchaseInvoice')
+      OR (t.TransactionType = 'Purchase' AND (t.ReferenceType IS NULL OR t.ReferenceType NOT LIKE 'MirrorOf:%'))
     )`,
   ];
   if (filters.type === 'sale') clauses.push(`t.TransactionType = 'Sale'`);
@@ -150,7 +153,7 @@ async function getJobOrderById(id) {
         AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
         AND (
           t.TransactionType = 'Sale'
-          OR (t.TransactionType = 'Purchase' AND t.ReferenceType = 'PurchaseInvoice')
+          OR (t.TransactionType = 'Purchase' AND (t.ReferenceType IS NULL OR t.ReferenceType NOT LIKE 'MirrorOf:%'))
         )
     `);
   const header = headerResult.recordset[0];
@@ -219,7 +222,7 @@ async function updateDueDate(id, dueDate, notes, username) {
         WHERE TransactionID = @id
           AND (
             TransactionType = 'Sale'
-            OR (TransactionType = 'Purchase' AND ReferenceType = 'PurchaseInvoice')
+            OR (TransactionType = 'Purchase' AND (ReferenceType IS NULL OR ReferenceType NOT LIKE 'MirrorOf:%'))
           )
       `);
     const current = currentResult.recordset[0];

@@ -116,21 +116,71 @@ async function getClientById(id) {
   return client;
 }
 
-// التحقق من وجود اسم العميل
-async function checkClientNameExists(partyName, excludeId = null) {
-  const pool = await connectDB();
+// ============================================================
+// تحققات الحفظ — مرآة PartyService.SavePartyAsync في بلازور
+// (Services/PartyService.cs:276-309 للإضافة و:327-354 للتعديل
+// وValidatePhone في :613-642). لا قاعدة «الاسم وحده» في بلازور:
+// الرفض لتكرار الهاتف/الهاتف الثاني متقاطعًا عبر كل الأطراف
+// (بلا قيد نشاط أو نوع)، وللاسم+الهاتف معًا عند الإضافة فقط.
+// ============================================================
+function validatePartyPhone(phone) {
+  if (phone == null || String(phone).trim() === '') return null;
+  const original = String(phone);
+  const cleaned = original.trim().replace(/ /g, '').replace(/-/g, '');
+  if (cleaned.length < 10) return `رقم الهاتف ${original} قصير جداً (أقل من 10 أرقام)`;
+  if (cleaned.length > 15) return `رقم الهاتف ${original} طويل جداً (أكثر من 15 رقم)`;
+  const toCheck = cleaned.startsWith('+') ? cleaned.slice(1) : cleaned;
+  if (!/^\d+$/.test(toCheck)) return `رقم الهاتف ${original} يحتوي على حروف غير صالحة`;
+  if (cleaned.startsWith('01') && cleaned.length !== 11) return 'رقم الهاتف المصري لازم يكون 11 رقم';
+  if (cleaned.startsWith('+201') && cleaned.length !== 13) return 'رقم الهاتف المصري الدولي لازم يكون 13 رقم';
+  return null;
+}
+
+// بحث متقاطع: الرقم في Phone أو Phone2 لأي طرف (كل الأنواع، نشطًا أو لا).
+async function findPartyByPhone(pool, phone, excludeId = null) {
   const request = pool.request()
-    .input('partyName', sql.NVarChar(200), partyName);
-  
-  let query = 'SELECT PartyID FROM Parties WHERE PartyName = @partyName AND IsActive = 1';
-  
+    .input('phone', sql.NVarChar(50), phone);
+  let query = `
+    SELECT TOP 1 PartyID, PartyName, Phone, Phone2
+    FROM Parties
+    WHERE (Phone = @phone OR Phone2 = @phone)
+  `;
   if (excludeId) {
     request.input('excludeId', sql.Int, excludeId);
     query += ' AND PartyID != @excludeId';
   }
-  
   const result = await request.query(query);
-  return result.recordset.length > 0;
+  return result.recordset.length > 0 ? result.recordset[0] : null;
+}
+
+async function assertPartySaveAllowed(pool, clientData, excludeId, isNew) {
+  const phone = clientData.phone != null ? String(clientData.phone) : '';
+  const phone2 = clientData.phone2 != null ? String(clientData.phone2) : '';
+
+  if (phone.trim() !== '') {
+    const formatError = validatePartyPhone(phone);
+    if (formatError) throw Object.assign(new Error(formatError), { statusCode: 400 });
+    if (await findPartyByPhone(pool, phone, excludeId)) {
+      throw Object.assign(new Error(`رقم الهاتف ${phone} مسجل بالفعل لعميل آخر`), { statusCode: 400 });
+    }
+  }
+
+  if (phone2.trim() !== '') {
+    if (await findPartyByPhone(pool, phone2, excludeId)) {
+      throw Object.assign(new Error(`رقم الهاتف ${phone2} مسجل بالفعل لعميل آخر`), { statusCode: 400 });
+    }
+  }
+
+  // الاسم+الهاتف معًا — عند الإضافة فقط كما في بلازور (نسخة التعديل بلا هذا الفحص).
+  if (isNew) {
+    const result = await pool.request()
+      .input('partyName', sql.NVarChar(200), clientData.partyName)
+      .input('phone', sql.NVarChar(50), clientData.phone || null)
+      .query('SELECT TOP 1 PartyID FROM Parties WHERE PartyName = @partyName AND Phone = @phone');
+    if (result.recordset.length > 0) {
+      throw Object.assign(new Error('يوجد عميل بنفس الاسم ورقم الهاتف'), { statusCode: 400 });
+    }
+  }
 }
 
 // مزامنة جهات الاتصال — مرآة PartyService.SavePartyAsync:
@@ -229,6 +279,7 @@ function bindPartyFields(request, clientData) {
 // (CustomerStage = dto.CustomerStage ?? CustomerStages.Lead).
 async function createClient(clientData) {
   const pool = await connectDB();
+  await assertPartySaveAllowed(pool, clientData, null, true);
   const result = await bindPartyFields(pool.request(), clientData)
     .input('createdBy', sql.NVarChar(100), clientData.createdBy)
     .query(`
@@ -256,6 +307,7 @@ async function createClient(clientData) {
 // تعديل عميل — الحقول الكاملة + LastUpdatedBy/At كما في بلازور.
 async function updateClient(id, clientData) {
   const pool = await connectDB();
+  await assertPartySaveAllowed(pool, clientData, Number(id) || null, false);
   await bindPartyFields(pool.request(), clientData)
     .input('id', sql.Int, id)
     .input('updatedBy', sql.NVarChar(100), clientData.updatedBy || clientData.createdBy || null)
@@ -331,40 +383,19 @@ async function getReferralSources() {
   return result.recordset;
 }
 
-// التحقق من وجود رقم الهاتف
+// التحقق من وجود رقم الهاتف — نفس نطاق فحص التكرار عند الحفظ في بلازور:
+// متقاطعًا (Phone/Phone2) عبر كل الأطراف بلا قيد نشاط أو نوع طرف.
 async function checkPhoneExists(phone, phone2 = null, excludeId = null) {
   const pool = await connectDB();
-  const request = pool.request();
-  
-  let conditions = [];
-  
   if (phone) {
-    request.input('phone', sql.NVarChar(50), phone);
-    conditions.push('(Phone = @phone OR Phone2 = @phone)');
+    const found = await findPartyByPhone(pool, phone, excludeId);
+    if (found) return found;
   }
-  
   if (phone2) {
-    request.input('phone2', sql.NVarChar(50), phone2);
-    conditions.push('(Phone = @phone2 OR Phone2 = @phone2)');
+    const found = await findPartyByPhone(pool, phone2, excludeId);
+    if (found) return found;
   }
-  
-  if (conditions.length === 0) {
-    return null;
-  }
-  
-  let query = `
-    SELECT PartyID, PartyName, Phone, Phone2 
-    FROM Parties 
-    WHERE IsActive = 1 AND PartyType = 1 AND (${conditions.join(' OR ')})
-  `;
-  
-  if (excludeId) {
-    request.input('excludeId', sql.Int, excludeId);
-    query += ` AND PartyID != @excludeId`;
-  }
-  
-  const result = await request.query(query);
-  return result.recordset.length > 0 ? result.recordset[0] : null;
+  return null;
 }
 
 // دفعات العميل المقدمة — GetCustomerAdvancesAsync (InvoiceService.cs:
@@ -403,7 +434,8 @@ module.exports = {
   searchClients,
   getClientsSummary,
   getClientById,
-  checkClientNameExists,
+  validatePartyPhone,
+  findPartyByPhone,
   checkPhoneExists,
   createClient,
   updateClient,

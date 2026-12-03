@@ -628,6 +628,8 @@ async function quotations(pool, ranges, scope, today) {
 // ─── المخزون — InventoryAsync:1389 + StockService.GetStockValueAsync:859 ───
 // قيمة المخزون: كمية > 0 في مخازن نشطة × تكلفة باقة Premium افتراضيًا
 // (PurchasePrice ?? CClass ?? Elite)، والبيع SuggestedSalePrice بنفس السقوط.
+// INV-09: استبعاد منتجات العملاء كما في GetStockValueAsync:859
+// (‏!p.Customer.HasValue) — بلازور نفسه يأخذ قيمة اللوحة من هذه الدالة.
 async function inventory(pool, branchId, scope, today) {
   const valueRows = await fin._internal.request(pool, [['branchId', sql.Int, branchId]], `
     SELECT sl.ProductID AS ProductId, p.ProductName, sl.WarehouseID AS WarehouseId, w.WarehouseName, sl.Quantity,
@@ -636,7 +638,7 @@ async function inventory(pool, branchId, scope, today) {
     FROM StockLevels sl
     INNER JOIN Warehouses w ON w.WarehouseID = sl.WarehouseID AND ISNULL(w.IsActive, 1) = 1
     INNER JOIN Products p ON p.ProductID = sl.ProductID
-    WHERE sl.Quantity > 0 ${branchId ? 'AND w.BranchID = @branchId' : ''}`);
+    WHERE sl.Quantity > 0 AND p.Customer IS NULL ${branchId ? 'AND w.BranchID = @branchId' : ''}`);
   const dto = {
     TotalCostValue: money(valueRows.reduce((s, r) => s + Number(r.Quantity || 0) * Number(r.UnitCost || 0), 0)),
     TotalSaleValue: money(valueRows.reduce((s, r) => s + Number(r.Quantity || 0) * Number(r.UnitSale || 0), 0)),

@@ -104,6 +104,12 @@ async function getFollowUps(filters = {}) {
   const scope = (filters.scope || 'all').toString().toLowerCase();
   const source = (filters.source || 'all').toString().toLowerCase();
   const employeeId = toInt(filters.employeeId);
+  // CRM-03 (آلية مشتركة مع المهام): القطع الزمني من الجلسة — هذه الوحدة
+  // هي مرآة دمج TaskService.GetTasksAsync نفسه، وبلازور يطبّق القطع على
+  // مصادره الثلاثة (TaskService.cs:34-35 مهام، :161-162 تفاعلات الليدات،
+  // :211-212 مهام ليدات) على CreatedAt في كل مصدر.
+  const accessFrom = filters.accessFrom ? new Date(filters.accessFrom) : null;
+  const hasAccessFrom = accessFrom && !Number.isNaN(accessFrom.getTime());
   const limit = Math.min(400, Math.max(1, toInt(filters.limit, 150)));
   const search = filters.search ? String(filters.search).trim() : '';
 
@@ -124,6 +130,10 @@ async function getFollowUps(filters = {}) {
     if (employeeId) {
       req.input('empLead', sql.Int, employeeId);
       where += ` AND (i.EmployeeId = @empLead OR l.AssignedEmployeeId = @empLead)`;
+    }
+    if (hasAccessFrom) {
+      req.input('accessFromLead', sql.DateTime, accessFrom);
+      where += ` AND i.CreatedAt >= @accessFromLead`;
     }
     if (search) {
       req.input('qLead', sql.NVarChar(120), `%${search}%`);
@@ -189,6 +199,10 @@ async function getFollowUps(filters = {}) {
     if (employeeId) {
       req.input('empTask', sql.Int, employeeId);
       where += ` AND (t.AssignedTo = @empTask OR o.EmployeeID = @empTask)`;
+    }
+    if (hasAccessFrom) {
+      req.input('accessFromTask', sql.DateTime, accessFrom);
+      where += ` AND t.CreatedAt >= @accessFromTask`;
     }
     if (search) {
       req.input('qTask', sql.NVarChar(120), `%${search}%`);

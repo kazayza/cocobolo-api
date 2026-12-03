@@ -206,6 +206,21 @@ const quotations = {
   canExport: (a) => quotations.canView(a) && !quotations.isCostOnlyViewer(a),
 };
 
+const parties = {
+  // أسطح الأطراف/العملاء في بلازور — Customers/Index.razor:2359-2362
+  // وCustomers/Form.razor:1632-1633: العرض frm_PartiesList:View،
+  // الإضافة frm_Parties:Add، التعديل frm_Parties:Edit،
+  // الحذف frm_PartiesList:Delete (Admin بديلًا كاصطلاح هذا الملف).
+  canView: (a) => roles.admin(a) || hasClaim(a, 'frm_PartiesList:View'),
+  canAdd: (a) => roles.admin(a) || hasClaim(a, 'frm_Parties:Add'),
+  canEdit: (a) => roles.admin(a) || hasClaim(a, 'frm_Parties:Edit'),
+  canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_PartiesList:Delete'),
+  // أسطح دعم النموذج (قوائم مرجعية + فحص الهاتف): أيٌّ من صلاحيات
+  // العرض/الإضافة/التعديل — فالنموذج في بلازور يُفتح بالإضافة أو التعديل
+  // والقائمة بالعرض.
+  canUseForm: (a) => parties.canView(a) || parties.canAdd(a) || parties.canEdit(a),
+};
+
 const jobOrders = {
   canView: (a) => roles.admin(a)
     || roles.salesManager(a)
@@ -576,12 +591,83 @@ const loans = {
     || hasClaim(a, 'frmEmployeeLoans:Delete'),
 };
 
+// ============================================================
+// Phase 0 — CRM (CRM-11): بوابات وحدات الليدات/الفرص/المهام/التفاعلات.
+// مرآة بلازور حرفيًا:
+//  - الليدات: LeadsCrmPermissions.cs:9-12 — View/Add/Edit/Delete على
+//    frm_LeadsCRM، والتحويل = Edit (CanConvert)، ولوحة الليدات بأدوار
+//    CanViewDashboard (Admin/SalesManager/SocialView/GeneralManager/
+//    SocialManager).
+//  - الفرص: شاشة CrmOpportunities.razor:1147-1150 — View/Add/Edit/Delete
+//    على frmNewInteraction (والشاشة نفسها في خريطة الشاشات/القائمة
+//    frmSalesPipeline:View — ZakiScreenMap.cs:61)، وإدارة طلبات الإغلاق
+//    والغلق المباشر بأدوار Admin/SalesManager/GeneralManager
+//    (CrmOpportunities.razor:1151-1152).
+//  - المهام: شاشة مهام المتابعة frmDailyTasks:View (ZakiScreenMap.cs:63 +
+//    SidebarNav) — لا توجد في بلازور مطالبات Add/Edit/Delete منفصلة
+//    للمهام (صفحة CrmTasks بلا بوابات كتابة؛ الاستثناء الوحيد frmTasks:Export
+//    للتصدير)، فالكتابة هنا على مطالبة الوحدة نفسها.
+//  - التفاعلات: سجل التواصلات frmInteractionsLog:View (ZakiScreenMap.cs:69)
+//    والتواصل الجديد frmNewInteraction:View/Add (ZakiScreenMap.cs:62).
+//  - رؤية الكل (تجاوز النطاق الذاتي): مديرو CRM في بلازور — Admin/
+//    GeneralManager/AccountManager (B2bCrmPermissions.CanViewAll) +
+//    SalesManager (CanViewDashboard + إدارة الإغلاق). من عداهم — ولو حمل
+//    مطالبة الوحدة — نطاقه ذاتي من جلسته (MyLeads.razor:513-521).
+// ============================================================
+const crmViewAll = (a) => roles.admin(a)
+  || roles.generalManager(a)
+  || roles.accountManager(a)
+  || roles.salesManager(a);
+
+const crm = {
+  canViewAll: crmViewAll,
+  leads: {
+    canView: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:View'),
+    canAdd: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Add'),
+    canEdit: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Edit'),
+    canConvert: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Edit'),
+    canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Delete'),
+    canViewDashboard: (a) => roles.admin(a)
+      || roles.salesManager(a)
+      || roles.generalManager(a)
+      || isRole(a, 'SocialView')
+      || isRole(a, 'SocialManager'),
+    canViewAll: crmViewAll,
+  },
+  opportunities: {
+    canView: (a) => roles.admin(a)
+      || hasAnyClaim(a, 'frmNewInteraction:View', 'frmSalesPipeline:View'),
+    canAdd: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Add'),
+    canEdit: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Edit'),
+    canDelete: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Delete'),
+    canManageClosure: (a) => roles.admin(a)
+      || roles.salesManager(a)
+      || roles.generalManager(a),
+    canDirectClose: (a) => roles.admin(a)
+      || roles.salesManager(a)
+      || roles.generalManager(a),
+    canViewAll: crmViewAll,
+  },
+  tasks: {
+    canView: (a) => roles.admin(a) || hasClaim(a, 'frmDailyTasks:View'),
+    canMutate: (a) => roles.admin(a) || hasClaim(a, 'frmDailyTasks:View'),
+    canViewAll: crmViewAll,
+  },
+  interactions: {
+    canView: (a) => roles.admin(a)
+      || hasAnyClaim(a, 'frmInteractionsLog:View', 'frmNewInteraction:View'),
+    canCreate: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Add'),
+    canViewAll: crmViewAll,
+  },
+};
+
 module.exports = {
   norm,
   isRole,
   hasClaim,
   hasAnyClaim,
   roles,
+  crm,
   generalTasks,
   invoices,
   payments,
@@ -591,6 +677,7 @@ module.exports = {
   products,
   priceList,
   quotations,
+  parties,
   jobOrders,
   delivery,
   purchaseReceipts,

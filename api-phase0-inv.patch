@@ -1,0 +1,616 @@
+diff --git a/modules/executive-cockpit/executive-cockpit.queries.js b/modules/executive-cockpit/executive-cockpit.queries.js
+index 6edf907..836bdcb 100644
+--- a/modules/executive-cockpit/executive-cockpit.queries.js
++++ b/modules/executive-cockpit/executive-cockpit.queries.js
+@@ -628,6 +628,8 @@ async function quotations(pool, ranges, scope, today) {
+ // ─── المخزون — InventoryAsync:1389 + StockService.GetStockValueAsync:859 ───
+ // قيمة المخزون: كمية > 0 في مخازن نشطة × تكلفة باقة Premium افتراضيًا
+ // (PurchasePrice ?? CClass ?? Elite)، والبيع SuggestedSalePrice بنفس السقوط.
++// INV-09: استبعاد منتجات العملاء كما في GetStockValueAsync:859
++// (‏!p.Customer.HasValue) — بلازور نفسه يأخذ قيمة اللوحة من هذه الدالة.
+ async function inventory(pool, branchId, scope, today) {
+   const valueRows = await fin._internal.request(pool, [['branchId', sql.Int, branchId]], `
+     SELECT sl.ProductID AS ProductId, p.ProductName, sl.WarehouseID AS WarehouseId, w.WarehouseName, sl.Quantity,
+@@ -636,7 +638,7 @@ async function inventory(pool, branchId, scope, today) {
+     FROM StockLevels sl
+     INNER JOIN Warehouses w ON w.WarehouseID = sl.WarehouseID AND ISNULL(w.IsActive, 1) = 1
+     INNER JOIN Products p ON p.ProductID = sl.ProductID
+-    WHERE sl.Quantity > 0 ${branchId ? 'AND w.BranchID = @branchId' : ''}`);
++    WHERE sl.Quantity > 0 AND p.Customer IS NULL ${branchId ? 'AND w.BranchID = @branchId' : ''}`);
+   const dto = {
+     TotalCostValue: money(valueRows.reduce((s, r) => s + Number(r.Quantity || 0) * Number(r.UnitCost || 0), 0)),
+     TotalSaleValue: money(valueRows.reduce((s, r) => s + Number(r.Quantity || 0) * Number(r.UnitSale || 0), 0)),
+diff --git a/modules/inventory/inventory-phase0.test.js b/modules/inventory/inventory-phase0.test.js
+new file mode 100644
+index 0000000..a65272e
+--- /dev/null
++++ b/modules/inventory/inventory-phase0.test.js
+@@ -0,0 +1,278 @@
++// اختبارات مُحاكاة (stubbed) لبندي المرحلة ٠ في المخزون — بلا قاعدة حية.
++// INV-06: الإدخال اليدوي «In» فقط بأسباب القائمة المغلقة وختم التسمية
++//   (بلازور StockService.AddStockEntryAsync:198,229-257 + StockEntry.razor:112-117).
++// INV-09: استبعاد منتجات العملاء (Products.Customer IS NOT NULL) من المستويات
++//   والقيمة (بلازور StockService:140 وGetStockValueAsync:859).
++// المُحاكي يطبّق شرط الاستبعاد فقط إن ورد حرفيًا في نص الاستعلام،
++// حتى يفشل الاختبار فعليًا عند غياب الشرط من SQL.
++// التشغيل: node --test modules/inventory/inventory-phase0.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++const state = { store: null };
++let nextTxId;
++
++function resetStore() {
++  nextTxId = 9000;
++  state.store = {
++    warehouses: [
++      { WarehouseID: 1, WarehouseName: 'المخزن الرئيسي', Location: null, IsActive: 1, Notes: null, BranchID: 10 },
++      { WarehouseID: 2, WarehouseName: 'مخزن معطّل', Location: null, IsActive: 0, Notes: null, BranchID: 10 },
++    ],
++    branches: [
++      { BranchID: 10, BranchNameAr: 'الفرع الرئيسي', BranchNameEn: 'Main' },
++    ],
++    products: [
++      {
++        ProductID: 100, ProductName: 'كرسي سفرة', ProductDescription: 'خشب زان', Customer: null,
++        PurchasePrice: 500, PurchasePriceCClass: null, PurchasePriceElite: null,
++        SuggestedSalePrice: 800, SuggestedSalePriceCClass: null, SuggestedSalePriceElite: null,
++      },
++      {
++        ProductID: 200, ProductName: 'طاولة عميل مخصصة', ProductDescription: '', Customer: 55,
++        PurchasePrice: 900, PurchasePriceCClass: null, PurchasePriceElite: null,
++        SuggestedSalePrice: 1500, SuggestedSalePriceCClass: null, SuggestedSalePriceElite: null,
++      },
++    ],
++    stockLevels: [
++      { StockLevelID: 1, ProductID: 100, WarehouseID: 1, Quantity: 5, LastUpdatedAt: null },
++      { StockLevelID: 2, ProductID: 200, WarehouseID: 1, Quantity: 7, LastUpdatedAt: null },
++    ],
++    stockTransactions: [],
++  };
++}
++resetStore();
++
++const productById = (id) => state.store.products.find((p) => p.ProductID === Number(id));
++const levelQty = (productId, warehouseId) => {
++  const l = state.store.stockLevels.find((x) => x.ProductID === productId && x.WarehouseID === warehouseId);
++  return l ? l.Quantity : 0;
++};
++
++function executeQuery(rawText, p) {
++  const text = rawText.replace(/\s+/g, ' ');
++  const s = state.store;
++
++  // مخزن بالمعرف (فحص النشاط في الإدخال اليدوي)
++  if (text.includes('FROM Warehouses WHERE WarehouseID = @warehouseId')) {
++    const w = s.warehouses.find((x) => x.WarehouseID === Number(p.warehouseId));
++    return { recordset: w ? [w] : [] };
++  }
++  // منتج بالمعرف (فحص منتج العميل)
++  if (text.includes('SELECT ProductID, Customer FROM Products WHERE ProductID = @productId')) {
++    const pr = productById(p.productId);
++    return { recordset: pr ? [{ ProductID: pr.ProductID, Customer: pr.Customer }] : [] };
++  }
++  // إدراج حركة مخزون
++  if (text.includes('INSERT INTO StockTransactions')) {
++    const row = {
++      TransactionID: nextTxId++,
++      ProductID: p.productId, WarehouseID: p.warehouseId,
++      TransactionType: p.transactionType, Quantity: p.quantity,
++      ReferenceID: p.referenceId, ReferenceType: p.referenceType,
++      UnitPrice: p.unitPrice, TotalAmount: p.totalAmount,
++      Notes: p.notes, CreatedBy: p.createdBy,
++    };
++    s.stockTransactions.push(row);
++    return { recordset: [{ TransactionID: row.TransactionID }] };
++  }
++  // رفع/إنشاء مستوى مخزون (مسار الإدخال اليدوي)
++  if (text.includes('IF EXISTS (SELECT 1 FROM StockLevels')) {
++    const existing = s.stockLevels.find((x) => x.ProductID === Number(p.productId) && x.WarehouseID === Number(p.warehouseId));
++    if (existing) existing.Quantity += p.quantity;
++    else s.stockLevels.push({ StockLevelID: 99, ProductID: Number(p.productId), WarehouseID: Number(p.warehouseId), Quantity: p.quantity, LastUpdatedAt: null });
++    return { recordset: [] };
++  }
++  // قائمة المخازن مع مجاميع المستويات — الاستبعاد يُطبَّق فقط إن ورد شرطه في SQL
++  if (text.includes('FROM Warehouses w') && text.includes('ProductsCount')) {
++    const excludeCustomers = text.includes('p.Customer IS NOT NULL');
++    const rows = s.warehouses.map((w) => {
++      const levels = s.stockLevels.filter((l) => l.WarehouseID === w.WarehouseID
++        && (!excludeCustomers || productById(l.ProductID).Customer == null));
++      return {
++        ...w, BranchId: w.BranchID, BranchNameAr: 'الفرع الرئيسي', BranchName: 'Main',
++        ProductsCount: levels.filter((l) => l.Quantity !== 0).length,
++        TotalQuantity: levels.reduce((sum, l) => sum + l.Quantity, 0),
++      };
++    });
++    return { recordset: rows };
++  }
++  // مستويات المخزون — الاستبعاد يُطبَّق فقط إن ورد «p.Customer IS NULL» في SQL
++  if (text.includes('FROM StockLevels sl') && text.includes('sl.StockLevelID')) {
++    const excludeCustomers = text.includes('p.Customer IS NULL');
++    let rows = s.stockLevels.map((l) => {
++      const pr = productById(l.ProductID);
++      const w = s.warehouses.find((x) => x.WarehouseID === l.WarehouseID);
++      return {
++        StockLevelID: l.StockLevelID, ProductID: l.ProductID, WarehouseID: l.WarehouseID,
++        Quantity: l.Quantity, LastUpdatedAt: l.LastUpdatedAt,
++        ProductName: pr.ProductName, ProductDescription: pr.ProductDescription,
++        WarehouseName: w.WarehouseName, BranchId: w.BranchID,
++        BranchNameAr: 'الفرع الرئيسي', BranchName: 'Main',
++      };
++    });
++    if (excludeCustomers) rows = rows.filter((r) => productById(r.ProductID).Customer == null);
++    if (p.warehouseId) rows = rows.filter((r) => r.WarehouseID === Number(p.warehouseId));
++    if (p.branchId) rows = rows.filter((r) => r.BranchId === Number(p.branchId));
++    return { recordset: rows };
++  }
++  // قيمة المخزون — صفوف خام؛ الاستبعاد يُطبَّق فقط إن ورد شرطه في SQL
++  if (text.includes('FROM StockLevels sl') && text.includes('SuggestedSalePriceElite')) {
++    const excludeCustomers = text.includes('p.Customer IS NULL');
++    let rows = s.stockLevels
++      .filter((l) => l.Quantity > 0)
++      .map((l) => {
++        const pr = productById(l.ProductID);
++        const w = s.warehouses.find((x) => x.WarehouseID === l.WarehouseID);
++        return {
++          ProductId: l.ProductID, ProductName: pr.ProductName,
++          WarehouseId: l.WarehouseID, WarehouseName: w.WarehouseName,
++          BranchId: w.BranchID, BranchNameAr: 'الفرع الرئيسي',
++          Quantity: l.Quantity,
++          PurchasePrice: pr.PurchasePrice, PurchasePriceCClass: pr.PurchasePriceCClass, PurchasePriceElite: pr.PurchasePriceElite,
++          SuggestedSalePrice: pr.SuggestedSalePrice, SuggestedSalePriceCClass: pr.SuggestedSalePriceCClass, SuggestedSalePriceElite: pr.SuggestedSalePriceElite,
++          _warehouseActive: w.IsActive,
++        };
++      })
++      .filter((r) => r._warehouseActive === 1);
++    if (excludeCustomers) rows = rows.filter((r) => productById(r.ProductId).Customer == null);
++    if (p.branchId) rows = rows.filter((r) => r.BranchId === Number(p.branchId));
++    if (p.warehouseId) rows = rows.filter((r) => r.WarehouseId === Number(p.warehouseId));
++    return { recordset: rows };
++  }
++  throw new Error(`unstubbed query: ${text.slice(0, 160)}`);
++}
++
++class FakeRequest {
++  constructor() { this.params = {}; }
++  input(name, _type, value) { this.params[name] = value; return this; }
++  async query(text) { return executeQuery(text, this.params); }
++}
++class FakeTransaction {
++  constructor(_pool) { this.snapshot = null; }
++  request() { return new FakeRequest(); }
++  async begin() { this.snapshot = structuredClone(state.store); }
++  async commit() { this.snapshot = null; }
++  async rollback() { if (this.snapshot) state.store = this.snapshot; this.snapshot = null; }
++}
++const fakePool = { request: () => new FakeRequest() };
++function NVarCharFn() { return 'NVarChar'; }
++NVarCharFn.MAX = -1;
++const fakeSql = {
++  Int: 'Int', NVarChar: NVarCharFn, Decimal: () => 'Decimal', Date: 'Date',
++  DateTime: 'DateTime', DateTime2: 'DateTime2', Bit: 'Bit', MAX: -1,
++  Transaction: FakeTransaction, Request: FakeRequest,
++};
++const fakeDb = { sql: fakeSql, connectDB: async () => fakePool, getPool: () => fakePool };
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
++
++const q = require('./inventory.queries');
++
++// ── INV-06: الإخراج اليدوي مرفوض ويُوجَّه للتحويل ─────────────────────
++test('INV-06: manual Out is rejected and directed to warehouse transfer, with no writes', async () => {
++  resetStore();
++  await assert.rejects(
++    q.createStockTransaction({
++      productId: 100, warehouseId: 1, branchId: 10,
++      transactionType: 'Out', quantity: 2,
++      referenceType: 'Adjustment', createdBy: 'admin',
++    }),
++    (err) => err.statusCode === 400 && /التحويل المخزني/.test(err.message),
++  );
++  assert.equal(state.store.stockTransactions.length, 0);
++  assert.equal(levelQty(100, 1), 5);
++});
++
++// ── INV-06: سبب خارج القائمة المغلقة مرفوض ───────────────────────────
++test('INV-06: In with a reason outside the closed list is rejected, with no writes', async () => {
++  resetStore();
++  await assert.rejects(
++    q.createStockTransaction({
++      productId: 100, warehouseId: 1, branchId: 10,
++      transactionType: 'In', quantity: 2,
++      referenceType: 'SaleInvoice', createdBy: 'admin',
++    }),
++    (err) => err.statusCode === 400 && /سبب الحركة/.test(err.message),
++  );
++  await assert.rejects(
++    q.createStockTransaction({
++      productId: 100, warehouseId: 1, branchId: 10,
++      transactionType: 'In', quantity: 2, createdBy: 'admin',
++    }),
++    (err) => err.statusCode === 400 && /سبب الحركة/.test(err.message),
++  );
++  assert.equal(state.store.stockTransactions.length, 0);
++  assert.equal(levelQty(100, 1), 5);
++});
++
++// ── INV-06: سبب داخل القائمة يُختم بتسميته على الملاحظات ─────────────
++test('INV-06: In with a listed reason stamps the reason label on notes (label | notes)', async () => {
++  resetStore();
++  const id = await q.createStockTransaction({
++    productId: 100, warehouseId: 1, branchId: 10,
++    transactionType: 'In', quantity: 4, unitPrice: 500,
++    referenceType: 'FactoryReceive', notes: 'دفعة أولى', createdBy: 'admin',
++  });
++  assert.ok(id > 0);
++  const tx = state.store.stockTransactions[0];
++  assert.equal(tx.TransactionType, 'In');
++  assert.equal(tx.ReferenceType, 'FactoryReceive');
++  assert.equal(tx.Notes, 'استلام من المصنع | دفعة أولى');
++  assert.equal(tx.TotalAmount, 2000);
++  assert.equal(levelQty(100, 1), 9);
++});
++
++test('INV-06: In with a listed reason and no notes stamps the label alone', async () => {
++  resetStore();
++  await q.createStockTransaction({
++    productId: 100, warehouseId: 1, branchId: 10,
++    transactionType: 'In', quantity: 1,
++    referenceType: 'OpeningBalance', createdBy: 'admin',
++  });
++  assert.equal(state.store.stockTransactions[0].Notes, 'رصيد افتتاحي');
++  assert.equal(state.store.stockTransactions[0].ReferenceType, 'OpeningBalance');
++});
++
++// ── INV-06: منتج العميل مرفوض في الإدخال اليدوي كما في بلازور ────────
++test('INV-06: customer product is rejected from manual entry', async () => {
++  resetStore();
++  await assert.rejects(
++    q.createStockTransaction({
++      productId: 200, warehouseId: 1, branchId: 10,
++      transactionType: 'In', quantity: 1,
++      referenceType: 'OpeningBalance', createdBy: 'admin',
++    }),
++    (err) => err.statusCode === 400 && /منتجات العملاء/.test(err.message),
++  );
++  assert.equal(state.store.stockTransactions.length, 0);
++});
++
++// ── INV-09: منتج العميل لا يظهر في المستويات ─────────────────────────
++test('INV-09: customer product does not appear in stock levels', async () => {
++  resetStore();
++  const levels = await q.getStockLevels();
++  assert.deepEqual(levels.map((l) => l.ProductID), [100]);
++});
++
++// ── INV-09: منتج العميل لا يدخل قيمة المخزون ولا ملخصها ─────────────
++test('INV-09: customer product is excluded from stock value and its summary', async () => {
++  resetStore();
++  const { rows, summary } = await q.getStockValue({});
++  assert.deepEqual(rows.map((r) => r.ProductId), [100]);
++  assert.equal(summary.TotalProducts, 1);
++  assert.equal(summary.TotalQuantity, 5);
++  assert.equal(summary.TotalCostValue, 5 * 500);
++  assert.equal(summary.TotalSaleValue, 5 * 800);
++});
++
++// ── INV-09: مجاميع المخازن (عدد/كمية) تستبعد منتجات العملاء ──────────
++test('INV-09: warehouse level aggregates exclude customer products', async () => {
++  resetStore();
++  const warehouses = await q.getAllWarehouses();
++  const main = warehouses.find((w) => w.WarehouseID === 1);
++  assert.equal(main.ProductsCount, 1);
++  assert.equal(main.TotalQuantity, 5);
++});
+diff --git a/modules/inventory/inventory.queries.js b/modules/inventory/inventory.queries.js
+index a488703..899ffce 100644
+--- a/modules/inventory/inventory.queries.js
++++ b/modules/inventory/inventory.queries.js
+@@ -9,9 +9,11 @@ async function getAllWarehouses() {
+         w.WarehouseID, w.WarehouseName, w.Location, w.IsActive, w.Notes,
+         w.BranchID AS BranchId, b.BranchNameAr, b.BranchNameEn AS BranchName,
+         ISNULL((SELECT COUNT(*) FROM StockLevels sl
+-                WHERE sl.WarehouseID = w.WarehouseID AND sl.Quantity != 0), 0) AS ProductsCount,
++                WHERE sl.WarehouseID = w.WarehouseID AND sl.Quantity != 0
++                  AND NOT EXISTS (SELECT 1 FROM Products p WHERE p.ProductID = sl.ProductID AND p.Customer IS NOT NULL)), 0) AS ProductsCount,
+         ISNULL((SELECT SUM(sl.Quantity) FROM StockLevels sl
+-                WHERE sl.WarehouseID = w.WarehouseID), 0) AS TotalQuantity
++                WHERE sl.WarehouseID = w.WarehouseID
++                  AND NOT EXISTS (SELECT 1 FROM Products p WHERE p.ProductID = sl.ProductID AND p.Customer IS NOT NULL)), 0) AS TotalQuantity
+       FROM Warehouses w
+       LEFT JOIN Branches b ON w.BranchID = b.BranchID
+       ORDER BY ISNULL(w.IsActive, 0) DESC, b.BranchNameAr, w.WarehouseName
+@@ -57,6 +59,8 @@ async function getBranches() {
+ }
+ 
+ // جلب مستويات المخزون مع الفرع والبحث
++// INV-09: استبعاد منتجات العملاء (Products.Customer IS NOT NULL) من المستويات
++// كما في بلازور StockService (SearchProductsByWarehouseAsync:140 و:859).
+ async function getStockLevels(warehouseId = null, branchId = null, search = null) {
+   const pool = await connectDB();
+   const request = pool.request();
+@@ -71,7 +75,7 @@ async function getStockLevels(warehouseId = null, branchId = null, search = null
+     INNER JOIN Products p ON sl.ProductID = p.ProductID
+     INNER JOIN Warehouses w ON sl.WarehouseID = w.WarehouseID
+     LEFT JOIN Branches b ON w.BranchID = b.BranchID
+-    WHERE 1=1
++    WHERE p.Customer IS NULL
+   `;
+ 
+   if (warehouseId) {
+@@ -178,10 +182,24 @@ function badRequest(message) {
+   return err;
+ }
+ 
++// أسباب الإدخال اليدوي — القائمة المغلقة في بلازور StockEntry.razor:112-117
++// وتسمياتها الحرفية كما في StockService.AddStockEntryAsync:229-237.
++const MANUAL_ENTRY_REASONS = {
++  OpeningBalance: 'رصيد افتتاحي',
++  ShowroomSupply: 'إدخال للمخزن / صالة العرض',
++  FactoryReceive: 'استلام من المصنع',
++  Adjustment: 'تسوية مخزنية',
++};
++
+ // إضافة حركة مخزون — مرآة فحوصات بلازور StockService.AddStockEntryAsync:168-215:
+ // مخزن نشط فقط، مطابقة فرع المخزن للفرع المحدد، رفض منتجات العملاء المخصصة
+ // عند الإدخال، والمبلغ الإجمالي محسوب خادميًا (سعر الوحدة × الكمية) —
+ // لا يُقبل totalAmount من العميل أبدًا.
++// INV-06: الإدخال اليدوي «In» فقط كما في بلازور (:198) — لا إخراج يدوي؛
++// الإخراج يتم عبر التحويل المخزني (TransferStockAsync:303) بفحص كفاية رافض.
++// وسبب الحركة من القائمة المغلقة (StockEntry.razor:112-117) حصرًا،
++// وتُختم تسميته على الملاحظات ويُحفظ رمزه في ReferenceType كما في بلازور
++// (AddStockEntryAsync:229-257).
+ async function createStockTransaction(data) {
+   const pool = await connectDB();
+   const transaction = new sql.Transaction(pool);
+@@ -196,10 +214,25 @@ async function createStockTransaction(data) {
+     if (!Number.isInteger(quantity) || quantity <= 0) {
+       throw badRequest('الكمية يجب أن تكون أكبر من صفر.');
+     }
+-    if (!['In', 'Out'].includes(data.transactionType)) {
++    if (data.transactionType === 'Out') {
++      throw badRequest('الإخراج اليدوي غير مسموح — إخراج المخزون يتم عبر التحويل المخزني بين المخازن.');
++    }
++    if (data.transactionType !== 'In') {
+       throw badRequest('نوع الحركة غير صالح.');
+     }
+ 
++    const entryReason = typeof data.referenceType === 'string'
++      ? data.referenceType.trim()
++      : '';
++    const reasonLabel = MANUAL_ENTRY_REASONS[entryReason];
++    if (!reasonLabel) {
++      throw badRequest('سبب الحركة مطلوب ويجب أن يكون من قائمة الأسباب المعتمدة (رصيد افتتاحي / إدخال للمخزن أو صالة العرض / استلام من المصنع / تسوية مخزنية).');
++    }
++    // ختم تسمية السبب على الملاحظات — AddStockEntryAsync:257 حرفيًا
++    const stampedNotes = data.notes && String(data.notes).trim()
++      ? `${reasonLabel} | ${String(data.notes).trim()}`
++      : reasonLabel;
++
+     const warehouseRes = await new sql.Request(transaction)
+       .input('warehouseId', sql.Int, data.warehouseId)
+       .query(`SELECT WarehouseID, BranchID, IsActive FROM Warehouses WHERE WarehouseID = @warehouseId`);
+@@ -218,7 +251,7 @@ async function createStockTransaction(data) {
+     if (!product) {
+       throw badRequest('المنتج غير موجود.');
+     }
+-    if (data.transactionType === 'In' && product.Customer != null) {
++    if (product.Customer != null) {
+       throw badRequest('منتجات العملاء المخصصة لا تدخل مخزون المعرض ولا يمكن إضافتها من هذه الشاشة.');
+     }
+ 
+@@ -237,10 +270,10 @@ async function createStockTransaction(data) {
+       .input('transactionType', sql.NVarChar(50), data.transactionType)
+       .input('quantity', sql.Int, quantity)
+       .input('referenceId', sql.Int, data.referenceId || null)
+-      .input('referenceType', sql.NVarChar(50), data.referenceType || null)
++      .input('referenceType', sql.NVarChar(50), entryReason)
+       .input('unitPrice', sql.Decimal(18, 2), unitPrice)
+       .input('totalAmount', sql.Decimal(18, 2), totalAmount)
+-      .input('notes', sql.NVarChar(500), data.notes || null)
++      .input('notes', sql.NVarChar(500), stampedNotes)
+       .input('createdBy', sql.NVarChar(100), data.createdBy)
+       .query(`
+         INSERT INTO StockTransactions (
+@@ -258,8 +291,8 @@ async function createStockTransaction(data) {
+ 
+     const transactionId = result.recordset[0].TransactionID;
+ 
+-    // تحديث مستوى المخزون
+-    const quantityChange = data.transactionType === 'In' ? quantity : -quantity;
++    // تحديث مستوى المخزون — الاتجاه «In» حصرًا بعد الحارس أعلاه
++    const quantityChange = quantity;
+ 
+     await new sql.Request(transaction)
+       .input('productId', sql.Int, data.productId)
+@@ -763,6 +796,7 @@ async function finalizeStockCount(stockCountId, currentUserName) {
+ }
+ 
+ // قيمة المخزون — مرآة GetStockValueAsync:859: مخازن نشطة فقط، كمية > 0،
++// وبلا منتجات عملاء (INV-09: ‏!p.Customer.HasValue في بلازور)،
+ // سعر الباقة المختارة مع السقوط للسعر الأساسي، ترتيب تنازلي بقيمة البيع،
+ // وملخص يشمل الربح المتوقع.
+ async function getStockValue({ branchId = null, warehouseId = null, priceTier = null } = {}) {
+@@ -780,7 +814,7 @@ async function getStockValue({ branchId = null, warehouseId = null, priceTier =
+     INNER JOIN Warehouses w ON sl.WarehouseID = w.WarehouseID AND w.IsActive = 1
+     INNER JOIN Products p ON sl.ProductID = p.ProductID
+     LEFT JOIN Branches b ON w.BranchID = b.BranchID
+-    WHERE sl.Quantity > 0
++    WHERE sl.Quantity > 0 AND p.Customer IS NULL
+   `;
+   if (branchId) {
+     query += ` AND w.BranchID = @branchId`;
+diff --git a/modules/job-orders/job-orders-phase0.test.js b/modules/job-orders/job-orders-phase0.test.js
+new file mode 100644
+index 0000000..698360d
+--- /dev/null
++++ b/modules/job-orders/job-orders-phase0.test.js
+@@ -0,0 +1,130 @@
++// اختبارات مُحاكاة (stubbed) لبند INV-11 — بلا قاعدة حية.
++// تعريف قائمة أوامر التشغيل مرآة JobOrders.razor:610-613 حرفيًا:
++// فواتير بيع غير ملغاة + فواتير شراء غير ملغاة بشرط ألا تكون مرآة
++// (ReferenceType لا يبدأ بـ "MirrorOf:") — بدل القصر القديم على
++// ReferenceType = 'PurchaseInvoice'.
++// المُحاكي يقيّم شرط الشراء من نص الاستعلام نفسه (مرآة أم قصر قديم)،
++// حتى يفشل الاختبار فعليًا إن رجع التعريف الضيّق.
++// التشغيل: node --test modules/job-orders/job-orders-phase0.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++const state = { store: null };
++
++function resetStore() {
++  state.store = {
++    transactions: [
++      { TransactionID: 1, TransactionType: 'Sale', ReferenceType: 'SaleInvoice', InvoiceStatus: 'Active', IsDelivered: 0, PartyID: 11 },
++      { TransactionID: 2, TransactionType: 'Purchase', ReferenceType: null, InvoiceStatus: 'Active', IsDelivered: 0, PartyID: 12 },
++      { TransactionID: 3, TransactionType: 'Purchase', ReferenceType: 'PurchaseInvoice', InvoiceStatus: null, IsDelivered: 0, PartyID: 12 },
++      { TransactionID: 4, TransactionType: 'Purchase', ReferenceType: 'MirrorOf:99', InvoiceStatus: 'Active', IsDelivered: 0, PartyID: 12 },
++      { TransactionID: 5, TransactionType: 'Purchase', ReferenceType: 'SupplierBill', InvoiceStatus: 'Active', IsDelivered: 0, PartyID: 12 },
++      { TransactionID: 6, TransactionType: 'Sale', ReferenceType: 'SaleInvoice', InvoiceStatus: 'Cancelled', IsDelivered: 0, PartyID: 11 },
++      { TransactionID: 7, TransactionType: 'Purchase', ReferenceType: 'MirrorOf:100', InvoiceStatus: 'Active', IsDelivered: 0, PartyID: 12 },
++    ],
++  };
++}
++resetStore();
++
++// تقييم تعريف بلازور/التعريف القديم من نص الاستعلام كما هو مكتوب في الخادم
++function matchesDefinition(text, t) {
++  if (!(t.InvoiceStatus == null || t.InvoiceStatus !== 'Cancelled')) return false;
++  if (t.TransactionType === 'Sale') return true;
++  if (t.TransactionType !== 'Purchase') return false;
++  if (text.includes("NOT LIKE 'MirrorOf:%'")) {
++    return t.ReferenceType == null || !String(t.ReferenceType).startsWith('MirrorOf:');
++  }
++  if (text.includes("ReferenceType = 'PurchaseInvoice'")) {
++    return t.ReferenceType === 'PurchaseInvoice';
++  }
++  return false;
++}
++
++function executeQuery(rawText, p) {
++  const text = rawText.replace(/\s+/g, ' ');
++  const s = state.store;
++
++  // قائمة الأوامر
++  if (text.includes('FROM Transactions t') && text.includes('COUNT(*) OVER()')) {
++    const rows = s.transactions
++      .filter((t) => matchesDefinition(text, t))
++      .map((t) => ({ ...t, PartyName: 'طرف', Phone: null, TotalRows: 0 }));
++    for (const r of rows) r.TotalRows = rows.length;
++    return { recordset: rows };
++  }
++  // إحصائيات الأوامر (نفس buildWhere)
++  if (text.includes('FROM Transactions t') && text.includes('COUNT(*) AS TotalCount')) {
++    const rows = s.transactions.filter((t) => matchesDefinition(text, t));
++    return {
++      recordset: [{
++        TotalCount: rows.length,
++        UndeliveredCount: rows.filter((t) => !t.IsDelivered).length,
++        DeliveredCount: 0, OverdueCount: 0, WithAlternativesCount: 0,
++      }],
++    };
++  }
++  // ترويسة أمر بالمعرف
++  if (text.includes('WHERE t.TransactionID = @id')) {
++    const t = s.transactions.find((x) => x.TransactionID === Number(p.id));
++    return { recordset: t && matchesDefinition(text, t) ? [{ ...t, PartyName: 'طرف', Phone: null }] : [] };
++  }
++  // بنود الأمر
++  if (text.includes('FROM TransactionDetails d')) {
++    return { recordset: [] };
++  }
++  throw new Error(`unstubbed query: ${text.slice(0, 160)}`);
++}
++
++class FakeRequest {
++  constructor() { this.params = {}; }
++  input(name, _type, value) { this.params[name] = value; return this; }
++  async query(text) { return executeQuery(text, this.params); }
++}
++class FakeTransaction {
++  constructor(_pool) { this.snapshot = null; }
++  request() { return new FakeRequest(); }
++  async begin() { this.snapshot = structuredClone(state.store); }
++  async commit() { this.snapshot = null; }
++  async rollback() { if (this.snapshot) state.store = this.snapshot; this.snapshot = null; }
++}
++const fakePool = { request: () => new FakeRequest() };
++function NVarCharFn() { return 'NVarChar'; }
++NVarCharFn.MAX = -1;
++const fakeSql = {
++  Int: 'Int', NVarChar: NVarCharFn, Decimal: () => 'Decimal', Date: 'Date',
++  DateTime: 'DateTime', DateTime2: 'DateTime2', Bit: 'Bit', MAX: -1,
++  ISOLATION_LEVEL: { SERIALIZABLE: 'SERIALIZABLE' },
++  Transaction: FakeTransaction, Request: FakeRequest,
++};
++const fakeDb = { sql: fakeSql, connectDB: async () => fakePool, getPool: () => fakePool };
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
++
++const q = require('./job-orders.queries');
++
++// ── INV-11: القائمة تشمل شراءً غير مرآة وتستبعد المرآة والملغاة ──────
++test('INV-11: job-order list includes non-mirror purchases and excludes mirrors/cancelled', async () => {
++  resetStore();
++  const { rows, total } = await q.getJobOrders({ delivery: 'all' });
++  const ids = rows.map((r) => r.TransactionID).sort((a, b) => a - b);
++  // 1 بيع + 2 شراء بلا ReferenceType + 3 شراء PurchaseInvoice + 5 شراء SupplierBill
++  assert.deepEqual(ids, [1, 2, 3, 5]);
++  assert.equal(total, 4);
++});
++
++test('INV-11: job-order stats use the same widened definition', async () => {
++  resetStore();
++  const stats = await q.getJobOrderStats({ delivery: 'all' });
++  assert.equal(stats.TotalCount, 4);
++});
++
++test('INV-11: a mirror purchase is not a job order by id; a plain purchase is', async () => {
++  resetStore();
++  assert.equal(await q.getJobOrderById(4), null);
++  assert.equal(await q.getJobOrderById(7), null);
++  const plain = await q.getJobOrderById(2);
++  assert.ok(plain);
++  assert.equal(plain.TransactionID, 2);
++});
+diff --git a/modules/job-orders/job-orders.queries.js b/modules/job-orders/job-orders.queries.js
+index 675855a..c304c74 100644
+--- a/modules/job-orders/job-orders.queries.js
++++ b/modules/job-orders/job-orders.queries.js
+@@ -8,9 +8,12 @@ const intValue = (value, fallback = 0) => {
+ function buildWhere(request, filters = {}, options = {}) {
+   const clauses = [
+     `(t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')`,
++    // تعريف قائمة الأوامر — مرآة JobOrders.razor:610-613 حرفيًا (INV-11):
++    // بيع غير ملغاة + شراء غير ملغاة بشرط ألا تكون مرآة
++    // (ReferenceType لا يبدأ بـ "MirrorOf:").
+     `(
+       t.TransactionType = 'Sale'
+-      OR (t.TransactionType = 'Purchase' AND t.ReferenceType = 'PurchaseInvoice')
++      OR (t.TransactionType = 'Purchase' AND (t.ReferenceType IS NULL OR t.ReferenceType NOT LIKE 'MirrorOf:%'))
+     )`,
+   ];
+   if (filters.type === 'sale') clauses.push(`t.TransactionType = 'Sale'`);
+@@ -150,7 +153,7 @@ async function getJobOrderById(id) {
+         AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+         AND (
+           t.TransactionType = 'Sale'
+-          OR (t.TransactionType = 'Purchase' AND t.ReferenceType = 'PurchaseInvoice')
++          OR (t.TransactionType = 'Purchase' AND (t.ReferenceType IS NULL OR t.ReferenceType NOT LIKE 'MirrorOf:%'))
+         )
+     `);
+   const header = headerResult.recordset[0];
+@@ -219,7 +222,7 @@ async function updateDueDate(id, dueDate, notes, username) {
+         WHERE TransactionID = @id
+           AND (
+             TransactionType = 'Sale'
+-            OR (TransactionType = 'Purchase' AND ReferenceType = 'PurchaseInvoice')
++            OR (TransactionType = 'Purchase' AND (ReferenceType IS NULL OR ReferenceType NOT LIKE 'MirrorOf:%'))
+           )
+       `);
+     const current = currentResult.recordset[0];

@@ -9,9 +9,11 @@ async function getAllWarehouses() {
         w.WarehouseID, w.WarehouseName, w.Location, w.IsActive, w.Notes,
         w.BranchID AS BranchId, b.BranchNameAr, b.BranchNameEn AS BranchName,
         ISNULL((SELECT COUNT(*) FROM StockLevels sl
-                WHERE sl.WarehouseID = w.WarehouseID AND sl.Quantity != 0), 0) AS ProductsCount,
+                WHERE sl.WarehouseID = w.WarehouseID AND sl.Quantity != 0
+                  AND NOT EXISTS (SELECT 1 FROM Products p WHERE p.ProductID = sl.ProductID AND p.Customer IS NOT NULL)), 0) AS ProductsCount,
         ISNULL((SELECT SUM(sl.Quantity) FROM StockLevels sl
-                WHERE sl.WarehouseID = w.WarehouseID), 0) AS TotalQuantity
+                WHERE sl.WarehouseID = w.WarehouseID
+                  AND NOT EXISTS (SELECT 1 FROM Products p WHERE p.ProductID = sl.ProductID AND p.Customer IS NOT NULL)), 0) AS TotalQuantity
       FROM Warehouses w
       LEFT JOIN Branches b ON w.BranchID = b.BranchID
       ORDER BY ISNULL(w.IsActive, 0) DESC, b.BranchNameAr, w.WarehouseName
@@ -57,6 +59,8 @@ async function getBranches() {
 }
 
 // جلب مستويات المخزون مع الفرع والبحث
+// INV-09: استبعاد منتجات العملاء (Products.Customer IS NOT NULL) من المستويات
+// كما في بلازور StockService (SearchProductsByWarehouseAsync:140 و:859).
 async function getStockLevels(warehouseId = null, branchId = null, search = null) {
   const pool = await connectDB();
   const request = pool.request();
@@ -71,7 +75,7 @@ async function getStockLevels(warehouseId = null, branchId = null, search = null
     INNER JOIN Products p ON sl.ProductID = p.ProductID
     INNER JOIN Warehouses w ON sl.WarehouseID = w.WarehouseID
     LEFT JOIN Branches b ON w.BranchID = b.BranchID
-    WHERE 1=1
+    WHERE p.Customer IS NULL
   `;
 
   if (warehouseId) {
@@ -178,10 +182,24 @@ function badRequest(message) {
   return err;
 }
 
+// أسباب الإدخال اليدوي — القائمة المغلقة في بلازور StockEntry.razor:112-117
+// وتسمياتها الحرفية كما في StockService.AddStockEntryAsync:229-237.
+const MANUAL_ENTRY_REASONS = {
+  OpeningBalance: 'رصيد افتتاحي',
+  ShowroomSupply: 'إدخال للمخزن / صالة العرض',
+  FactoryReceive: 'استلام من المصنع',
+  Adjustment: 'تسوية مخزنية',
+};
+
 // إضافة حركة مخزون — مرآة فحوصات بلازور StockService.AddStockEntryAsync:168-215:
 // مخزن نشط فقط، مطابقة فرع المخزن للفرع المحدد، رفض منتجات العملاء المخصصة
 // عند الإدخال، والمبلغ الإجمالي محسوب خادميًا (سعر الوحدة × الكمية) —
 // لا يُقبل totalAmount من العميل أبدًا.
+// INV-06: الإدخال اليدوي «In» فقط كما في بلازور (:198) — لا إخراج يدوي؛
+// الإخراج يتم عبر التحويل المخزني (TransferStockAsync:303) بفحص كفاية رافض.
+// وسبب الحركة من القائمة المغلقة (StockEntry.razor:112-117) حصرًا،
+// وتُختم تسميته على الملاحظات ويُحفظ رمزه في ReferenceType كما في بلازور
+// (AddStockEntryAsync:229-257).
 async function createStockTransaction(data) {
   const pool = await connectDB();
   const transaction = new sql.Transaction(pool);
@@ -196,9 +214,24 @@ async function createStockTransaction(data) {
     if (!Number.isInteger(quantity) || quantity <= 0) {
       throw badRequest('الكمية يجب أن تكون أكبر من صفر.');
     }
-    if (!['In', 'Out'].includes(data.transactionType)) {
+    if (data.transactionType === 'Out') {
+      throw badRequest('الإخراج اليدوي غير مسموح — إخراج المخزون يتم عبر التحويل المخزني بين المخازن.');
+    }
+    if (data.transactionType !== 'In') {
       throw badRequest('نوع الحركة غير صالح.');
     }
+
+    const entryReason = typeof data.referenceType === 'string'
+      ? data.referenceType.trim()
+      : '';
+    const reasonLabel = MANUAL_ENTRY_REASONS[entryReason];
+    if (!reasonLabel) {
+      throw badRequest('سبب الحركة مطلوب ويجب أن يكون من قائمة الأسباب المعتمدة (رصيد افتتاحي / إدخال للمخزن أو صالة العرض / استلام من المصنع / تسوية مخزنية).');
+    }
+    // ختم تسمية السبب على الملاحظات — AddStockEntryAsync:257 حرفيًا
+    const stampedNotes = data.notes && String(data.notes).trim()
+      ? `${reasonLabel} | ${String(data.notes).trim()}`
+      : reasonLabel;
 
     const warehouseRes = await new sql.Request(transaction)
       .input('warehouseId', sql.Int, data.warehouseId)
@@ -218,7 +251,7 @@ async function createStockTransaction(data) {
     if (!product) {
       throw badRequest('المنتج غير موجود.');
     }
-    if (data.transactionType === 'In' && product.Customer != null) {
+    if (product.Customer != null) {
       throw badRequest('منتجات العملاء المخصصة لا تدخل مخزون المعرض ولا يمكن إضافتها من هذه الشاشة.');
     }
 
@@ -237,10 +270,10 @@ async function createStockTransaction(data) {
       .input('transactionType', sql.NVarChar(50), data.transactionType)
       .input('quantity', sql.Int, quantity)
       .input('referenceId', sql.Int, data.referenceId || null)
-      .input('referenceType', sql.NVarChar(50), data.referenceType || null)
+      .input('referenceType', sql.NVarChar(50), entryReason)
       .input('unitPrice', sql.Decimal(18, 2), unitPrice)
       .input('totalAmount', sql.Decimal(18, 2), totalAmount)
-      .input('notes', sql.NVarChar(500), data.notes || null)
+      .input('notes', sql.NVarChar(500), stampedNotes)
       .input('createdBy', sql.NVarChar(100), data.createdBy)
       .query(`
         INSERT INTO StockTransactions (
@@ -258,8 +291,8 @@ async function createStockTransaction(data) {
 
     const transactionId = result.recordset[0].TransactionID;
 
-    // تحديث مستوى المخزون
-    const quantityChange = data.transactionType === 'In' ? quantity : -quantity;
+    // تحديث مستوى المخزون — الاتجاه «In» حصرًا بعد الحارس أعلاه
+    const quantityChange = quantity;
 
     await new sql.Request(transaction)
       .input('productId', sql.Int, data.productId)
@@ -763,6 +796,7 @@ async function finalizeStockCount(stockCountId, currentUserName) {
 }
 
 // قيمة المخزون — مرآة GetStockValueAsync:859: مخازن نشطة فقط، كمية > 0،
+// وبلا منتجات عملاء (INV-09: ‏!p.Customer.HasValue في بلازور)،
 // سعر الباقة المختارة مع السقوط للسعر الأساسي، ترتيب تنازلي بقيمة البيع،
 // وملخص يشمل الربح المتوقع.
 async function getStockValue({ branchId = null, warehouseId = null, priceTier = null } = {}) {
@@ -780,7 +814,7 @@ async function getStockValue({ branchId = null, warehouseId = null, priceTier = 
     INNER JOIN Warehouses w ON sl.WarehouseID = w.WarehouseID AND w.IsActive = 1
     INNER JOIN Products p ON sl.ProductID = p.ProductID
     LEFT JOIN Branches b ON w.BranchID = b.BranchID
-    WHERE sl.Quantity > 0
+    WHERE sl.Quantity > 0 AND p.Customer IS NULL
   `;
   if (branchId) {
     query += ` AND w.BranchID = @branchId`;

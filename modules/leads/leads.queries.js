@@ -85,6 +85,14 @@ async function getLeads(filters = {}) {
     where += ' AND l.AssignedEmployeeId = @employeeId ';
   }
 
+  // CRM-03: القطع الزمني من الجلسة (يضبطه المتحكم من CrmAccessFrom) —
+  // على CreatedAt كما في بلازور (OpportunityService/CrmCustomerProfile).
+  const accessFrom = filters.accessFrom ? new Date(filters.accessFrom) : null;
+  if (accessFrom && !Number.isNaN(accessFrom.getTime())) {
+    request.input('accessFrom', sql.DateTime, accessFrom);
+    where += ' AND l.CreatedAt >= @accessFrom ';
+  }
+
   const city = filters.city != null ? String(filters.city).trim() : '';
   if (city && city !== 'الكل') {
     request.input('city', sql.NVarChar(100), city);
@@ -154,6 +162,7 @@ async function getLeads(filters = {}) {
     dataReq.input('search', sql.NVarChar(100), `%${String(filters.search).trim()}%`);
   }
   if (employeeId) dataReq.input('employeeId', sql.Int, employeeId);
+  if (accessFrom && !Number.isNaN(accessFrom.getTime())) dataReq.input('accessFrom', sql.DateTime, accessFrom);
   if (city && city !== 'الكل') dataReq.input('city', sql.NVarChar(100), city);
   if (projectType && projectType !== 'الكل') {
     dataReq.input('projectType', sql.NVarChar(150), projectType);
@@ -260,6 +269,14 @@ async function getStats(filters = {}) {
   if (employeeId) {
     request.input('employeeId', sql.Int, employeeId);
     where += ' AND AssignedEmployeeId = @employeeId ';
+  }
+  // CRM-03: القطع الزمني من الجلسة على CreatedAt (انظر getLeads).
+  if (filters.accessFrom) {
+    const af = new Date(filters.accessFrom);
+    if (!Number.isNaN(af.getTime())) {
+      request.input('accessFrom', sql.DateTime, af);
+      where += ' AND CreatedAt >= @accessFrom ';
+    }
   }
   const city = filters.city != null ? String(filters.city).trim() : '';
   if (city && city !== 'الكل') {

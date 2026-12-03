@@ -1,6 +1,36 @@
 const tasksQueries = require('./tasks.queries');
 const policy = require('../../shared/authorization.policy');
+const crmScope = require('../../shared/crm-scope');
 const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
+
+// CRM-03 + CRM-11(ب) لمهام CRM (غير التكليفات العامة المحروسة أصلًا):
+// المكلَّف الفعّال من الجلسة لغير مديري رؤية الكل — معامل assignedTo /
+// opportunityEmployeeId من العميل لا يوسّع النتائج؛ والقطع الزمني على
+// القائمة الرئيسية كما في TaskService.GetTasksAsync (CreatedAt).
+function effectiveAssignedTo(req, clientValue) {
+  return crmScope.resolveEmployeeScope(req.auth, policy.crm.tasks.canViewAll, clientValue);
+}
+
+function taskVisible(req, task) {
+  return crmScope.isRecordVisible(req.auth, policy.crm.tasks.canViewAll, task, {
+    dateValue: task?.CreatedAt,
+    employeeValue: task?.AssignedTo,
+  });
+}
+
+async function loadVisibleCrmTask(req, res, id) {
+  const task = await tasksQueries.getTaskById(id);
+  if (!task) {
+    notFoundResponse(res, 'المهمة غير موجودة');
+    return null;
+  }
+  if (String(task.TaskScope || '').toLowerCase() === 'general') return task;
+  if (!taskVisible(req, task)) {
+    notFoundResponse(res, 'المهمة غير موجودة');
+    return null;
+  }
+  return task;
+}
 
 // ═══════════════════════════════════════════════════════════
 // الهوية (مرحلة 1 — الحزمة C): الفاعل هو مستخدم التوكن دائمًا (req.auth).
@@ -36,8 +66,13 @@ async function getAll(req, res) {
   try {
     //const { assignedTo, status, priority, startDate, endDate } = req.query;
     const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId } = req.query;
+    const viewAll = policy.crm.tasks.canViewAll(req.auth);
     const tasks = await tasksQueries.getAllTasks({
-      assignedTo, status, priority, startDate, endDate, opportunityEmployeeId
+      assignedTo: effectiveAssignedTo(req, assignedTo),
+      status, priority, startDate, endDate,
+      // فلتر صاحب الفرصة معامل نطاق من العميل — لمديري رؤية الكل فقط.
+      opportunityEmployeeId: viewAll ? opportunityEmployeeId : undefined,
+      accessFrom: crmScope.getCrmAccessFrom(req.auth),
     });
     return res.json(tasks);
   } catch (err) {
@@ -50,7 +85,7 @@ async function getAll(req, res) {
 async function getToday(req, res) {
   try {
     const { assignedTo } = req.query;
-    const tasks = await tasksQueries.getTodayTasks(assignedTo);
+    const tasks = await tasksQueries.getTodayTasks(effectiveAssignedTo(req, assignedTo));
     return res.json(tasks);
   } catch (err) {
     console.error('خطأ في جلب مهام اليوم:', err);
@@ -62,7 +97,7 @@ async function getToday(req, res) {
 async function getOverdue(req, res) {
   try {
     const { assignedTo } = req.query;
-    const tasks = await tasksQueries.getOverdueTasks(assignedTo);
+    const tasks = await tasksQueries.getOverdueTasks(effectiveAssignedTo(req, assignedTo));
     return res.json(tasks);
   } catch (err) {
     console.error('خطأ في جلب المهام المتأخرة:', err);
@@ -74,7 +109,7 @@ async function getOverdue(req, res) {
 async function getSummary(req, res) {
   try {
     const { assignedTo } = req.query;
-    const summary = await tasksQueries.getTasksSummary(assignedTo);
+    const summary = await tasksQueries.getTasksSummary(effectiveAssignedTo(req, assignedTo));
     return res.json(summary);
   } catch (err) {
     console.error('خطأ في جلب الملخص:', err);
@@ -88,11 +123,8 @@ async function getById(req, res) {
     const id = parseTaskId(req.params.id);
     if (id === null) return invalidTaskIdResponse(res);
 
-    const task = await tasksQueries.getTaskById(id);
-
-    if (!task) {
-      return notFoundResponse(res, 'المهمة غير موجودة');
-    }
+    const task = await loadVisibleCrmTask(req, res, id);
+    if (!task) return;
 
     return res.json(task);
   } catch (err) {
@@ -104,14 +136,18 @@ async function getById(req, res) {
 // إنشاء مهمة
 async function create(req, res) {
   try {
-    const { assignedTo, dueDate } = req.body;
+    const { dueDate } = req.body;
+
+    // المكلَّف الفعّال: لغير مدير رؤية-الكل هو موظف الجلسة نفسه — إنشاء
+    // مهمة باسم موظف آخر من الجسم لا يُقبل (النطاق من الجلسة فقط).
+    const assignedTo = effectiveAssignedTo(req, req.body.assignedTo) || req.body.assignedTo;
 
     if (!assignedTo || !dueDate) {
       return errorResponse(res, 'الموظف المسؤول وتاريخ الاستحقاق مطلوبين', 400);
     }
 
     // المنشئ هو مستخدم التوكن — أي createdBy في الجسم يُتجاهل.
-    const taskId = await tasksQueries.createTask({ ...req.body, createdBy: req.auth.username });
+    const taskId = await tasksQueries.createTask({ ...req.body, assignedTo, createdBy: req.auth.username });
 
     return res.json({
       success: true,
@@ -148,7 +184,18 @@ async function update(req, res) {
       });
     }
 
-    await tasksQueries.updateTask(id, req.body);
+    // مهمة CRM: بوابة الوحدة + النطاق الذاتي على السجل نفسه.
+    if (!policy.crm.tasks.canMutate(req.auth)) {
+      return errorResponse(res, 'غير مصرح لك بهذا الإجراء', 403);
+    }
+    if (existing && !taskVisible(req, existing)) {
+      return notFoundResponse(res, 'المهمة غير موجودة');
+    }
+    const body = { ...req.body };
+    if (!policy.crm.tasks.canViewAll(req.auth)) {
+      body.assignedTo = existing?.AssignedTo ?? body.assignedTo;
+    }
+    await tasksQueries.updateTask(id, body);
 
     return res.json({
       success: true,
@@ -177,6 +224,9 @@ async function updateStatus(req, res) {
       return errorResponse(res, 'الحالة مطلوبة', 400);
     }
 
+    const existing = await loadVisibleCrmTask(req, res, id);
+    if (!existing) return;
+
     // المُتمّ هو مستخدم التوكن — أي completedBy في الجسم يُتجاهل.
     await tasksQueries.updateTaskStatus(id, status, req.auth.username, completionNotes);
 
@@ -195,6 +245,9 @@ async function remove(req, res) {
   try {
     const id = parseTaskId(req.params.id);
     if (id === null) return invalidTaskIdResponse(res);
+
+    const existing = await loadVisibleCrmTask(req, res, id);
+    if (!existing) return;
 
     await tasksQueries.deleteTask(id);
 

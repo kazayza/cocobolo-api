@@ -490,25 +490,48 @@ async function publicRespond(req, res) {
     const quotationId = parseInt(req.params.id, 10);
     const quotation = await quotationsQueries.getPublicQuotation(quotationId);
     if (!quotation) return notFoundResponse(res, 'عرض السعر غير موجود');
-    if (quotation.InvoiceID != null || ['Accepted', 'Rejected', 'Converted'].includes(quotation.Status)) {
-      return errorResponse(res, 'تم تسجيل الرد على عرض السعر من قبل', 409);
+
+    // ⭐ QTN-01 — مرآة مسار الرد العام في بلازور (Program.cs:772-830):
+    // الرد «Accepted/Rejected» فقط، لعرض حالته «Sent» فقط، واسم المستجيب
+    // من سجل العميل المرتبط بالعرض — لا يُقبل أي اسم من جسم الطلب.
+    // صيغة بلازور للجسم هي { response, reason }؛ تُقبل أيضًا صيغتا
+    // { status } و{ accepted } القديمتان من عملاء الـ API الحاليين.
+    const body = req.body || {};
+    const rawResponse = body.response ?? body.status
+      ?? (body.accepted === true ? 'Accepted' : body.accepted === false ? 'Rejected' : null);
+    if (rawResponse == null || rawResponse === '') {
+      return errorResponse(res, 'الرد مطلوب', 400);
+    }
+    if (rawResponse !== 'Accepted' && rawResponse !== 'Rejected') {
+      return errorResponse(res, 'الرد يجب أن يكون Accepted أو Rejected', 400);
+    }
+    if (quotation.InvoiceID != null) {
+      return errorResponse(res, 'هذا العرض تم تحويله لفاتورة بالفعل', 400);
+    }
+    if (quotation.Status === 'Accepted' || quotation.Status === 'Rejected') {
+      return errorResponse(res, `تم تسجيل ردك مسبقاً (${quotation.Status === 'Accepted' ? 'موافقة' : 'رفض'})`, 400);
+    }
+    if (quotation.Status !== 'Sent') {
+      return errorResponse(res, 'هذا العرض غير متاح للرد حالياً.', 400);
     }
     if (quotation.ValidUntil && new Date(quotation.ValidUntil).getTime() < new Date().setHours(0, 0, 0, 0)) {
-      return errorResponse(res, 'انتهت صلاحية عرض السعر', 400);
+      return errorResponse(res, 'انتهت صلاحية هذا العرض.', 400);
     }
-    const accepted = req.body.accepted === true || req.body.status === 'Accepted';
-    const status = accepted ? 'Accepted' : 'Rejected';
-    const actor = String(req.body.customerName || 'Public Customer').trim();
+    const status = rawResponse;
+    const actor = `${quotation.PartyName || 'العميل'} (Public Link)`;
+    const reason = status === 'Rejected' && body.reason != null && String(body.reason).trim()
+      ? String(body.reason).trim()
+      : null;
     const result = await quotationsQueries.changeQuotationStatus(
       quotationId,
       status,
       actor,
-      { isPublic: true, reason: accepted ? null : req.body.reason },
+      { isPublic: true, reason },
     );
     return res.json({
       success: true,
       data: result,
-      message: accepted ? 'تم تسجيل الموافقة' : 'تم تسجيل الرد',
+      message: status === 'Accepted' ? 'تم تسجيل الموافقة' : 'تم تسجيل الرد',
     });
   } catch (error) {
     console.error('quotations.publicRespond:', error);

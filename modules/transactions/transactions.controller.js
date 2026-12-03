@@ -141,14 +141,15 @@ async function create(req, res) {
       : invoicePolicy.canCreateSales(req.auth);
     if (!canCreate) return errorResponse(res, 'ليس لديك صلاحية إنشاء هذه الفاتورة', 403);
 
-    const transactionId = await transactionsQueries.createTransaction({
+    const created = await transactionsQueries.createTransaction({
       ...req.body,
       createdBy: req.auth.username,
     });
 
     return res.json({
       success: true,
-      transactionId: transactionId,
+      transactionId: created.transactionId,
+      mirrorTransactionId: created.mirrorTransactionId ?? null,
       message: 'تم إنشاء الفاتورة بنجاح'
     });
   } catch (err) {

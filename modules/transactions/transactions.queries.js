@@ -1,5 +1,6 @@
 const { sql, connectDB } = require('../../core/database');
 const notificationsQueries = require('../notifications/notifications.queries');
+const invoicePolicy = require('../../shared/authorization.policy').invoices;
 const { normalizeLineDate } = require('../../shared/delivery-dates');
 
 
@@ -308,8 +309,8 @@ async function getPayments(transactionId) {
 // 🧮 قواعد مالية مطابقة لبلازور (مرحلة 1 — الحزمة A)
 // - مجموع السطر: Round(Quantity × UnitPrice, 2) — DTOS/InvoiceDto.cs:128
 // - الإجماليات: InvoiceService.CalculateTotals — Services/InvoiceService.cs:3245
-// - تقريب الخصم لأقرب 100: QuotationService.CalculateTotals — Services/QuotationService.cs:2246
-//   بصيغة .NET Math.Round الافتراضية (النصف إلى الزوجي)
+// - الخصم بلا أي تقريب لأقرب 100 في الفواتير (SAL-02): التقريب سلوك
+//   العروض فقط (QuotationService) ولا يمسّ مسارات الفواتير.
 // - الحالة: InvoiceService.ComputeStatus — Services/InvoiceService.cs:3281
 // ═══════════════════════════════════════════════════════════════════
 const num = (value, fallback = 0) => {
@@ -324,18 +325,6 @@ function badRequest(message) {
 }
 function notFoundError(message) {
   return Object.assign(new Error(message), { statusCode: 404 });
-}
-
-// .NET Math.Round(amount / 100, 0) * 100 — النصف إلى الزوجي، بحساب سنتات صحيح
-function roundDiscountToNearest100(amount) {
-  const cents = Math.round((Math.max(0, num(amount)) + Number.EPSILON) * 100);
-  const wholeHundreds = Math.floor(cents / 10000);
-  const remainder = cents - wholeHundreds * 10000;
-  let units = wholeHundreds;
-  if (remainder * 2 > 10000 || (remainder * 2 === 10000 && wholeHundreds % 2 === 1)) {
-    units = wholeHundreds + 1;
-  }
-  return units * 100;
 }
 
 function computeInvoiceStatus(grandTotal, paidAmount) {
@@ -422,11 +411,113 @@ async function auditTx(transaction, { actionType, primaryKey, oldData, newData, 
     `);
 }
 
-// إنشاء فاتورة جديدة — الإجماليات تُحسب على الخادم ولا تُعتمد أرقام العميل:
-// التحقق ValidateInvoice (InvoiceService.cs:3225) ثم إعادة الحساب من السطور.
+// ═══════════════════════════════════════════════════════════════════
+// SAL-01/SAL-02 — مرآة CreateInvoiceAsync في بلازور (InvoiceService.cs:768)
+// البيع: فحص نقص منتجات المعرض، خصم مخزون كل البنود، فاتورة شراء مرآة
+// لبنود منتجات العملاء (MirrorOf:{id}) بمخزون داخل، تعليم IsSelected،
+// وحسم الفرع (WorkingBranch). الشراء: مسار CreateShowroomPurchaseInvoiceAsync
+// (المورد الافتراضي 11، بلا مخزون عند الإنشاء، رفض منتجات العملاء).
+// الخصم بقاعدة CalculateTotals (:3476) حرفيًا — بلا تقريب لأقرب 100.
+// ═══════════════════════════════════════════════════════════════════
+const DEFAULT_SUPPLIER_ID = 11; // SystemConstants.DefaultSupplierId (InvoiceDto.cs:522)
+
+// CalculateTotals (InvoiceService.cs:3476-3510): الصيغة المُدخلة تثبت —
+// خصم كقيمة يُحفظ قيمةً فقط (محصور 0..الإجمالي) ونسبته null، وخصم كنسبة
+// تُحفظ النسبة وتُشتق منها القيمة. لا تقريب لأقرب 100 إطلاقًا هنا.
+function calculateInvoiceDiscount({ totalAmount, discountAmount, discountPercentage, discountEntryMode }) {
+  const entryMode = String(discountEntryMode || '').toLowerCase();
+  const amountIn = (discountAmount == null || discountAmount === '') ? null : num(discountAmount, 0);
+  const pctIn = (discountPercentage == null || discountPercentage === '') ? null : num(discountPercentage, 0);
+  const amountEntered = entryMode === 'amount'
+    || (!entryMode && amountIn != null && amountIn > 0 && !(pctIn != null && pctIn > 0));
+  if (amountEntered && amountIn != null && amountIn > 0) {
+    return { discountAmount: money(Math.min(Math.max(amountIn, 0), totalAmount)), discountPercentage: null };
+  }
+  if (pctIn != null && pctIn > 0) {
+    const pct = Math.min(Math.max(pctIn, 0), 100);
+    let amt = money(totalAmount * pct / 100);
+    if (amt > totalAmount) amt = totalAmount;
+    return { discountAmount: amt, discountPercentage: pct };
+  }
+  return { discountAmount: 0, discountPercentage: null };
+}
+
+// GetPurchasePriceByTier (InvoiceService.cs:3438): البديل المصنعي أولًا ثم
+// المنتج؛ Premium للمنتج = PurchasePrice، وللبديل = PurchasePricePremium؛
+// Elite للمنتج = PurchasePriceElite ?? PurchasePrice.
+function purchasePriceByTier({ product, alternative, tier }) {
+  if (alternative) {
+    if (tier === 'CClass') return num(alternative.PurchasePriceCClass);
+    if (tier === 'Elite') return num(alternative.PurchasePriceElite ?? alternative.PurchasePricePremium);
+    return num(alternative.PurchasePricePremium);
+  }
+  if (!product) return 0;
+  if (tier === 'CClass') return num(product.PurchasePriceCClass);
+  if (tier === 'Elite') return num(product.PurchasePriceElite ?? product.PurchasePrice);
+  return num(product.PurchasePrice);
+}
+
+// WorkingBranch.ResolveAsync (Services/WorkingBranch.cs): فرع موظف السجل،
+// ثم الفرع الافتراضي للمستخدم، ثم فرع موظف المستخدم، ثم فرع المخزن.
+async function resolveWorkingBranchTx(transaction, { employeeId, username, warehouseId }) {
+  if (employeeId) {
+    const r = await transaction.request()
+      .input('employeeId', sql.Int, employeeId)
+      .query(`SELECT BranchId FROM Employees WHERE EmployeeID = @employeeId`);
+    const b = r.recordset[0] && r.recordset[0].BranchId;
+    if (b > 0) return b;
+  }
+  if (username) {
+    const r = await transaction.request()
+      .input('username', sql.NVarChar(50), username)
+      .query(`SELECT DefaultBranchId, EmployeeId FROM Users WHERE Username = @username`);
+    const user = r.recordset[0];
+    if (user) {
+      if (user.DefaultBranchId > 0) return user.DefaultBranchId;
+      if (user.EmployeeId > 0) {
+        const r2 = await transaction.request()
+          .input('employeeId', sql.Int, user.EmployeeId)
+          .query(`SELECT BranchId FROM Employees WHERE EmployeeID = @employeeId`);
+        const b = r2.recordset[0] && r2.recordset[0].BranchId;
+        if (b > 0) return b;
+      }
+    }
+  }
+  if (warehouseId) {
+    const r = await transaction.request()
+      .input('warehouseId', sql.Int, warehouseId)
+      .query(`SELECT BranchId FROM Warehouses WHERE WarehouseID = @warehouseId`);
+    const b = r.recordset[0] && r.recordset[0].BranchId;
+    if (b > 0) return b;
+  }
+  return null;
+}
+
+async function insertTransactionDetailTx(transaction, { transactionId, productId, quantity, unitPrice, totalAmount, pricingTier, selectedAlternativeId, notes, deliveryDate, deliveryDateIsCustom }) {
+  await transaction.request()
+    .input('transactionId', sql.Int, transactionId)
+    .input('productId', sql.Int, productId)
+    .input('quantity', sql.Decimal(18, 3), quantity)
+    .input('unitPrice', sql.Decimal(18, 2), unitPrice)
+    .input('totalAmount', sql.Decimal(18, 2), totalAmount)
+    .input('pricingTier', sql.NVarChar(20), pricingTier)
+    .input('selectedAlternativeId', sql.Int, selectedAlternativeId)
+    .input('notes', sql.NVarChar(255), notes)
+    .input('deliveryDate', sql.Date, deliveryDate)
+    .input('deliveryDateIsCustom', sql.Bit, deliveryDateIsCustom ? 1 : 0)
+    .query(`
+      INSERT INTO TransactionDetails (TransactionID, ProductID, Quantity, UnitPrice, TotalAmount, PricingTier, SelectedAlternativeID, Notes, DeliveryDate, DeliveryDateIsCustom)
+      VALUES (@transactionId, @productId, @quantity, @unitPrice, @totalAmount, @pricingTier, @selectedAlternativeId, @notes, @deliveryDate, @deliveryDateIsCustom)
+    `);
+}
+
+// إنشاء فاتورة جديدة — مرآة CreateInvoiceAsync (InvoiceService.cs:768):
+// الإجماليات تُحسب على الخادم (CalculateTotals) ولا تُعتمد أرقام العميل،
+// وكل الآثار (مخزون/مرآة/تعليم/مدفوعات) ذرّية داخل معاملة واحدة.
 async function createTransaction(data) {
   const detailsIn = Array.isArray(data.details) ? data.details : [];
-  if (!data.partyId) throw badRequest('يرجى اختيار العميل.');
+  const isPurchase = data.transactionType === 'Purchase';
+  if (!isPurchase && !data.partyId) throw badRequest('يرجى اختيار العميل.');
   if (!data.warehouseId) throw badRequest('يرجى اختيار المخزن.');
   if (!detailsIn.length) throw badRequest('يجب إضافة صنف واحد على الأقل.');
   if (detailsIn.some((d) => !Number(d.productId))) throw badRequest('هناك صنف بدون منتج محدد.');
@@ -453,24 +544,13 @@ async function createTransaction(data) {
   }));
   const totalAmount = money(lines.reduce((sum, l) => sum + l.totalAmount, 0));
 
-  // الخصم: صيغة الإدخال كما في بلازور (مبلغ/نسبة) ثم تقريب أقرب 100 على المبلغ النهائي
-  const entryMode = String(data.discountEntryMode || '').toLowerCase();
-  const discountAmountIn = num(data.discountAmount, 0);
-  const discountPercentageIn = (data.discountPercentage == null || data.discountPercentage === '')
-    ? null : num(data.discountPercentage, 0);
-  const amountEntered = entryMode === 'amount'
-    || (!entryMode && discountAmountIn > 0 && !(discountPercentageIn > 0));
-  let rawDiscount = 0;
-  if (amountEntered && discountAmountIn > 0) {
-    rawDiscount = Math.min(Math.max(discountAmountIn, 0), totalAmount);
-  } else if (discountPercentageIn != null && discountPercentageIn > 0) {
-    const pct = Math.min(Math.max(discountPercentageIn, 0), 100);
-    rawDiscount = Math.min(money(totalAmount * pct / 100), totalAmount);
-  }
-  let discountAmount = roundDiscountToNearest100(rawDiscount);
-  if (discountAmount > totalAmount) discountAmount = totalAmount;
-  const discountPercentage = discountAmount > 0 && totalAmount > 0
-    ? money(discountAmount / totalAmount * 100) : 0;
+  // الخصم بقاعدة CalculateTotals حرفيًا (SAL-02 — بلا تقريب)
+  const { discountAmount, discountPercentage } = calculateInvoiceDiscount({
+    totalAmount,
+    discountAmount: data.discountAmount,
+    discountPercentage: data.discountPercentage,
+    discountEntryMode: data.discountEntryMode,
+  });
   const netTotalAmount = money(totalAmount - discountAmount);
 
   const chargesIn = Array.isArray(data.charges) ? data.charges : [];
@@ -484,7 +564,50 @@ async function createTransaction(data) {
   try {
     await transaction.begin();
 
-    // رقم الفاتورة: يُولَّد عند غيابه ويُفحص تكراره عند إرساله (InvoiceService.cs:731, 902)
+    // بيانات المنتجات (بلازور :802): وجود كل صنف + تصنيفه (عميل/معرض)
+    // وأسعار شرائه بفئاته وأسعار بدائله المختارة — مصدر المرآة وفحص النقص.
+    const productIds = [...new Set(lines.map((l) => l.productId))];
+    const prodRes = await transaction.request().query(`
+      SELECT p.ProductID, p.ProductName, p.Customer,
+             p.PurchasePrice, p.PurchasePriceCClass, p.PurchasePriceElite,
+             a.AlternativeID,
+             a.PurchasePriceCClass AS AltPurchasePriceCClass,
+             a.PurchasePricePremium AS AltPurchasePricePremium,
+             a.PurchasePriceElite AS AltPurchasePriceElite
+      FROM Products p
+      LEFT JOIN ProductFactoryAlternatives a
+        ON a.ProductID = p.ProductID
+      WHERE p.ProductID IN (${productIds.join(',')})
+    `);
+    const productMap = new Map();
+    for (const row of prodRes.recordset) {
+      if (!productMap.has(Number(row.ProductID))) {
+        productMap.set(Number(row.ProductID), {
+          ProductID: Number(row.ProductID),
+          ProductName: row.ProductName,
+          Customer: row.Customer,
+          PurchasePrice: row.PurchasePrice,
+          PurchasePriceCClass: row.PurchasePriceCClass,
+          PurchasePriceElite: row.PurchasePriceElite,
+          alternatives: new Map(),
+        });
+      }
+      if (row.AlternativeID != null) {
+        productMap.get(Number(row.ProductID)).alternatives.set(Number(row.AlternativeID), {
+          PurchasePriceCClass: row.AltPurchasePriceCClass,
+          PurchasePricePremium: row.AltPurchasePricePremium,
+          PurchasePriceElite: row.AltPurchasePriceElite,
+        });
+      }
+    }
+    if (productMap.size !== productIds.length) {
+      throw badRequest('يوجد صنف غير موجود أو تم حذفه من قاعدة البيانات.');
+    }
+    const productOf = (line) => productMap.get(line.productId);
+    const alternativeOf = (line) => (line.selectedAlternativeId == null
+      ? null : (productOf(line).alternatives.get(line.selectedAlternativeId) || null));
+
+    // رقم الفاتورة: يُولَّد عند غيابه ويُفحص تكراره عند إرساله (InvoiceService.cs:731)
     let referenceNumber = data.referenceNumber || null;
     if (referenceNumber) {
       const dup = await transaction.request()
@@ -496,6 +619,118 @@ async function createTransaction(data) {
       referenceNumber = await generateNextInvoiceNumber(transaction, data.transactionType);
     }
 
+    if (isPurchase) {
+      // ── CreateShowroomPurchaseInvoiceAsync (:1124): المورد الافتراضي،
+      // رفض منتجات العملاء، بلا مخزون عند الإنشاء (يدخل عند الاستلام).
+      const customerLinked = lines.filter((l) => productOf(l).Customer != null);
+      if (customerLinked.length) {
+        throw badRequest('هذه الشاشة مخصصة لشراء منتجات المعرض فقط، ولا تسمح بشراء منتجات مرتبطة بعميل.');
+      }
+      const branchId = data.branchId > 0 ? Number(data.branchId)
+        : await resolveWorkingBranchTx(transaction, { employeeId: null, username: data.createdBy, warehouseId: data.warehouseId });
+
+      const result = await transaction.request()
+        .input('transactionDate', sql.DateTime, data.transactionDate || new Date())
+        .input('partyId', sql.Int, DEFAULT_SUPPLIER_ID)
+        .input('warehouseId', sql.Int, data.warehouseId)
+        .input('branchId', sql.Int, branchId)
+        .input('empId', sql.Int, data.empId || null)
+        .input('referenceNumber', sql.NVarChar(50), referenceNumber)
+        .input('totalAmount', sql.Decimal(18, 2), totalAmount)
+        .input('discountPercentage', sql.Decimal(5, 2), discountPercentage)
+        .input('discountAmount', sql.Decimal(18, 2), discountAmount)
+        .input('netTotalAmount', sql.Decimal(18, 2), netTotalAmount)
+        .input('totalChargesAmount', sql.Decimal(18, 2), totalChargesAmount)
+        .input('grandTotal', sql.Decimal(18, 2), grandTotal)
+        .input('paymentMethod', sql.NVarChar(20), data.paymentMethod || null)
+        .input('dueDate', sql.DateTime, data.dueDate || null)
+        .input('opportunityId', sql.Int, data.opportunityId || null)
+        .input('notes', sql.NVarChar(255), data.notes || null)
+        .input('createdBy', sql.NVarChar(50), data.createdBy)
+        .query(`
+          INSERT INTO Transactions (
+            TransactionDate, PartyID, TransactionType, WarehouseID, BranchId, EmpId, ReferenceNumber, ReferenceType,
+            TotalAmount, DiscountPercentage, DiscountAmount, NetTotalAmount,
+            PaidAmount, TotalChargesAmount, GrandTotal, PaymentMethod, InvoiceStatus,
+            DueDate, OpportunityID, Notes, IsDelivered, CreatedBy, CreatedAt
+          )
+          OUTPUT INSERTED.TransactionID
+          VALUES (
+            @transactionDate, @partyId, 'Purchase', @warehouseId, @branchId, @empId, @referenceNumber, 'PurchaseInvoice',
+            @totalAmount, @discountPercentage, @discountAmount, @netTotalAmount,
+            0, @totalChargesAmount, @grandTotal, @paymentMethod, 'Open',
+            @dueDate, @opportunityId, @notes, 0, @createdBy, GETDATE()
+          )
+        `);
+      const purchaseId = result.recordset[0].TransactionID;
+
+      for (const line of lines) {
+        await insertTransactionDetailTx(transaction, {
+          transactionId: purchaseId,
+          productId: line.productId,
+          quantity: line.quantity,
+          unitPrice: line.unitPrice,
+          totalAmount: line.totalAmount,
+          pricingTier: line.pricingTier,
+          selectedAlternativeId: line.selectedAlternativeId,
+          notes: line.notes,
+          deliveryDate: null,
+          deliveryDateIsCustom: false,
+        });
+      }
+      for (const charge of chargesIn) {
+        await insertAdditionalChargeTx(transaction, {
+          transactionId: purchaseId, partyId: DEFAULT_SUPPLIER_ID, charge, createdBy: data.createdBy,
+        });
+      }
+      const paidTotal = await applyInstantPaymentTx(transaction, {
+        transactionId: purchaseId, referenceNumber, data, isSale: false,
+      });
+      if (paidTotal > 0) {
+        await transaction.request()
+          .input('transactionId', sql.Int, purchaseId)
+          .input('paidAmount', sql.Decimal(18, 2), paidTotal)
+          .input('status', sql.NVarChar(20), computeInvoiceStatus(grandTotal, paidTotal))
+          .query(`UPDATE Transactions SET PaidAmount = @paidAmount, InvoiceStatus = @status WHERE TransactionID = @transactionId`);
+      }
+      await auditTx(transaction, {
+        actionType: 'Insert', primaryKey: purchaseId, oldData: null,
+        newData: { ReferenceNumber: referenceNumber, GrandTotal: grandTotal, TransactionType: 'Purchase' },
+        username: data.createdBy,
+      });
+      await transaction.commit();
+      return { transactionId: purchaseId, mirrorTransactionId: null };
+    }
+
+    // ── مسار البيع (CreateInvoiceAsync) ─────────────────────────────
+    // فحص كفاية رصيد منتجات المعرض فقط (بلازور :822-862): تجميع بالمنتج،
+    // والكمية المطلوبة = تقريب مجموع كميات البنود، ورسالة النقص بالأسماء.
+    const showroomGroups = new Map();
+    for (const line of lines) {
+      if (productOf(line).Customer != null) continue;
+      const g = showroomGroups.get(line.productId) || { productId: line.productId, productName: productOf(line).ProductName || `#${line.productId}`, required: 0 };
+      g.required += line.quantity;
+      showroomGroups.set(line.productId, g);
+    }
+    for (const g of showroomGroups.values()) g.required = Math.round(g.required);
+    const showroomGroupsList = [...showroomGroups.values()].filter((g) => g.required > 0);
+    if (showroomGroupsList.length) {
+      const stockRes = await transaction.request()
+        .input('warehouseId', sql.Int, data.warehouseId)
+        .query(`SELECT ProductID, Quantity FROM StockLevels
+                WHERE WarehouseID = @warehouseId AND ProductID IN (${showroomGroupsList.map((g) => g.productId).join(',')})`);
+      const stockMap = new Map(stockRes.recordset.map((r) => [Number(r.ProductID), num(r.Quantity)]));
+      const shortages = showroomGroupsList
+        .map((g) => ({ ...g, available: stockMap.get(g.productId) || 0 }))
+        .filter((g) => g.available < g.required);
+      if (shortages.length) {
+        throw badRequest(shortages.map((x) =>
+          `رصيد المنتج '${x.productName}' في المخزن المختار غير كافٍ. المتاح ${x.available} والمطلوب ${x.required}.`).join(' | '));
+      }
+    }
+
+    const customerLinkedItems = lines.filter((l) => productOf(l).Customer != null);
+
     // موظف البيع من اسم المستخدم عند غيابه (InvoiceService.cs:782)
     let empId = data.empId || null;
     if (!empId && data.createdBy) {
@@ -505,11 +740,15 @@ async function createTransaction(data) {
       empId = (empRes.recordset[0] && empRes.recordset[0].employeeID) || null;
     }
 
+    // حسم الفرع (بلازور :869): المُرسل صراحة ثم WorkingBranch
+    const saleBranchId = data.branchId > 0 ? Number(data.branchId)
+      : await resolveWorkingBranchTx(transaction, { employeeId: empId, username: data.createdBy, warehouseId: data.warehouseId });
+
     const result = await transaction.request()
       .input('transactionDate', sql.DateTime, data.transactionDate || new Date())
       .input('partyId', sql.Int, data.partyId)
-      .input('transactionType', sql.VarChar(20), data.transactionType)
       .input('warehouseId', sql.Int, data.warehouseId)
+      .input('branchId', sql.Int, saleBranchId)
       .input('empId', sql.Int, empId)
       .input('referenceNumber', sql.NVarChar(50), referenceNumber)
       .input('totalAmount', sql.Decimal(18, 2), totalAmount)
@@ -522,57 +761,128 @@ async function createTransaction(data) {
       .input('dueDate', sql.DateTime, data.dueDate || null)
       .input('opportunityId', sql.Int, data.opportunityId || null)
       .input('notes', sql.NVarChar(255), data.notes || null)
+      .input('isDelivered', sql.Bit, data.isDelivered ? 1 : 0)
       .input('createdBy', sql.NVarChar(50), data.createdBy)
       .query(`
         INSERT INTO Transactions (
-          TransactionDate, PartyID, TransactionType, WarehouseID, EmpId, ReferenceNumber,
+          TransactionDate, PartyID, TransactionType, WarehouseID, BranchId, EmpId, ReferenceNumber, ReferenceType,
           TotalAmount, DiscountPercentage, DiscountAmount, NetTotalAmount,
           PaidAmount, TotalChargesAmount, GrandTotal, PaymentMethod, InvoiceStatus,
-          DueDate, OpportunityID, Notes, CreatedBy, CreatedAt
+          DueDate, OpportunityID, Notes, IsDelivered, CreatedBy, CreatedAt
         )
         OUTPUT INSERTED.TransactionID
         VALUES (
-          @transactionDate, @partyId, @transactionType, @warehouseId, @empId, @referenceNumber,
+          @transactionDate, @partyId, 'Sale', @warehouseId, @branchId, @empId, @referenceNumber, 'Invoice',
           @totalAmount, @discountPercentage, @discountAmount, @netTotalAmount,
           0, @totalChargesAmount, @grandTotal, @paymentMethod, 'Open',
-          @dueDate, @opportunityId, @notes, @createdBy, GETDATE()
+          @dueDate, @opportunityId, @notes, @isDelivered, @createdBy, GETDATE()
         )
       `);
-
     const transactionId = result.recordset[0].TransactionID;
 
-    for (const line of lines) {
-      await transaction.request()
-        .input('transactionId', sql.Int, transactionId)
-        .input('productId', sql.Int, line.productId)
-        .input('quantity', sql.Decimal(18, 3), line.quantity)
-        .input('unitPrice', sql.Decimal(18, 2), line.unitPrice)
-        .input('totalAmount', sql.Decimal(18, 2), line.totalAmount)
-        .input('pricingTier', sql.NVarChar(20), line.pricingTier)
-        .input('selectedAlternativeId', sql.Int, line.selectedAlternativeId)
-        .input('notes', sql.NVarChar(255), line.notes)
-        .input('deliveryDate', sql.Date, line.deliveryDate)
-        .input('deliveryDateIsCustom', sql.Bit, line.deliveryDateIsCustom ? 1 : 0)
+    // فاتورة الشراء المرآة لبنود منتجات العملاء (بلازور :876-1000):
+    // بنودها بأسعار الشراء حسب الفئة، ومخزونها داخل بنفس المعاملة.
+    let mirrorTransactionId = null;
+    if (customerLinkedItems.length) {
+      const mirrorRefNumber = await generateNextInvoiceNumber(transaction, 'Purchase');
+      const mirrorRes = await transaction.request()
+        .input('transactionDate', sql.DateTime, data.transactionDate || new Date())
+        .input('partyId', sql.Int, DEFAULT_SUPPLIER_ID)
+        .input('warehouseId', sql.Int, data.warehouseId)
+        .input('branchId', sql.Int, saleBranchId)
+        .input('empId', sql.Int, data.partyId)
+        .input('referenceNumber', sql.NVarChar(50), mirrorRefNumber)
+        .input('referenceType', sql.NVarChar(80), `MirrorOf:${transactionId}`)
+        .input('notes', sql.NVarChar(255), `فاتورة شراء تلقائية مقابل البيع رقم ${referenceNumber}`)
+        .input('createdBy', sql.NVarChar(50), data.createdBy)
         .query(`
-          INSERT INTO TransactionDetails (TransactionID, ProductID, Quantity, UnitPrice, TotalAmount, PricingTier, SelectedAlternativeID, Notes, DeliveryDate, DeliveryDateIsCustom)
-          VALUES (@transactionId, @productId, @quantity, @unitPrice, @totalAmount, @pricingTier, @selectedAlternativeId, @notes, @deliveryDate, @deliveryDateIsCustom)
+          INSERT INTO Transactions (
+            TransactionDate, PartyID, TransactionType, WarehouseID, BranchId, EmpId, ReferenceNumber, ReferenceType,
+            TotalAmount, DiscountPercentage, DiscountAmount, NetTotalAmount,
+            PaidAmount, TotalChargesAmount, GrandTotal, PaymentMethod, InvoiceStatus,
+            IsDelivered, Notes, CreatedBy, CreatedAt
+          )
+          OUTPUT INSERTED.TransactionID
+          VALUES (
+            @transactionDate, @partyId, 'Purchase', @warehouseId, @branchId, @empId, @referenceNumber, @referenceType,
+            0, 0, 0, 0, 0, 0, 0, 'Credit', 'Open',
+            1, @notes, @createdBy, GETDATE()
+          )
         `);
+      mirrorTransactionId = mirrorRes.recordset[0].TransactionID;
+
+      let mirrorTotal = 0;
+      for (const line of customerLinkedItems) {
+        const purchasePrice = purchasePriceByTier({
+          product: productOf(line), alternative: alternativeOf(line), tier: line.pricingTier,
+        });
+        const lineTotal = money(line.quantity * purchasePrice);
+        mirrorTotal = money(mirrorTotal + lineTotal);
+        await insertTransactionDetailTx(transaction, {
+          transactionId: mirrorTransactionId,
+          productId: line.productId,
+          quantity: line.quantity,
+          unitPrice: purchasePrice,
+          totalAmount: lineTotal,
+          pricingTier: line.pricingTier,
+          selectedAlternativeId: line.selectedAlternativeId,
+          notes: `[${line.pricingTier}] - مقابل بيع ${referenceNumber}`,
+          deliveryDate: null,
+          deliveryDateIsCustom: false,
+        });
+        await adjustStockTx(transaction, {
+          productId: line.productId,
+          warehouseId: data.warehouseId,
+          quantityChange: Math.round(line.quantity),
+          referenceId: mirrorTransactionId,
+          unitPrice: purchasePrice,
+          username: data.createdBy,
+          referenceType: 'PurchaseInvoice',
+        });
+      }
+      await transaction.request()
+        .input('id', sql.Int, mirrorTransactionId)
+        .input('total', sql.Decimal(18, 2), mirrorTotal)
+        .query(`UPDATE Transactions SET TotalAmount = @total, NetTotalAmount = @total, GrandTotal = @total WHERE TransactionID = @id`);
+    }
+
+    // بنود فاتورة البيع + خصم مخزونها (بلازور :951-984): ملاحظات البند
+    // تسبقها فئته [Tier]، والخصم بكمية مقربة لأقرب عدد صحيح كما في بلازور.
+    for (const line of lines) {
+      await insertTransactionDetailTx(transaction, {
+        transactionId,
+        productId: line.productId,
+        quantity: line.quantity,
+        unitPrice: line.unitPrice,
+        totalAmount: line.totalAmount,
+        pricingTier: line.pricingTier,
+        selectedAlternativeId: line.selectedAlternativeId,
+        notes: line.notes ? `[${line.pricingTier}] ${line.notes}` : `[${line.pricingTier}]`,
+        deliveryDate: line.deliveryDate,
+        deliveryDateIsCustom: line.deliveryDateIsCustom,
+      });
+      await adjustStockTx(transaction, {
+        productId: line.productId,
+        warehouseId: data.warehouseId,
+        quantityChange: -Math.round(line.quantity),
+        referenceId: transactionId,
+        unitPrice: line.unitPrice,
+        username: data.createdBy,
+        referenceType: 'SaleInvoice',
+      });
+    }
+
+    // تعليم منتجات العملاء المباعة IsSelected (بلازور :986-999)
+    if (customerLinkedItems.length) {
+      const ids = [...new Set(customerLinkedItems.map((l) => l.productId))];
+      await transaction.request().query(
+        `UPDATE Products SET IsSelected = 1 WHERE ProductID IN (${ids.join(',')})`);
     }
 
     for (const charge of chargesIn) {
-      await transaction.request()
-        .input('transactionId', sql.Int, transactionId)
-        .input('partyId', sql.Int, data.partyId)
-        .input('chargeDescription', sql.NVarChar(255),
-          charge.description != null ? charge.description : (charge.chargeDescription || null))
-        .input('chargeAmount', sql.Decimal(18, 2),
-          money(charge.amount != null ? charge.amount : charge.chargeAmount))
-        .input('notes', sql.NVarChar(sql.MAX), charge.notes || null)
-        .input('createdBy', sql.NVarChar(50), data.createdBy)
-        .query(`
-          INSERT INTO AdditionalCharges (TransactionID, PartyID, ChargeDescription, ChargeAmount, Notes, CreatedBy, CreatedAt)
-          VALUES (@transactionId, @partyId, @chargeDescription, @chargeAmount, @notes, @createdBy, GETDATE())
-        `);
+      await insertAdditionalChargeTx(transaction, {
+        transactionId, partyId: data.partyId, charge, createdBy: data.createdBy,
+      });
     }
 
     // تطبيق الدفعات المقدمة المختارة (InvoiceService.cs:1000)
@@ -603,36 +913,11 @@ async function createTransaction(data) {
       paidTotal = money(paidTotal + num(adv.ChargeAmount));
     }
 
-    // الدفعة الفورية عند الإنشاء (InvoiceService.cs:1046): بحضور الخزينة تُسجَّل
-    // دفعة + سند قبض في نفس المعاملة؛ وبدونها يُحفظ المبلغ كما كان سلوك الـ API
-    // (تطبيق فلاتر الحالي لا يرسل الخزينة مع الإنشاء — إرسالها يفعّل السند).
-    const paidIn = money(data.paidAmount);
-    if (paidIn > 0 && data.cashBoxId) {
-      const payRes = await transaction.request()
-        .input('transactionId', sql.Int, transactionId)
-        .input('amount', sql.Decimal(18, 2), paidIn)
-        .input('paymentMethod', sql.NVarChar(50), data.paymentMethod || 'Cash')
-        .input('createdBy', sql.NVarChar(50), data.createdBy)
-        .query(`
-          INSERT INTO Payments (TransactionID, PaymentDate, Amount, PaymentMethod, Notes, CreatedBy, CreatedAt)
-          OUTPUT INSERTED.PaymentID
-          VALUES (@transactionId, GETDATE(), @amount, @paymentMethod, N'دفعة عند إنشاء الفاتورة', @createdBy, GETDATE())
-        `);
-      const paymentId = payRes.recordset[0].PaymentID;
-      await transaction.request()
-        .input('cashBoxId', sql.Int, data.cashBoxId)
-        .input('paymentId', sql.Int, paymentId)
-        .input('referenceId', sql.Int, transactionId)
-        .input('amount', sql.Decimal(18, 2), paidIn)
-        .input('notes', sql.NVarChar(500), `تحصيل فاتورة ${referenceNumber}`)
-        .input('createdBy', sql.NVarChar(50), data.createdBy)
-        .query(`
-          INSERT INTO CashboxTransactions
-            (CashBoxID, PaymentID, ReferenceID, ReferenceType, TransactionType, Amount, TransactionDate, Notes, CreatedBy, CreatedAt)
-          VALUES (@cashBoxId, @paymentId, @referenceId, 'SaleInvoice', N'قبض', @amount, GETDATE(), @notes, @createdBy, GETDATE())
-        `);
-    }
-    if (paidIn > 0) paidTotal = money(paidTotal + paidIn);
+    // الدفعة الفورية عند الإنشاء (InvoiceService.cs:1046)
+    const instantPaid = await applyInstantPaymentTx(transaction, {
+      transactionId, referenceNumber, data, isSale: true,
+    });
+    if (instantPaid > 0) paidTotal = money(paidTotal + instantPaid);
 
     if (paidTotal > 0) {
       await transaction.request()
@@ -642,12 +927,78 @@ async function createTransaction(data) {
         .query(`UPDATE Transactions SET PaidAmount = @paidAmount, InvoiceStatus = @status WHERE TransactionID = @transactionId`);
     }
 
+    await auditTx(transaction, {
+      actionType: 'Insert', primaryKey: transactionId, oldData: null,
+      newData: { ReferenceNumber: referenceNumber, GrandTotal: grandTotal, TransactionType: 'Sale' },
+      username: data.createdBy,
+    });
+    if (mirrorTransactionId) {
+      await auditTx(transaction, {
+        actionType: 'Insert', primaryKey: mirrorTransactionId, oldData: null,
+        newData: { ReferenceType: `MirrorOf:${transactionId}`, TransactionType: 'Purchase' },
+        username: data.createdBy,
+      });
+    }
+
     await transaction.commit();
-    return transactionId;
+    return { transactionId, mirrorTransactionId };
   } catch (err) {
     try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
     throw err;
   }
+}
+
+async function insertAdditionalChargeTx(transaction, { transactionId, partyId, charge, createdBy }) {
+  await transaction.request()
+    .input('transactionId', sql.Int, transactionId)
+    .input('partyId', sql.Int, partyId)
+    .input('chargeDescription', sql.NVarChar(255),
+      charge.description != null ? charge.description : (charge.chargeDescription || null))
+    .input('chargeAmount', sql.Decimal(18, 2),
+      money(charge.amount != null ? charge.amount : charge.chargeAmount))
+    .input('notes', sql.NVarChar(sql.MAX), charge.notes || null)
+    .input('createdBy', sql.NVarChar(50), createdBy)
+    .query(`
+      INSERT INTO AdditionalCharges (TransactionID, PartyID, ChargeDescription, ChargeAmount, Notes, CreatedBy, CreatedAt)
+      VALUES (@transactionId, @partyId, @chargeDescription, @chargeAmount, @notes, @createdBy, GETDATE())
+    `);
+}
+
+// الدفعة الفورية عند الإنشاء: بحضور الخزينة تُسجَّل دفعة + حركة خزينة في
+// نفس المعاملة باتجاه نوع الفاتورة (بيع: قبض/SaleInvoice — شراء: صرف/
+// PurchaseInvoice كما في بلازور). بدون خزينة يُحفظ المبلغ مدفوعًا فقط —
+// اعتماد قائم من تطبيق فلاتر الحالي (لا يرسل الخزينة مع الإنشاء) وموثّق
+// في تقرير SAL-01؛ بلازور يرفض الدفعة بلا خزينة.
+async function applyInstantPaymentTx(transaction, { transactionId, referenceNumber, data, isSale }) {
+  const paidIn = money(data.paidAmount);
+  if (!(paidIn > 0)) return 0;
+  if (data.cashBoxId) {
+    const payRes = await transaction.request()
+      .input('transactionId', sql.Int, transactionId)
+      .input('amount', sql.Decimal(18, 2), paidIn)
+      .input('paymentMethod', sql.NVarChar(50), data.paymentMethod || 'Cash')
+      .input('notes', sql.NVarChar(sql.MAX), isSale ? 'دفعة عند إنشاء الفاتورة' : 'دفعة عند إنشاء فاتورة الشراء')
+      .input('createdBy', sql.NVarChar(50), data.createdBy)
+      .query(`
+        INSERT INTO Payments (TransactionID, PaymentDate, Amount, PaymentMethod, Notes, CreatedBy, CreatedAt)
+        OUTPUT INSERTED.PaymentID
+        VALUES (@transactionId, GETDATE(), @amount, @paymentMethod, @notes, @createdBy, GETDATE())
+      `);
+    const paymentId = payRes.recordset[0].PaymentID;
+    await transaction.request()
+      .input('cashBoxId', sql.Int, data.cashBoxId)
+      .input('paymentId', sql.Int, paymentId)
+      .input('referenceId', sql.Int, transactionId)
+      .input('amount', sql.Decimal(18, 2), paidIn)
+      .input('notes', sql.NVarChar(500), isSale ? `تحصيل فاتورة ${referenceNumber}` : `سداد فاتورة شراء ${referenceNumber}`)
+      .input('createdBy', sql.NVarChar(50), data.createdBy)
+      .query(`
+        INSERT INTO CashboxTransactions
+          (CashBoxID, PaymentID, ReferenceID, ReferenceType, TransactionType, Amount, TransactionDate, Notes, CreatedBy, CreatedAt)
+        VALUES (@cashBoxId, @paymentId, @referenceId, '${isSale ? 'SaleInvoice' : 'PurchaseInvoice'}', N'${isSale ? 'قبض' : 'صرف'}', @amount, GETDATE(), @notes, @createdBy, GETDATE())
+      `);
+  }
+  return paidIn;
 }
 
 // إضافة دفعة — AddPaymentAsync (InvoiceService.cs:2276) + اتجاه
@@ -1077,19 +1428,23 @@ async function applyInvoiceEdit({
   let newDiscPct = cur.DiscountPercentage;
   let newDiscAmt = cur.DiscountAmount;
 
-  // أولوية لقيمة الخصم لو مبعوتة
+  // SAL-02: بقاعدة CalculateTotals — قيمة الخصم المُرسلة تثبت قيمةً ونسبتها
+  // null (لا نسبة مشتقة ولا تقريب)، والنسبة المُرسلة تُشتق منها القيمة.
   if (discountAmount !== undefined && discountAmount !== null && discountAmount !== '') {
-    newDiscAmt = Number(discountAmount);
-    if (newDiscAmt > totalAmount) newDiscAmt = totalAmount;
-    newDiscPct = totalAmount > 0 ? Number(((newDiscAmt / totalAmount) * 100).toFixed(2)) : 0;
+    const calc = calculateInvoiceDiscount({
+      totalAmount, discountAmount, discountPercentage: null, discountEntryMode: 'amount',
+    });
+    newDiscAmt = calc.discountAmount;
+    newDiscPct = calc.discountPercentage;
   } else if (discountPercentage !== undefined && discountPercentage !== null && discountPercentage !== '') {
-    newDiscPct = Number(discountPercentage);
-    newDiscAmt = Number((totalAmount * (newDiscPct / 100)).toFixed(2));
-    if (newDiscAmt > totalAmount) newDiscAmt = totalAmount;
+    const calc = calculateInvoiceDiscount({
+      totalAmount, discountAmount: null, discountPercentage, discountEntryMode: 'percent',
+    });
+    newDiscAmt = calc.discountAmount;
+    newDiscPct = calc.discountPercentage;
   }
 
   if (newDiscAmt == null) newDiscAmt = 0;
-  if (newDiscPct == null) newDiscPct = 0;
 
   const netTotal = Number((totalAmount - newDiscAmt).toFixed(2));
   const grandTotal = Number((netTotal + totalCharges).toFixed(2));
@@ -1130,18 +1485,23 @@ async function updateTransaction(transactionId, data) {
   let newDiscPct = cur.DiscountPercentage;
   let newDiscAmt = cur.DiscountAmount;
 
+  // SAL-02: بقاعدة CalculateTotals — القيمة تثبت قيمةً بلا نسبة مشتقة،
+  // والنسبة تُشتق منها القيمة؛ بلا أي تقريب لأقرب 100.
   if (data.discountAmount !== undefined && data.discountAmount !== null && data.discountAmount !== '') {
-    newDiscAmt = Number(data.discountAmount);
-    if (newDiscAmt > totalAmount) newDiscAmt = totalAmount;
-    newDiscPct = totalAmount > 0 ? Number(((newDiscAmt / totalAmount) * 100).toFixed(2)) : 0;
+    const calc = calculateInvoiceDiscount({
+      totalAmount, discountAmount: data.discountAmount, discountPercentage: null, discountEntryMode: 'amount',
+    });
+    newDiscAmt = calc.discountAmount;
+    newDiscPct = calc.discountPercentage;
   } else if (data.discountPercentage !== undefined && data.discountPercentage !== null && data.discountPercentage !== '') {
-    newDiscPct = Number(data.discountPercentage);
-    newDiscAmt = Number((totalAmount * (newDiscPct / 100)).toFixed(2));
-    if (newDiscAmt > totalAmount) newDiscAmt = totalAmount;
+    const calc = calculateInvoiceDiscount({
+      totalAmount, discountAmount: null, discountPercentage: data.discountPercentage, discountEntryMode: 'percent',
+    });
+    newDiscAmt = calc.discountAmount;
+    newDiscPct = calc.discountPercentage;
   }
 
   if (newDiscAmt == null) newDiscAmt = 0;
-  if (newDiscPct == null) newDiscPct = 0;
 
   const netTotal = Number((totalAmount - newDiscAmt).toFixed(2));
   const grandTotal = Number((netTotal + totalCharges).toFixed(2));
@@ -1253,16 +1613,18 @@ async function updateDetailPrice(transactionId, detailId, newUnitPrice, editedBy
   let discAmt = Number(tr.DiscountAmount || 0);
   const charges = Number(tr.TotalChargesAmount || 0);
 
-  // حساب الخصم حسب الأولوية: قيمة > نسبة
-  if (discAmt > 0) {
+  // SAL-02: إعادة الحساب تحترم صيغة الخصم المخزّنة كما في CalculateTotals —
+  // خصم القيمة يبقى قيمةً (محصورًا بالإجمالي الجديد) بلا اشتقاق نسبة،
+  // وخصم النسبة تُعاد اشتقاق قيمته من الإجمالي الجديد.
+  if (discAmt > 0 && !(discPct > 0)) {
     if (discAmt > sumTotal) discAmt = sumTotal;
-    discPct = sumTotal > 0 ? Number(((discAmt / sumTotal) * 100).toFixed(2)) : 0;
+    discPct = null;
   } else if (discPct > 0) {
     discAmt = Number((sumTotal * (discPct / 100)).toFixed(2));
     if (discAmt > sumTotal) discAmt = sumTotal;
   } else {
     discAmt = 0;
-    discPct = 0;
+    discPct = null;
   }
 
   const netTotal = Number((sumTotal - discAmt).toFixed(2));
@@ -1317,6 +1679,50 @@ async function getFullInvoiceData(transactionId) {
   };
 }
 
+
+// ═══════════════════════════════════════════════════════════════════
+// SAL-10 — بوابة مسار صريحة لتفاصيل الفاتورة الكاملة (/:id/full):
+// قواعد رؤية بلازور (InvoiceService.GetInvoiceForEditAsync:349 +
+// SalesInvoiceAccess.cs): بوابة النوع (بيع/شراء) ثم حماية فواتير
+// منشئي AccountManager عن غير Admin/AccountManager/Account.
+// القرار دالة صافية (decideFullInvoiceAccess) تُفحص بالاختبارات،
+// والبوابة في transactions.routes.js تستدعيها قبل أي قراءة تفاصيل.
+// ═══════════════════════════════════════════════════════════════════
+function decideFullInvoiceAccess(auth, header, creatorIsAccountManager) {
+  if (!header) return { ok: false, status: 404, message: 'الفاتورة غير موجودة.' };
+  if (header.TransactionType === 'Purchase') {
+    if (!invoicePolicy.canViewPurchases(auth)) {
+      return { ok: false, status: 403, message: 'ليس لديك صلاحية عرض فواتير الشراء.' };
+    }
+  } else if (!invoicePolicy.canViewSales(auth)) {
+    return { ok: false, status: 403, message: 'ليس لديك صلاحية عرض فواتير المبيعات.' };
+  }
+  if (header.TransactionType === 'Sale' && creatorIsAccountManager
+    && !invoicePolicy.canSeeProtectedAccountManagerInvoices(auth)) {
+    return { ok: false, status: 403, message: 'هذه الفاتورة محمية حسب نطاق صلاحيات الحسابات.' };
+  }
+  return { ok: true };
+}
+
+async function getInvoiceAccessHeader(id) {
+  const pool = await connectDB();
+  const result = await pool.request()
+    .input('id', sql.Int, id)
+    .query(`SELECT TransactionID, TransactionType, CreatedBy FROM Transactions WHERE TransactionID = @id`);
+  return result.recordset[0] || null;
+}
+
+// SalesInvoiceAccess.GetProtectedCreatorUsernamesAsync: المنشئ محمي إن
+// كان دوره في Users هو AccountManager تحديدًا.
+async function isAccountManagerCreator(username) {
+  if (!username) return false;
+  const pool = await connectDB();
+  const result = await pool.request()
+    .input('username', sql.NVarChar(100), username)
+    .query(`SELECT TOP 1 1 AS IsProtected FROM Users WHERE Username = @username AND Role = N'AccountManager'`);
+  return result.recordset.length > 0;
+}
+
 // تصدير الدوال
 module.exports = {
   getAllTransactions,
@@ -1336,5 +1742,10 @@ module.exports = {
   applyInvoiceEdit,
   updateDetailPrice,
   updateTransaction,
-  getFullInvoiceData
+  getFullInvoiceData,
+  calculateInvoiceDiscount,
+  purchasePriceByTier,
+  decideFullInvoiceAccess,
+  getInvoiceAccessHeader,
+  isAccountManagerCreator
 };

@@ -1,44 +1,53 @@
 const express = require('express');
 const router = express.Router();
 const clientsController = require('./clients.controller');
-const { authenticate } = require('../../core/auth.middleware');
+const { authenticate, requirePolicy } = require('../../core/auth.middleware');
+const { parties: partiesPolicy, invoices: invoicesPolicy } = require('../../shared/authorization.policy');
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
 router.use(authenticate);
 
 // ===================================
 // 👥 Clients Routes
 // ===================================
+// ⭐ QTN-04: سياسات الأطراف بمرآة بلازور — Customers/Index.razor:2359-2362
+// (عرض frm_PartiesList:View، حذف frm_PartiesList:Delete) و
+// Customers/Form.razor:1632-1633 (إضافة frm_Parties:Add، تعديل frm_Parties:Edit).
 
 // ✅ TEST - للتجربة
 router.get('/test', (req, res) => {
   res.json({ message: 'Test route works!' });
 });
 
-// ✅ check-phone - قبل أي حاجة
-router.get('/check-phone', (req, res) => {
-  console.log('check-phone route hit!');
+// ✅ check-phone - قبل أي حاجة (سطح دعم لنموذج العميل)
+router.get('/check-phone', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بفحص أرقام الهاتف'), (req, res) => {
   clientsController.checkPhone(req, res);
 });
 
 // الـ Routes الثابتة
-router.get('/summary', clientsController.getSummary);
-router.get('/search', clientsController.search);
-router.get('/list', clientsController.getList);
-router.get('/referral-sources', clientsController.getReferralSources);
-router.get('/party-types', clientsController.getPartyTypes);
-router.get('/sales-stages', clientsController.getSalesStages);
-router.get('/contact-sources', clientsController.getContactSources);
+router.get('/summary', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getSummary);
+router.get('/search', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.search);
+router.get('/list', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getList);
+router.get('/referral-sources', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getReferralSources);
+router.get('/party-types', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getPartyTypes);
+router.get('/sales-stages', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getSalesStages);
+router.get('/contact-sources', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getContactSources);
 
 // الـ Route الرئيسي
-router.get('/', clientsController.getAll);
-router.post('/', clientsController.create);
+router.get('/', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getAll);
+router.post('/', requirePolicy(partiesPolicy.canAdd, 'غير مصرح لك بإضافة عميل'), clientsController.create);
 
-// دفعات العميل المقدمة (قبل /:id حتى لا يبتلعها)
-router.get('/:id/advances', clientsController.getAdvances);
+// دفعات العميل المقدمة (قبل /:id حتى لا يبتلعها) — تُقرأ من نموذج الفاتورة
+// أيضًا، فتمر بعرض الأطراف أو عرض فواتير البيع (صلاحيات السلف في بلازور
+// مستعارة من الفواتير — CustomerAdvances.razor:331-332).
+router.get('/:id/advances',
+  requirePolicy(
+    (auth) => partiesPolicy.canView(auth) || invoicesPolicy.canViewSales(auth),
+    'غير مصرح لك بعرض دفعات العميل المقدمة',
+  ),
+  clientsController.getAdvances);
 
 // الـ Routes اللي فيها :id
-router.get('/:id', (req, res) => {
-  console.log('getById route hit with id:', req.params.id);
+router.get('/:id', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العميل'), (req, res) => {
   const id = parseInt(req.params.id, 10);
   if (isNaN(id)) {
     return res.status(400).json({
@@ -50,7 +59,7 @@ router.get('/:id', (req, res) => {
   clientsController.getById(req, res);
 });
 
-router.put('/:id', clientsController.update);
-router.delete('/:id', clientsController.remove);
+router.put('/:id', requirePolicy(partiesPolicy.canEdit, 'غير مصرح لك بتعديل عميل'), clientsController.update);
+router.delete('/:id', requirePolicy(partiesPolicy.canDelete, 'غير مصرح لك بحذف عميل'), clientsController.remove);
 
 module.exports = router;

@@ -283,10 +283,31 @@ async function createInteraction(data) {
 }
 
 // جلب سجل التفاعلات لفرصة معينة (Timeline)
-async function getInteractionsByOpportunityId(opportunityId) {
+// scope (اختياري، يضبطه المتحكم من الجلسة): accessFrom = القطع الزمني
+// CRM-03 على InteractionDate كما في InteractionService.cs:22-23؛
+// employeeId = النطاق الذاتي (فرص هذا الموظف فقط) لغير مديري رؤية الكل.
+async function getInteractionsByOpportunityId(opportunityId, scope = {}) {
   const pool = await connectDB();
-  const result = await pool.request()
-    .input('oppId', sql.Int, opportunityId)
+  const request = pool.request()
+    .input('oppId', sql.Int, opportunityId);
+
+  let scopeWhere = '';
+  if (scope.accessFrom) {
+    const af = new Date(scope.accessFrom);
+    if (!Number.isNaN(af.getTime())) {
+      request.input('accessFrom', sql.DateTime, af);
+      scopeWhere += ' AND i.InteractionDate >= @accessFrom';
+    }
+  }
+  if (scope.employeeId !== undefined && scope.employeeId !== null) {
+    request.input('scopeEmployeeId', sql.Int, scope.employeeId);
+    scopeWhere += ` AND EXISTS (
+      SELECT 1 FROM SalesOpportunities so
+      WHERE so.OpportunityID = i.OpportunityID AND so.EmployeeID = @scopeEmployeeId
+    )`;
+  }
+
+  const result = await request
     .query(`
       SELECT 
         i.InteractionID,
@@ -306,7 +327,7 @@ async function getInteractionsByOpportunityId(opportunityId) {
       LEFT JOIN ContactStatus cst ON i.StatusID = cst.StatusID
       LEFT JOIN SalesStages sb ON i.StageBeforeID = sb.StageID
       LEFT JOIN SalesStages sa ON i.StageAfterID = sa.StageID
-      WHERE i.OpportunityID = @oppId
+      WHERE i.OpportunityID = @oppId${scopeWhere}
       ORDER BY i.CreatedAt DESC
     `);
   return result.recordset;

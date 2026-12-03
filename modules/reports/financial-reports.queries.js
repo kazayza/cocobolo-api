@@ -115,33 +115,39 @@ function protectedSql(alias, creators) {
   return ` AND (${alias}.CreatedBy IS NULL OR ${alias}.CreatedBy NOT IN (${list}))`;
 }
 
-// ─── الرواتب بالتناسب حسب أيام التداخل — FinancialReportsService.cs:448,548, SumPayrollProRated ───
-function proRatePayroll(rows, from, to) {
-  const byMonth = new Map();
-  for (const row of rows) {
-    const key = String(row.PayrollMonth || '');
-    byMonth.set(key, (byMonth.get(key) || 0) + Number(row.Amount || 0));
-  }
-  let total = 0;
-  for (const [key, amount] of byMonth) {
-    const m = /^(\d{4})-(\d{2})$/.exec(key);
-    if (!m) continue;
-    const mStart = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1));
-    const mEnd = addDays(addMonths(mStart, 1), -1);
-    const oFrom = mStart > from ? mStart : from;
-    const oTo = mEnd < to ? mEnd : to;
-    const days = Math.round((oTo - oFrom) / 86400000) + 1;
-    if (days <= 0) continue;
-    const daysInMonth = new Date(Date.UTC(mStart.getUTCFullYear(), mStart.getUTCMonth() + 1, 0)).getUTCDate();
-    total += (amount * days) / daysInMonth;
-  }
-  return round2(total);
+// ─── FIN-01: قاعدة احتساب الرسم في «الإيرادات الأخرى» — متن قائمة الدخل في بلازور ───
+// FinancialReportsService.cs:189-198 (CalculateOtherRevenueAsync):
+//   • المقدمة (Advance) مستبعدة نهائيًا — ليست إيرادًا بل التزام.
+//   • المعاينة (Inspection) تُحسب فقط إن كانت غير مرتبطة بفاتورة (TransactionId == null).
+//   • أي رسم آخر يُحسب حتى لو ارتبط بفاتورة.
+//   • الحالات المحتسبة: Paid / NonRefundable / Applied.
+// ⚠ تناقض موثّق داخل بلازور نفسه: مساعد المقارنات GetOtherRevenueForRangeAsync
+//   (:900-908) يشترط TransactionId == null وAppliedToTransactionId == null وحالتين
+//   فقط — وهو ما كانت الموبايل تنسخه. المعتمد هنا هو متن القائمة لا المساعد.
+const CHARGE_STATUSES_COUNTED = ['Paid', 'NonRefundable', 'Applied'];
+function isOtherRevenueCharge(c) {
+  if (!CHARGE_STATUSES_COUNTED.includes(c.Status)) return false;
+  if (c.ChargeType === 'Advance') return false;
+  if (c.ChargeType === 'Inspection' && c.TransactionId != null) return false;
+  return true;
+}
+
+// ─── FIN-02: مصروف الرواتب — متن قائمة الدخل في بلازور ───
+// FinancialReportsService.cs:492-494 (CalculatePayrollAndLoansAsync):
+//   الرواتب المدفوعة فقط × صافي الراتب (NetSalary ?? BasicSalary) × شهر كامل
+//   بلا أي تناسب زمني. ⚠ مساعد المقارنات GetPayrollExpenseForRangeAsync
+//   (:923-978) يناقض المتن إذ يمرّر المدفوع عبر SumPayrollProRated بالتناسب —
+//   المعتمد هنا هو المتن، فحُذف التناسب من كل مسارات قائمة الدخل (المتن
+//   والمقارنات والترند الشهري) توحيدًا على قاعدة واحدة.
+function paidPayrollExpense(rows) {
+  return round2(rows
+    .filter((p) => p.PaymentStatus === PAYROLL_PAID)
+    .reduce((s, p) => s + Number(p.NetAmount || 0), 0));
 }
 
 async function payrollRows(pool, range, from, to) {
   const rows = await request(pool, baseParams({ from, to, branchId: range.branchId }), `
     SELECT p.PayrollMonth,
-           (p.BasicSalary + ISNULL(p.Allowances, p.BonusInPayroll)) AS Amount,
            (ISNULL(p.NetSalary, p.BasicSalary)) AS NetAmount,
            p.PaymentStatus
     FROM Payroll p
@@ -150,6 +156,36 @@ async function payrollRows(pool, range, from, to) {
       ${range.branchId ? 'AND EXISTS (SELECT 1 FROM Employees e WHERE e.EmployeeID = p.EmployeeID AND e.BranchID = @branchId)' : ''}
   `.replace('@monthFrom', `'${monthKey(from)}'`).replace('@monthTo', `'${monthKey(to)}'`));
   return rows;
+}
+
+// ─── FIN-02: الدفعات خارج الراتب المدفوعة — FinancialReportsService.cs:500-516 ───
+// المبلغ في PayrollDetails.Amount حيث PaymentType='Separate'، وراتبها مدفوع فقط.
+async function offPayrollRows(pool, range, from, to) {
+  const rows = await request(pool, baseParams({ from, to, branchId: range.branchId }), `
+    SELECT d.DetailType, ISNULL(d.Amount, 0) AS Amount
+    FROM PayrollDetails d
+    INNER JOIN Payroll p ON p.PayrollID = d.PayrollID
+    WHERE d.PaymentType = 'Separate'
+      AND p.PayrollMonth >= @monthFrom AND p.PayrollMonth <= @monthTo
+      AND p.PaymentStatus = N'${PAYROLL_PAID}'
+      ${range.branchId ? 'AND EXISTS (SELECT 1 FROM Employees e WHERE e.EmployeeID = p.EmployeeID AND e.BranchID = @branchId)' : ''}
+  `.replace('@monthFrom', `'${monthKey(from)}'`).replace('@monthTo', `'${monthKey(to)}'`));
+  return rows;
+}
+function offPayrollTotal(rows) {
+  return round2(rows.reduce((s, r) => s + Number(r.Amount || 0), 0));
+}
+// تجميع بلازور حسب DetailType — FinancialReportsService.cs:517-532
+const OFF_PAYROLL_TYPE_NAMES = { CommissionSeparate: 'عمولة منفصلة', BonusSeparate: 'مكافأة منفصلة' };
+function offPayrollBreakdown(rows) {
+  const byType = new Map();
+  for (const r of rows) {
+    const key = r.DetailType || 'BonusSeparate';
+    if (!byType.has(key)) byType.set(key, { PaymentType: key, PaymentTypeAr: OFF_PAYROLL_TYPE_NAMES[key] || 'دفعة خارج الراتب', Amount: 0, Count: 0 });
+    const row = byType.get(key); row.Amount += Number(r.Amount || 0); row.Count += 1;
+  }
+  return [...byType.values()].sort((a, b) => b.Amount - a.Amount)
+    .map((r) => ({ ...r, Amount: money(r.Amount) }));
 }
 
 // ─── تكلفة البضاعة — FinancialReportsService.cs:255 (مرآة) + :304 (معرض عبر PriceHistory) ───
@@ -243,18 +279,19 @@ async function computeCogs(pool, range, from, to) {
   return round2(mirrorCogs + total);
 }
 
+// FIN-01: الاستعلام يجلب رسوم الفترة (بنطاق الفرع)، وقاعدة الاحتساب نفسها
+// تُطبَّق في isOtherRevenueCharge حرفيًا من متن بلازور (:189-198) — بلا شرط
+// «غير مرتبط بفاتورة» العام الذي كان يُسقط الرسوم المطبقة/المرتبطة.
 async function otherRevenue(pool, range, from, to) {
   const scoped = Boolean(range.branchId);
   const rows = await request(pool, baseParams({ from, to, branchId: range.branchId }), `
-    SELECT c.ChargeType, ISNULL(c.ChargeAmount, 0) AS Amount
+    SELECT c.ChargeType, ISNULL(c.ChargeAmount, 0) AS Amount,
+           c.Status, c.TransactionID AS TransactionId, c.AppliedToTransactionId
     FROM AdditionalCharges c
-    WHERE c.TransactionID IS NULL AND c.AppliedToTransactionId IS NULL
-      AND (c.Status = 'Paid' OR c.Status = 'NonRefundable')
-      AND NOT (c.ChargeType = 'Advance' AND c.Status = 'Paid')
-      AND c.CreatedAt IS NOT NULL AND c.CreatedAt >= @fromDate AND c.CreatedAt < DATEADD(DAY, 1, @toDate)
+    WHERE c.CreatedAt IS NOT NULL AND c.CreatedAt >= @fromDate AND c.CreatedAt < DATEADD(DAY, 1, @toDate)
       ${creatorScope('c.CreatedBy', scoped)}
   `);
-  return rows;
+  return rows.filter(isOtherRevenueCharge);
 }
 
 async function expenseSum(pool, range, from, to) {
@@ -278,12 +315,16 @@ async function summaryFor(pool, range, from, to) {
   `);
   const charges = await otherRevenue(pool, range, from, to);
   const other = charges.reduce((s, c) => s + Number(c.Amount || 0), 0);
-  const [cogs, expenses, payroll] = await Promise.all([
+  const [cogs, expenses, payroll, offPayroll] = await Promise.all([
     computeCogs(pool, range, from, to),
     expenseSum(pool, range, from, to),
     payrollRows(pool, range, from, to),
+    offPayrollRows(pool, range, from, to),
   ]);
-  const payrollAmount = proRatePayroll(payroll.map((p) => ({ PayrollMonth: p.PayrollMonth, Amount: p.Amount })), from, to);
+  // FIN-02: مدفوع × صافي × شهر كامل (بلا تناسب) + الدفعات خارج الراتب المدفوعة،
+  // كلاهما داخل «Payroll» هنا لأن المقارنات والترند يجمعان Expenses + Payroll
+  // مقابل TotalOperatingExpenses في المتن الذي يشملهما معًا (:655-668).
+  const payrollAmount = paidPayrollExpense(payroll) + offPayrollTotal(offPayroll);
   return { Revenue: Number(revRows[0]?.Revenue || 0) + other, Cogs: cogs, Expenses: expenses, Payroll: payrollAmount, OtherRevenue: other };
 }
 
@@ -369,7 +410,11 @@ function recommendations(dto) {
 
 // ═══ قائمة الدخل — FinancialReportsService.GetIncomeStatementAsync:28 ═══
 // الإيراد: بيع فقط غير ملغاة، NetTotalAmount ?? GrandTotal، بلا طرح مرتجعات (:152)
-// إيراد آخر: رسوم مستقلة Paid/NonRefundable عدا Advance+Paid (:182)
+// FIN-01 إيراد آخر: متن CalculateOtherRevenueAsync (:189-198) — حالات
+//   Paid/NonRefundable/Applied، المقدمة مستبعدة نهائيًا، المعاينة غير المرتبطة
+//   فقط، وأي رسم آخر يُحسب ولو ارتبط بفاتورة (انظر isOtherRevenueCharge).
+// FIN-02 الرواتب: مدفوع فقط × صافي × شهر كامل (:492-494) + دفعات خارج الراتب
+//   المدفوعة مجموعة مستقلة (:500-516) تدخل إجمالي المصروفات (:655-668).
 async function getIncomeStatement(pool, range, options = {}) {
   const includeComparison = options.includeComparison !== false;
   const includeMonthlyTrend = options.includeMonthlyTrend !== false;
@@ -412,9 +457,14 @@ async function getIncomeStatement(pool, range, options = {}) {
   dto.GrossProfitMargin = dto.NetRevenue === 0 ? 0 : round2((dto.GrossProfit / dto.NetRevenue) * 100);
 
   const payroll = await payrollRows(pool, range, from, to);
-  dto.PayrollExpense = proRatePayroll(payroll.map((p) => ({ PayrollMonth: p.PayrollMonth, Amount: p.Amount })), from, to);
-  dto.PayrollPaidAmount = money(payroll.filter((p) => p.PaymentStatus === PAYROLL_PAID).reduce((s, p) => s + Number(p.NetAmount || 0), 0));
+  // FIN-02 — متن بلازور :492-498: المدفوع فقط بصافي الراتب لشهر كامل بلا تناسب
+  dto.PayrollExpense = paidPayrollExpense(payroll);
+  dto.PayrollPaidAmount = dto.PayrollExpense;
   dto.PayrollOutstandingAmount = money(payroll.filter((p) => p.PaymentStatus !== PAYROLL_PAID).reduce((s, p) => s + Number(p.NetAmount || 0), 0));
+  // FIN-02 — الدفعات خارج الراتب المدفوعة (:500-532): مجموع وتجميع حسب النوع
+  const offPayroll = await offPayrollRows(pool, range, from, to);
+  dto.OffPayrollPayments = offPayrollTotal(offPayroll);
+  dto.OffPayrollPaymentsByType = offPayrollBreakdown(offPayroll);
 
   const loanRows = await request(pool, baseParams(range), `
     SELECT
@@ -448,6 +498,10 @@ async function getIncomeStatement(pool, range, options = {}) {
   }));
   if (dto.PayrollExpense > 0) {
     dto.ExpensesByGroup.push({ GroupId: -1, GroupName: 'الأجور والرواتب', Amount: dto.PayrollExpense, Count: 0, Percentage: 0, Color: '#7c3aed' });
+  }
+  // FIN-02 — مجموعة مستقلة تدخل إجمالي المصروفات — بلازور :655-664
+  if (dto.OffPayrollPayments > 0) {
+    dto.ExpensesByGroup.push({ GroupId: -2, GroupName: 'دفعات خارج الراتب', Amount: dto.OffPayrollPayments, Count: 0, Percentage: 0, Color: '#f59e0b' });
   }
   dto.TotalOperatingExpenses = money(dto.ExpensesByGroup.reduce((s, g) => s + g.Amount, 0));
   for (const g of dto.ExpensesByGroup) g.Percentage = dto.TotalOperatingExpenses === 0 ? 0 : round1((g.Amount / dto.TotalOperatingExpenses) * 100);
@@ -1009,5 +1063,5 @@ async function withPool(fn) {
 module.exports = {
   parseRange, getIncomeStatement, getBalanceSheet, getCashFlow, getFinancialDashboard, withPool,
   // تُعاد استخدامها من لوحة القيادة التنفيذية (نفس تعريفات قائمة الدخل)
-  _internal: { txScope, creatorScope, NOT_CANCELLED, request, baseParams, payrollRows, proRatePayroll, computeCogs, getProtectedCreators, protectedSql },
+  _internal: { txScope, creatorScope, NOT_CANCELLED, request, baseParams, payrollRows, offPayrollRows, isOtherRevenueCharge, paidPayrollExpense, offPayrollTotal, offPayrollBreakdown, computeCogs, getProtectedCreators, protectedSql },
 };

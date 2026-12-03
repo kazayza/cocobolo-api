@@ -72,7 +72,7 @@ async function loadAuthenticatedUser(userId) {
     .input('userId', sql.Int, userId)
     .query(`
       SELECT UserID, Username, FullName, Email, employeeID, Role, IsActive,
-             Password, HashedPassword
+             Password, HashedPassword, CrmAccessFromDate
       FROM Users
       WHERE UserID = @userId AND IsActive = 1
     `);
@@ -125,6 +125,12 @@ async function loadAuthenticatedUser(userId) {
     email: user.Email,
     employeeId: user.employeeID,
     role: user.Role || '',
+    // CRM-03: تاريخ بدء اطّلاع CRM — مصدره Users.CrmAccessFromDate في قاعدة
+    // بلازور نفسها (Models/User.CrmAccess.cs:9 + db24804Context.cs:2119)،
+    // ويحمله بلازور في Claim «CrmAccessFrom» (Program.cs:424-425). جلسة الـ API
+    // لا تحمل Claimًا، فتُقرأ القيمة من سجل المستخدم في كل طلب (كما تُقرأ
+    // الصلاحيات) فتنعكس فورًا — انظر shared/crm-scope.js للاستهلاك.
+    crmAccessFrom: user.CrmAccessFromDate || null,
     pwdFingerprint,
     permissions,
     claims,

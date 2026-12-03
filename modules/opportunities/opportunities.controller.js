@@ -1,7 +1,39 @@
 // opportunities.controller.js
 
 const opportunitiesQueries = require('./opportunities.queries');
+const policy = require('../../shared/authorization.policy');
+const crmScope = require('../../shared/crm-scope');
 const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
+
+// CRM-03 + CRM-11(ب): فلاتر الفرص بعد فرض نطاق الجلسة — القطع الزمني
+// يُدمج في dateFrom (الأكبر يحكم، وبلازور يطبّق الشرطين على CreatedAt:
+// OpportunityService.cs:109-111)، وموظف النطاق الفعّال من الجلسة لغير
+// مديري رؤية الكل (معامل العميل لا يوسّع النتائج).
+function scopedFilters(req, source) {
+  const accessFrom = crmScope.getCrmAccessFrom(req.auth);
+  return {
+    ...source,
+    employeeId: crmScope.resolveEmployeeScope(
+      req.auth, policy.crm.opportunities.canViewAll, source.employeeId),
+    dateFrom: crmScope.clampDateFrom(source.dateFrom, accessFrom),
+  };
+}
+
+function opportunityVisible(req, opp) {
+  return crmScope.isRecordVisible(req.auth, policy.crm.opportunities.canViewAll, opp, {
+    dateValue: opp?.CreatedAt,
+    employeeValue: opp?.EmployeeID ?? opp?.EmployeeId,
+  });
+}
+
+async function loadVisibleOpportunity(req, res, id) {
+  const opp = await opportunitiesQueries.getOpportunityById(id);
+  if (!opp || !opportunityVisible(req, opp)) {
+    notFoundResponse(res, 'الفرصة غير موجودة');
+    return null;
+  }
+  return opp;
+}
 
 // ===================================
 // 📋 Lookups Controllers
@@ -95,14 +127,14 @@ async function getSummary(req, res) {
   try {
     const { employeeId, sourceId, adTypeId, stageId, dateFrom, dateTo } = req.query;
 
-    const summary = await opportunitiesQueries.getOpportunitiesSummary({
+    const summary = await opportunitiesQueries.getOpportunitiesSummary(scopedFilters(req, {
       employeeId,
       sourceId,
       adTypeId,
       stageId,
       dateFrom,
       dateTo
-    });
+    }));
 
     return res.json(summary);
   } catch (err) {
@@ -131,7 +163,7 @@ async function getAll(req, res) {
       limit = 30
     } = req.query;
 
-const opportunities = await opportunitiesQueries.getAllOpportunities({
+const scoped = scopedFilters(req, {
   search,
   stageId,
   sourceId,
@@ -145,16 +177,9 @@ const opportunities = await opportunitiesQueries.getAllOpportunities({
   limit
 });
 
-const total = await opportunitiesQueries.getTotalOpportunitiesCount({
-  search,
-  stageId,
-  sourceId,
-  adTypeId,
-  employeeId,
-  followUpStatus,
-  dateFrom,
-  dateTo
-});
+const opportunities = await opportunitiesQueries.getAllOpportunities(scoped);
+
+const total = await opportunitiesQueries.getTotalOpportunitiesCount(scoped);
 
 return res.json({
   data: opportunities,
@@ -190,8 +215,8 @@ async function checkOpenOpportunity(req, res) {
 async function getById(req, res) {
   try {
     const { id } = req.params;
-    const opportunity = await opportunitiesQueries.getOpportunityById(id);
-    if (!opportunity) return notFoundResponse(res, 'الفرصة غير موجودة');
+    const opportunity = await loadVisibleOpportunity(req, res, id);
+    if (!opportunity) return;
     return res.json(opportunity);
   } catch (err) {
     console.error('خطأ في جلب تفاصيل الفرصة:', err);
@@ -204,7 +229,13 @@ async function create(req, res) {
     const { partyId } = req.body;
     if (!partyId) return errorResponse(res, 'العميل مطلوب', 400);
 
-    const opportunityId = await opportunitiesQueries.createOpportunity(req.body);
+    const body = { ...req.body };
+    // المنشئ وموظف الفرصة من الجلسة لغير مدير رؤية-الكل — لا من الجسم.
+    body.createdBy = req.auth?.username || body.createdBy;
+    if (!policy.crm.opportunities.canViewAll(req.auth)) {
+      body.employeeId = req.auth.employeeId || body.employeeId;
+    }
+    const opportunityId = await opportunitiesQueries.createOpportunity(body);
 
     return res.json({
       success: true,
@@ -220,13 +251,21 @@ async function create(req, res) {
 async function update(req, res) {
   try {
     const { id } = req.params;
-    const authenticatedRole = req.auth?.role || req.user?.Role;
-    const authenticatedUsername = req.auth?.username || req.user?.Username;
+    const existing = await loadVisibleOpportunity(req, res, id);
+    if (!existing) return;
+    // CRM-11(ب): الدور والفاعل من الجلسة فقط (كان احتياط الجسم/الترويسة
+    // يسمح بإعلان دور مدير لإغلاق مباشر).
+    const authenticatedRole = req.auth?.role || '';
+    const authenticatedUsername = req.auth?.username || 'MobileUser';
     const body = {
       ...req.body,
-      actorRole: authenticatedRole || req.body.actorRole || req.headers['x-user-role'] || '',
-      updatedBy: authenticatedUsername || req.body.updatedBy || req.body.userName || 'MobileUser',
+      actorRole: authenticatedRole,
+      updatedBy: authenticatedUsername,
     };
+    // غير مدير رؤية-الكل لا ينقل الفرصة لموظف آخر.
+    if (!policy.crm.opportunities.canViewAll(req.auth)) {
+      body.employeeId = existing.EmployeeID ?? existing.EmployeeId ?? body.employeeId;
+    }
     const stageId = body.stageId ?? body.StageID ?? body.StageId ?? body.stageID;
 
     // مرحلتا 4 و5 فقط تحتاجان موافقة. Stage 3 (تم البيع) مباشر.
@@ -261,7 +300,9 @@ async function update(req, res) {
 async function requestClosure(req, res) {
   try {
     const { id } = req.params;
-    const actor = req.auth?.username || req.user?.Username || req.body.userName || req.body.updatedBy || 'MobileUser';
+    const existing = await loadVisibleOpportunity(req, res, id);
+    if (!existing) return;
+    const actor = req.auth?.username || 'MobileUser';
     const result = await opportunitiesQueries.requestClosureApproval(parseInt(id, 10), {
       requestedStageId: req.body.requestedStageId || req.body.stageId || req.body.RequestedStageId,
       lostReasonId: req.body.lostReasonId || req.body.LostReasonID,
@@ -288,6 +329,8 @@ async function getClosureRequests(req, res) {
 
 async function getPendingClosureByOpp(req, res) {
   try {
+    const existing = await loadVisibleOpportunity(req, res, req.params.id);
+    if (!existing) return;
     const row = await opportunitiesQueries.getPendingClosureByOpportunity(parseInt(req.params.id, 10));
     return res.json(row || null);
   } catch (err) {
@@ -332,7 +375,9 @@ async function rejectClosure(req, res) {
 
 async function executeClosure(req, res) {
   try {
-    const actor = req.auth?.username || req.user?.Username || req.body.userName || 'MobileUser';
+    const existing = await loadVisibleOpportunity(req, res, req.params.id);
+    if (!existing) return;
+    const actor = req.auth?.username || 'MobileUser';
     const result = await opportunitiesQueries.executeApprovedClosure(parseInt(req.params.id, 10), actor);
     if (!result.success) return res.json(result);
     return res.json({ success: true, message: result.message });
@@ -345,10 +390,14 @@ async function executeClosure(req, res) {
 async function updateStage(req, res) {
   try {
     const { id } = req.params;
-    const { stageId, updatedBy } = req.body;
+    const { stageId } = req.body;
     if (!stageId) return errorResponse(res, 'المرحلة مطلوبة', 400);
 
-    await opportunitiesQueries.updateOpportunityStage(id, stageId, updatedBy);
+    const existing = await loadVisibleOpportunity(req, res, id);
+    if (!existing) return;
+    // ملاحظة: نقل مرحلة الخروج من هذا المسار يمر بحارس الخدمة في
+    // updateOpportunityStage كما هو (لا تغيير سلوك هنا).
+    await opportunitiesQueries.updateOpportunityStage(id, stageId, req.auth?.username || 'MobileUser');
     return res.json({ success: true, message: 'تم تغيير المرحلة بنجاح' });
   } catch (err) {
     console.error('خطأ في تغيير المرحلة:', err);
@@ -359,6 +408,8 @@ async function updateStage(req, res) {
 async function remove(req, res) {
   try {
     const { id } = req.params;
+    const existing = await loadVisibleOpportunity(req, res, id);
+    if (!existing) return;
     await opportunitiesQueries.deleteOpportunity(id);
     return res.json({ success: true, message: 'تم حذف الفرصة بنجاح' });
   } catch (err) {
@@ -373,7 +424,7 @@ async function remove(req, res) {
 
 async function createWithClient(req, res) {
   try {
-    const { clientName, phone1, createdBy } = req.body;
+    const { clientName, phone1 } = req.body;
 
     // التحقق من البيانات المطلوبة
     if (!clientName || !clientName.trim()) {
@@ -384,11 +435,16 @@ async function createWithClient(req, res) {
       return errorResponse(res, 'رقم الهاتف مطلوب', 400);
     }
 
-    if (!createdBy) {
+    // المنشئ من الجلسة دائمًا؛ وموظف الفرصة من الجلسة لغير مدير رؤية-الكل.
+    const body = { ...req.body, createdBy: req.auth?.username || req.body.createdBy };
+    if (!body.createdBy) {
       return errorResponse(res, 'اسم المستخدم مطلوب', 400);
     }
+    if (!policy.crm.opportunities.canViewAll(req.auth)) {
+      body.employeeId = req.auth.employeeId || body.employeeId;
+    }
 
-    const result = await opportunitiesQueries.createOpportunityWithClient(req.body);
+    const result = await opportunitiesQueries.createOpportunityWithClient(body);
 
     if (result.success) {
       return res.json({
@@ -442,13 +498,13 @@ async function getPipelineSummary(req, res) {
   try {
     const { employeeId, sourceId, adTypeId, dateFrom, dateTo } = req.query;
 
-    const pipeline = await opportunitiesQueries.getPipelineSummary({
+    const pipeline = await opportunitiesQueries.getPipelineSummary(scopedFilters(req, {
       employeeId,
       sourceId,
       adTypeId,
       dateFrom,
       dateTo
-    });
+    }));
 
     return res.json(pipeline);
   } catch (err) {
@@ -482,7 +538,7 @@ async function searchClients(req, res) {
 // KANBAN BOARD
 async function getKanban(req, res) {
   try {
-    const board = await opportunitiesQueries.getKanbanBoard(req.query);
+    const board = await opportunitiesQueries.getKanbanBoard(scopedFilters(req, req.query));
     return res.json({ success: true, data: board });
   } catch (err) {
     console.error('opportunities.getKanban:', err);

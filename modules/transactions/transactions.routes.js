@@ -4,6 +4,7 @@ const transactionsController = require('./transactions.controller');
 const { authenticate, requirePolicy } = require('../../core/auth.middleware');
 const { invoices: invoicePolicy, payments: paymentsPolicy } = require('../../shared/authorization.policy');
 const paymentsQueries = require('../payments/payments.queries');
+const transactionsQueries = require('./transactions.queries');
 const { errorResponse } = require('../../shared/response.helper');
 
 // بوابة إضافة دفعة: payments.canCreate تُحسم بنوع الفاتورة الهدف
@@ -19,6 +20,27 @@ async function paymentsCreateGate(req, res, next) {
   } catch (err) {
     console.error('paymentsCreateGate:', err);
     return errorResponse(res, 'فشل التحقق من صلاحية الدفع', 500, err.message);
+  }
+}
+
+
+// SAL-10 — بوابة مسار صريحة لتفاصيل الفاتورة الكاملة: تُحمَّل ترويسة
+// الفاتورة (النوع + المنشئ) وتُطبَّق قواعد رؤية بلازور (بما فيها حماية
+// فواتير منشئي AccountManager) قبل أن يقرأ الكنترولر أي تفاصيل —
+// الحماية لم تعد معلّقة على طبقة الاستعلام وحدها.
+async function fullInvoiceGate(req, res, next) {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const header = await transactionsQueries.getInvoiceAccessHeader(id);
+    const creatorIsAccountManager = header && header.TransactionType === 'Sale'
+      ? await transactionsQueries.isAccountManagerCreator(header.CreatedBy)
+      : false;
+    const decision = transactionsQueries.decideFullInvoiceAccess(req.auth, header, creatorIsAccountManager);
+    if (!decision.ok) return errorResponse(res, decision.message, decision.status);
+    return next();
+  } catch (err) {
+    console.error('fullInvoiceGate:', err);
+    return errorResponse(res, 'فشل التحقق من صلاحية عرض الفاتورة', 500, err.message);
   }
 }
 
@@ -65,8 +87,8 @@ router.post(
   transactionsController.syncMirror,
 );
 
-// بيانات كاملة للتفاصيل والطباعة
-router.get('/:id/full', transactionsController.getFullInvoice);
+// بيانات كاملة للتفاصيل والطباعة — خلف بوابة المسار الصريحة (SAL-10)
+router.get('/:id/full', fullInvoiceGate, transactionsController.getFullInvoice);
 
 // جلب مدفوعات فاتورة
 router.get('/:id/payments', transactionsController.getPayments);

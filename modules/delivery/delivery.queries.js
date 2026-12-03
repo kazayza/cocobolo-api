@@ -2115,7 +2115,8 @@ async function getHomeUpcomingDeliveries(auth) {
 //  CanReclassifyMaintenance  Admin/AccountManager/ProductionManager
 //  CanSeeRepairCost          Admin/AccountManager/ProductionManager/FactoryManager
 //  CanRequestScheduleChange  DeliveryOfficer/ProductionManager ONLY (roles)
-//  CanDecideScheduleChange   Admin/AccountManager only
+//  CanDecideScheduleChange   Admin/GeneralManager/AccountManager
+//                            (DeliveryPermissions.cs — SAL-08)
 // ════════════════════════════════════════════════════════════════════
 function _normRole(value) { return String(value || '').toLowerCase().replace(/[\s_-]+/g, ''); }
 function _isRole(auth, ...roles) { const c = _normRole(auth?.role); return roles.some((r) => c === _normRole(r)); }
@@ -2128,7 +2129,7 @@ const maintPerms = {
   canReclassify: (a) => _isRole(a, 'Admin', 'AccountManager', 'ProductionManager'),
   canSeeRepairCost: (a) => _isRole(a, 'Admin', 'AccountManager', 'ProductionManager', 'FactoryManager'),
   canRequestSchedule: (a) => _isRole(a, 'DeliveryOfficer', 'ProductionManager'),
-  canDecideSchedule: (a) => _isRole(a, 'Admin', 'AccountManager'),
+  canDecideSchedule: (a) => _isRole(a, 'Admin', 'GeneralManager', 'AccountManager'),
 };
 const MAINT_TERMINAL = ['Redelivered', 'ClosedByReplacement', 'ClosedByCredit', 'Cancelled'];
 const MISSING_SCHEDULE_MSG = 'جداول طلبات تعديل المواعيد غير مهيأة بعد — برجاء تشغيل سكربت delivery-schedule-requests.sql أولًا.';
@@ -2489,7 +2490,7 @@ async function withdrawScheduleChangeRequest(requestId, auth) {
 
 async function getScheduleChangeApprovalData(requestId, auth) {
   if (!maintPerms.canDecideSchedule(auth)) {
-    throw Object.assign(new Error('شاشة الاعتماد متاحة للمدير ومدير الحسابات فقط.'), { statusCode: 403 });
+    throw Object.assign(new Error('شاشة الاعتماد متاحة للمدير والمدير العام ومدير الحسابات فقط.'), { statusCode: 403 });
   }
   const rid = assertId(requestId, 'معرّف الطلب');
   const pool = await connectDB();
@@ -2539,7 +2540,7 @@ async function getScheduleChangeApprovalData(requestId, auth) {
 
 async function decideScheduleChangeRequest(requestId, data = {}, auth) {
   if (!maintPerms.canDecideSchedule(auth)) {
-    throw Object.assign(new Error('البتّ في طلبات تعديل المواعيد متاح للمدير ومدير الحسابات فقط.'), { statusCode: 403 });
+    throw Object.assign(new Error('البتّ في طلبات تعديل المواعيد متاح للمدير والمدير العام ومدير الحسابات فقط.'), { statusCode: 403 });
   }
   const rid = assertId(requestId, 'معرّف الطلب');
   const approve = data.approve === true;

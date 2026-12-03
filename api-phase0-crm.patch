@@ -1,0 +1,1824 @@
+diff --git a/core/auth.middleware.js b/core/auth.middleware.js
+index 904a88a..00d5320 100644
+--- a/core/auth.middleware.js
++++ b/core/auth.middleware.js
+@@ -72,7 +72,7 @@ async function loadAuthenticatedUser(userId) {
+     .input('userId', sql.Int, userId)
+     .query(`
+       SELECT UserID, Username, FullName, Email, employeeID, Role, IsActive,
+-             Password, HashedPassword
++             Password, HashedPassword, CrmAccessFromDate
+       FROM Users
+       WHERE UserID = @userId AND IsActive = 1
+     `);
+@@ -125,6 +125,12 @@ async function loadAuthenticatedUser(userId) {
+     email: user.Email,
+     employeeId: user.employeeID,
+     role: user.Role || '',
++    // CRM-03: تاريخ بدء اطّلاع CRM — مصدره Users.CrmAccessFromDate في قاعدة
++    // بلازور نفسها (Models/User.CrmAccess.cs:9 + db24804Context.cs:2119)،
++    // ويحمله بلازور في Claim «CrmAccessFrom» (Program.cs:424-425). جلسة الـ API
++    // لا تحمل Claimًا، فتُقرأ القيمة من سجل المستخدم في كل طلب (كما تُقرأ
++    // الصلاحيات) فتنعكس فورًا — انظر shared/crm-scope.js للاستهلاك.
++    crmAccessFrom: user.CrmAccessFromDate || null,
+     pwdFingerprint,
+     permissions,
+     claims,
+diff --git a/modules/crm-security/crm-security.test.js b/modules/crm-security/crm-security.test.js
+new file mode 100644
+index 0000000..75c365f
+--- /dev/null
++++ b/modules/crm-security/crm-security.test.js
+@@ -0,0 +1,342 @@
++// اختبارات عنقود CRM الأمني (CRM-03 + CRM-11) — بلا قاعدة حية.
++// تُستبدل core/database بذاكرة وهمية تنفّذ دلالات الشروط التي تضيفها
++// طبقة النطاق (موظف/قطع زمني) على الجداول الأربعة، وتُستدعى المتحكمات
++// مباشرة بجلسات req.auth مصنوعة — فتُفحص النتائج الفعلية لا نص SQL.
++// التشغيل: node --test modules/crm-security/crm-security.test.js
++process.env.AUTH_JWT_SECRET = ['crm','test','secret','0123456789','abcdefghij','klmnopqrst'].join('-');
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++// ── البيانات الوهمية ─────────────────────────────────────────────
++const CUTOFF = '2025-06-01';
++const DB = {
++  users: [
++    { UserID: 5, Username: 'sales1', FullName: 'بائع', Email: null, employeeID: 7, Role: 'Sales', IsActive: 1, Password: null, HashedPassword: 'h', CrmAccessFromDate: new Date('2025-06-01') },
++  ],
++  perms: [
++    { PermissionID: 1, PermissionName: 'Leads', FormName: 'frm_LeadsCRM', Category: 'CRM', CanView: 1, CanAdd: 1, CanEdit: 1, CanDelete: 0 },
++  ],
++  leads: [
++    { LeadId: 1, FullName: 'أ', LeadStatus: 'جديد', AssignedEmployeeId: 7, CreatedAt: new Date('2025-07-01'), LeadDate: new Date('2025-07-01'), LastContactDate: null, IsConverted: 0 },
++    { LeadId: 2, FullName: 'ب', LeadStatus: 'جديد', AssignedEmployeeId: 7, CreatedAt: new Date('2025-01-01'), LeadDate: new Date('2025-01-01'), LastContactDate: null, IsConverted: 0 },
++    { LeadId: 3, FullName: 'ج', LeadStatus: 'جديد', AssignedEmployeeId: 8, CreatedAt: new Date('2025-07-01'), LeadDate: new Date('2025-07-01'), LastContactDate: null, IsConverted: 0 },
++    { LeadId: 4, FullName: 'د', LeadStatus: 'جديد', AssignedEmployeeId: 8, CreatedAt: new Date('2025-01-01'), LeadDate: new Date('2025-01-01'), LastContactDate: null, IsConverted: 0 },
++  ],
++  opps: [
++    { OpportunityID: 11, PartyID: 1, EmployeeID: 7, CreatedAt: new Date('2025-07-01'), IsActive: 1 },
++    { OpportunityID: 12, PartyID: 2, EmployeeID: 7, CreatedAt: new Date('2025-01-01'), IsActive: 1 },
++    { OpportunityID: 13, PartyID: 3, EmployeeID: 8, CreatedAt: new Date('2025-07-01'), IsActive: 1 },
++  ],
++  tasks: [
++    { TaskID: 21, AssignedTo: 7, CreatedAt: new Date('2025-07-01'), IsActive: 1, Status: 'Pending', TaskScope: 'CRM' },
++    { TaskID: 22, AssignedTo: 7, CreatedAt: new Date('2025-01-01'), IsActive: 1, Status: 'Pending', TaskScope: 'CRM' },
++    { TaskID: 23, AssignedTo: 8, CreatedAt: new Date('2025-07-01'), IsActive: 1, Status: 'Pending', TaskScope: 'CRM' },
++  ],
++  interactions: [
++    { InteractionID: 31, OpportunityID: 11, InteractionDate: new Date('2025-07-02'), CreatedAt: new Date('2025-07-02') },
++    { InteractionID: 32, OpportunityID: 11, InteractionDate: new Date('2025-02-02'), CreatedAt: new Date('2025-02-02') },
++    { InteractionID: 33, OpportunityID: 13, InteractionDate: new Date('2025-07-02'), CreatedAt: new Date('2025-07-02') },
++  ],
++};
++
++const asDate = (v) => (v instanceof Date ? v : new Date(v));
++
++function leadRows(text, p) {
++  let rows = [...DB.leads];
++  if (text.includes('@employeeId') && p.employeeId != null) rows = rows.filter((r) => r.AssignedEmployeeId === Number(p.employeeId));
++  if (text.includes('@accessFrom') && p.accessFrom) rows = rows.filter((r) => r.CreatedAt >= asDate(p.accessFrom));
++  if (text.includes('@dateFrom') && p.dateFrom) rows = rows.filter((r) => (r.LeadDate || r.CreatedAt) >= asDate(p.dateFrom));
++  return rows;
++}
++
++function oppRows(text, p) {
++  let rows = DB.opps.filter((r) => r.IsActive === 1);
++  if (text.includes('@employeeId') && p.employeeId != null && p.employeeId !== 'null') rows = rows.filter((r) => r.EmployeeID === Number(p.employeeId));
++  if (text.includes('@dateFrom') && p.dateFrom) {
++    const from = asDate(p.dateFrom); from.setHours(0, 0, 0, 0);
++    rows = rows.filter((r) => { const d = new Date(r.CreatedAt); d.setHours(0, 0, 0, 0); return d >= from; });
++  }
++  return rows;
++}
++
++function execute(rawText, p) {
++  const text = rawText.replace(/\s+/g, ' ');
++
++  if (text.includes('UserPermissions')) {
++    return { recordset: DB.perms };
++  }
++  if (text.includes('FROM Users WHERE')) {
++    const u = DB.users.find((x) => x.UserID === Number(p.userId));
++    return { recordset: u ? [u] : [] };
++  }
++
++  // Leads
++  if (text.includes('FROM LeadsCRM')) {
++    if (text.includes('l.LeadId = @leadId')) {
++      const row = DB.leads.find((r) => r.LeadId === Number(p.leadId));
++      return { recordset: row ? [{ ...row }] : [] };
++    }
++    if (text.includes('COUNT(1) AS TotalLeads')) {
++      const rows = leadRows(text, p);
++      return { recordset: [{ TotalLeads: rows.length, NewLeads: 0, AssignedLeads: 0, ContactedLeads: 0, QualifiedLeads: 0, ConvertedLeads: 0, RejectedLeads: 0, LateFollowUps: 0 }] };
++    }
++    const rows = leadRows(text, p);
++    if (text.includes('COUNT(1) AS total')) return { recordset: [{ total: rows.length }] };
++    const offset = Number(p.offset || 0); const limit = Number(p.limit || 50);
++    return { recordset: rows.slice(offset, offset + limit).map((r) => ({ ...r })) };
++  }
++
++  // Interactions
++  if (text.includes('FROM CustomerInteractions i')) {
++    let rows = DB.interactions.filter((r) => r.OpportunityID === Number(p.oppId));
++    if (text.includes('@accessFrom') && p.accessFrom) rows = rows.filter((r) => r.InteractionDate >= asDate(p.accessFrom));
++    if (text.includes('@scopeEmployeeId')) {
++      const opp = DB.opps.find((r) => r.OpportunityID === Number(p.oppId));
++      if (!opp || opp.EmployeeID !== Number(p.scopeEmployeeId)) rows = [];
++    }
++    return { recordset: rows.map((r) => ({ ...r })) };
++  }
++
++  // Opportunities
++  if (text.includes('FROM SalesOpportunities')) {
++    if (text.includes('o.OpportunityID = @id')) {
++      const row = DB.opps.find((r) => r.OpportunityID === Number(p.id));
++      return { recordset: row ? [{ ...row }] : [] };
++    }
++    const rows = oppRows(text, p);
++    if (text.includes('SELECT COUNT(*) as total')) return { recordset: [{ total: rows.length }] };
++    const offset = Number(p.offset || 0); const limit = Number(p.limit || 30);
++    return { recordset: rows.slice(offset, offset + limit).map((r) => ({ ...r })) };
++  }
++
++  // Tasks
++  if (text.includes('FROM CRM_Tasks')) {
++    if (text.includes('t.TaskID = @id')) {
++      const row = DB.tasks.find((r) => r.TaskID === Number(p.id));
++      return { recordset: row ? [{ ...row }] : [] };
++    }
++    let rows = DB.tasks.filter((r) => r.IsActive === 1);
++    if (text.includes('@assignedTo') && p.assignedTo != null) rows = rows.filter((r) => r.AssignedTo === Number(p.assignedTo));
++    if (text.includes('@accessFrom') && p.accessFrom) rows = rows.filter((r) => r.CreatedAt >= asDate(p.accessFrom));
++    return { recordset: rows.map((r) => ({ ...r })) };
++  }
++
++  return { recordset: [] };
++}
++
++function makeRequest() {
++  const inputs = {};
++  return {
++    input(name, _type, value) { inputs[name] = value; return this; },
++    async query(text) { return execute(text, inputs); },
++  };
++}
++
++const fakeSql = {
++  Int: 'Int', DateTime: 'DateTime', Date: 'Date', Bit: 'Bit', Time: 'Time', Float: 'Float', MAX: -1,
++  NVarChar: () => 'NVarChar', VarChar: () => 'VarChar', NChar: () => 'NChar', Decimal: () => 'Decimal',
++  Transaction: class { async begin() {} async commit() {} async rollback() {} },
++  Request: class { input() { return this; } async query() { return { recordset: [] }; } },
++};
++const fakeDb = { sql: fakeSql, connectDB: async () => ({ request: makeRequest }) };
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: fakeDb };
++const notifPath = require.resolve('../notifications/notifications.queries');
++require.cache[notifPath] = {
++  id: notifPath, filename: notifPath, loaded: true,
++  exports: new Proxy({}, { get: () => async () => ({}) }),
++};
++
++const policy = require('../../shared/authorization.policy');
++const crmScope = require('../../shared/crm-scope');
++const { requirePolicy, loadAuthenticatedUser } = require('../../core/auth.middleware');
++const leadsController = require('../leads/leads.controller');
++const opportunitiesController = require('../opportunities/opportunities.controller');
++const tasksController = require('../tasks/tasks.controller');
++const interactionsController = require('../interactions/interactions.controller');
++
++// ── جلسات مصنوعة ────────────────────────────────────────────────
++const auth = (over = {}) => ({
++  userId: 5, username: 'sales1', role: 'Sales', employeeId: 7,
++  crmAccessFrom: new Date(CUTOFF),
++  claims: new Set(['frm_LeadsCRM:View', 'frm_LeadsCRM:Add', 'frm_LeadsCRM:Edit', 'frmNewInteraction:View', 'frmNewInteraction:Add', 'frmNewInteraction:Edit', 'frmDailyTasks:View']),
++  permissions: {},
++  ...over,
++});
++const salesAuth = () => auth();
++const adminAuth = () => auth({ role: 'Admin', employeeId: null, crmAccessFrom: new Date(CUTOFF) });
++const managerAuth = () => auth({ role: 'SalesManager', employeeId: 99 });
++
++function mockRes() {
++  return {
++    statusCode: 200, body: null,
++    status(code) { this.statusCode = code; return this; },
++    json(body) { this.body = body; return this; },
++  };
++}
++const mockReq = (a, over = {}) => ({ auth: a, query: {}, params: {}, body: {}, headers: {}, ...over });
++
++// ════════════ ١) السياسات ════════════
++test('CRM-11: بوابات الوحدات الأربع بلا مطالبة تُرفض، وبالمطالبة/الأدمن تمر', () => {
++  const bare = auth({ claims: new Set() });
++  assert.equal(policy.crm.leads.canView(bare), false);
++  assert.equal(policy.crm.leads.canAdd(bare), false);
++  assert.equal(policy.crm.leads.canEdit(bare), false);
++  assert.equal(policy.crm.opportunities.canView(bare), false);
++  assert.equal(policy.crm.opportunities.canAdd(bare), false);
++  assert.equal(policy.crm.tasks.canView(bare), false);
++  assert.equal(policy.crm.tasks.canMutate(bare), false);
++  assert.equal(policy.crm.interactions.canView(bare), false);
++  assert.equal(policy.crm.interactions.canCreate(bare), false);
++
++  const withClaims = salesAuth();
++  assert.equal(policy.crm.leads.canView(withClaims), true);
++  assert.equal(policy.crm.leads.canConvert(withClaims), true); // التحويل = Edit في بلازور
++  assert.equal(policy.crm.leads.canDelete(withClaims), false); // لا :Delete في الجلسة
++  assert.equal(policy.crm.opportunities.canView(withClaims), true);
++  assert.equal(policy.crm.tasks.canView(withClaims), true);
++  assert.equal(policy.crm.interactions.canCreate(withClaims), true);
++
++  const admin = adminAuth();
++  for (const fn of [policy.crm.leads.canView, policy.crm.leads.canDelete, policy.crm.opportunities.canDelete, policy.crm.tasks.canMutate, policy.crm.interactions.canCreate]) {
++    assert.equal(fn(admin), true);
++  }
++  // إدارة الإغلاق: مدير المبيعات/العام فقط + الأدمن
++  assert.equal(policy.crm.opportunities.canManageClosure(managerAuth()), true);
++  assert.equal(policy.crm.opportunities.canManageClosure(salesAuth()), false);
++});
++
++test('CRM-11: requirePolicy يرد 403 بلا مطالبة ويمرر حاملها', async () => {
++  const gate = requirePolicy(policy.crm.leads.canView);
++  const res1 = mockRes(); let next1 = false;
++  gate(mockReq(auth({ claims: new Set() })), res1, () => { next1 = true; });
++  assert.equal(next1, false);
++  assert.equal(res1.statusCode, 403);
++
++  const res2 = mockRes(); let next2 = false;
++  gate(mockReq(salesAuth()), res2, () => { next2 = true; });
++  assert.equal(next2, true);
++});
++
++// ════════════ ٢) القطع الزمني — آلية الجلسة ════════════
++test('CRM-03: الجلسة تحمل CrmAccessFromDate من سجل المستخدم (loadAuthenticatedUser)', async () => {
++  const a = await loadAuthenticatedUser(5);
++  assert.ok(a, 'المستخدم يُحمَّل');
++  assert.equal(new Date(a.crmAccessFrom).toISOString().slice(0, 10), CUTOFF);
++  assert.ok(a.claims.has('frm_LeadsCRM:View'));
++});
++
++test('CRM-03: getCrmAccessFrom — الأدمن معفى، والفاسد/الغائب بلا قطع (CrmDataScoping)', () => {
++  assert.equal(crmScope.getCrmAccessFrom(adminAuth()), null);
++  assert.equal(crmScope.getCrmAccessFrom(auth({ crmAccessFrom: null })), null);
++  assert.equal(crmScope.getCrmAccessFrom(auth({ crmAccessFrom: 'not-a-date' })), null);
++  assert.equal(crmScope.getCrmAccessFrom(salesAuth()).toISOString().slice(0, 10), CUTOFF);
++});
++
++// ════════════ ٣) الليدات: قطع + نطاق جلسة ════════════
++test('CRM-03/11: قائمة الليدات — غير الأدمن لا يرى أقدم من القطع ولا ليدات غيره، والأدمن يرى الكل', async () => {
++  const resSales = mockRes();
++  await leadsController.getAll(mockReq(salesAuth()), resSales);
++  assert.deepEqual(resSales.body.items.map((x) => x.LeadId), [1]);
++
++  const resAdmin = mockRes();
++  await leadsController.getAll(mockReq(adminAuth()), resAdmin);
++  assert.deepEqual(resAdmin.body.items.map((x) => x.LeadId), [1, 2, 3, 4]);
++});
++
++test('CRM-11(ب): معامل employeeId من العميل لا يوسّع نطاق البائع، والمدير يستخدمه فلترًا', async () => {
++  const resSales = mockRes();
++  await leadsController.getAll(mockReq(salesAuth(), { query: { employeeId: '8' } }), resSales);
++  assert.deepEqual(resSales.body.items.map((x) => x.LeadId), [1]); // ما زال نطاقه الذاتي
++
++  const resMgr = mockRes();
++  await leadsController.getAll(mockReq(managerAuth(), { query: { employeeId: '8' } }), resMgr);
++  // المدير بلا قطع (لا CrmAccessFrom في جلسته المصنوعة هنا إلا التاريخ نفسه) —
++  // بموظف 8 والقطع 2025-06-01 يبقى الليد 3 فقط
++  assert.deepEqual(resMgr.body.items.map((x) => x.LeadId), [3]);
++});
++
++test('CRM-03/11: تفاصيل الليد — سجل قديم أو لغيره = 404 للبائع، ويراه الأدمن', async () => {
++  const r1 = mockRes();
++  await leadsController.getById(mockReq(salesAuth(), { params: { id: '2' } }), r1);
++  assert.equal(r1.statusCode, 404); // أقدم من القطع
++
++  const r2 = mockRes();
++  await leadsController.getById(mockReq(salesAuth(), { params: { id: '3' } }), r2);
++  assert.equal(r2.statusCode, 404); // ليد موظف آخر
++
++  const r3 = mockRes();
++  await leadsController.getById(mockReq(salesAuth(), { params: { id: '1' } }), r3);
++  assert.equal(r3.statusCode, 200);
++  assert.equal(r3.body.LeadId, 1);
++
++  const r4 = mockRes();
++  await leadsController.getById(mockReq(adminAuth(), { params: { id: '2' } }), r4);
++  assert.equal(r4.statusCode, 200); // الأدمن معفى من القطع
++});
++
++test('CRM-11(ب): حامل مطالبة بلا موظف مرتبط بالحساب لا يرى أي ليد (نطاق -1 لا «بلا فلتر»)', async () => {
++  const res = mockRes();
++  await leadsController.getAll(mockReq(auth({ employeeId: null })), res);
++  assert.deepEqual(res.body.items, []);
++  assert.equal(res.body.total, 0);
++});
++
++test('CRM-11(ب): البت في طلب رفض بدور معلن من الجسم يُرفض — الدور من الجلسة فقط', async () => {
++  const res = mockRes();
++  await leadsController.decideReject(
++    mockReq(salesAuth(), { params: { requestId: '9' }, body: { actorRole: 'Admin', approve: true } }),
++    res
++  );
++  assert.equal(res.statusCode, 403);
++});
++
++// ════════════ ٤) الفرص: تقييد التاريخ والنطاق ════════════
++test('CRM-03/11: قائمة الفرص — القطع يُدمج في dateFrom والنطاق الذاتي يُفرض', async () => {
++  const resSales = mockRes();
++  await opportunitiesController.getAll(
++    mockReq(salesAuth(), { query: { dateFrom: '2020-01-01', employeeId: '8' } }), resSales);
++  assert.deepEqual(resSales.body.data.map((x) => x.OpportunityID), [11]);
++  assert.equal(resSales.body.pagination.total, 1);
++
++  const resAdmin = mockRes();
++  await opportunitiesController.getAll(mockReq(adminAuth(), { query: {} }), resAdmin);
++  assert.deepEqual(resAdmin.body.data.map((x) => x.OpportunityID), [11, 12, 13]);
++});
++
++test('CRM-03/11: تفاصيل الفرصة — القديمة/الأجنبية 404 للبائع و200 للأدمن', async () => {
++  const r1 = mockRes();
++  await opportunitiesController.getById(mockReq(salesAuth(), { params: { id: '12' } }), r1);
++  assert.equal(r1.statusCode, 404);
++  const r2 = mockRes();
++  await opportunitiesController.getById(mockReq(adminAuth(), { params: { id: '12' } }), r2);
++  assert.equal(r2.statusCode, 200);
++});
++
++// ════════════ ٥) المهام: نطاق + قطع ════════════
++test('CRM-03/11: قائمة المهام — assignedTo من العميل لا يوسّع، والقطع يحذف القديم', async () => {
++  const res = mockRes();
++  await tasksController.getAll(mockReq(salesAuth(), { query: { assignedTo: '8' } }), res);
++  assert.deepEqual(res.body.map((x) => x.TaskID), [21]);
++
++  const resAdmin = mockRes();
++  await tasksController.getAll(mockReq(adminAuth(), { query: {} }), resAdmin);
++  assert.deepEqual(resAdmin.body.map((x) => x.TaskID), [21, 22, 23]);
++});
++
++// ════════════ ٦) التفاعلات: قطع InteractionDate + نطاق الفرصة ════════════
++test('CRM-03/11: تفاعلات الفرصة — القديم محذوف بالقطع، وفرصة غيره فارغة', async () => {
++  const res = mockRes();
++  await interactionsController.getByOpportunityId(mockReq(salesAuth(), { params: { id: '11' } }), res);
++  assert.deepEqual(res.body.map((x) => x.InteractionID), [31]);
++
++  const resOther = mockRes();
++  await interactionsController.getByOpportunityId(mockReq(salesAuth(), { params: { id: '13' } }), resOther);
++  assert.deepEqual(resOther.body, []);
++
++  const resAdmin = mockRes();
++  await interactionsController.getByOpportunityId(mockReq(adminAuth(), { params: { id: '11' } }), resAdmin);
++  assert.deepEqual(resAdmin.body.map((x) => x.InteractionID), [31, 32]);
++});
+diff --git a/modules/followups/followups.controller.js b/modules/followups/followups.controller.js
+index 4b527bc..ae6a0b4 100644
+--- a/modules/followups/followups.controller.js
++++ b/modules/followups/followups.controller.js
+@@ -1,9 +1,23 @@
+ const followupsQueries = require('./followups.queries');
++const policy = require('../../shared/authorization.policy');
++const crmScope = require('../../shared/crm-scope');
+ const { successResponse, errorResponse } = require('../../shared/response.helper');
+ 
++// هذه الوحدة مرآة دمج TaskService.GetTasksAsync (مهام + متابعات ليدات)
++// فتشارك وحدة المهام آلية القطع/النطاق نفسها وبالقدر المشترك فقط
++// (CRM-03/CRM-11): النطاق من الجلسة، والقطع على CreatedAt لمصادر الدمج.
++function scopedFilters(req) {
++  return {
++    ...req.query,
++    employeeId: crmScope.resolveEmployeeScope(
++      req.auth, policy.crm.tasks.canViewAll, req.query.employeeId),
++    accessFrom: crmScope.getCrmAccessFrom(req.auth),
++  };
++}
++
+ async function getAll(req, res) {
+   try {
+-    const data = await followupsQueries.getFollowUps(req.query);
++    const data = await followupsQueries.getFollowUps(scopedFilters(req));
+     return res.json(data);
+   } catch (err) {
+     console.error('followups.getAll:', err);
+@@ -13,7 +27,7 @@ async function getAll(req, res) {
+ 
+ async function getSummary(req, res) {
+   try {
+-    const summary = await followupsQueries.getFollowUpSummary(req.query);
++    const summary = await followupsQueries.getFollowUpSummary(scopedFilters(req));
+     return res.json(summary);
+   } catch (err) {
+     console.error('followups.getSummary:', err);
+@@ -24,7 +38,8 @@ async function getSummary(req, res) {
+ async function completeLead(req, res) {
+   try {
+     const id = parseInt(req.params.id, 10);
+-    const userName = req.body?.userName || req.headers['x-username'] || 'System';
++    // الفاعل من الجلسة فقط — كان يُقرأ من الجسم/الترويسة.
++    const userName = req.auth?.username || 'System';
+     const result = await followupsQueries.completeLeadFollowUp(id, userName);
+     return successResponse(res, result, result.message);
+   } catch (err) {
+diff --git a/modules/followups/followups.queries.js b/modules/followups/followups.queries.js
+index 3d45618..7f70a3e 100644
+--- a/modules/followups/followups.queries.js
++++ b/modules/followups/followups.queries.js
+@@ -104,6 +104,12 @@ async function getFollowUps(filters = {}) {
+   const scope = (filters.scope || 'all').toString().toLowerCase();
+   const source = (filters.source || 'all').toString().toLowerCase();
+   const employeeId = toInt(filters.employeeId);
++  // CRM-03 (آلية مشتركة مع المهام): القطع الزمني من الجلسة — هذه الوحدة
++  // هي مرآة دمج TaskService.GetTasksAsync نفسه، وبلازور يطبّق القطع على
++  // مصادره الثلاثة (TaskService.cs:34-35 مهام، :161-162 تفاعلات الليدات،
++  // :211-212 مهام ليدات) على CreatedAt في كل مصدر.
++  const accessFrom = filters.accessFrom ? new Date(filters.accessFrom) : null;
++  const hasAccessFrom = accessFrom && !Number.isNaN(accessFrom.getTime());
+   const limit = Math.min(400, Math.max(1, toInt(filters.limit, 150)));
+   const search = filters.search ? String(filters.search).trim() : '';
+ 
+@@ -125,6 +131,10 @@ async function getFollowUps(filters = {}) {
+       req.input('empLead', sql.Int, employeeId);
+       where += ` AND (i.EmployeeId = @empLead OR l.AssignedEmployeeId = @empLead)`;
+     }
++    if (hasAccessFrom) {
++      req.input('accessFromLead', sql.DateTime, accessFrom);
++      where += ` AND i.CreatedAt >= @accessFromLead`;
++    }
+     if (search) {
+       req.input('qLead', sql.NVarChar(120), `%${search}%`);
+       where += ` AND (
+@@ -190,6 +200,10 @@ async function getFollowUps(filters = {}) {
+       req.input('empTask', sql.Int, employeeId);
+       where += ` AND (t.AssignedTo = @empTask OR o.EmployeeID = @empTask)`;
+     }
++    if (hasAccessFrom) {
++      req.input('accessFromTask', sql.DateTime, accessFrom);
++      where += ` AND t.CreatedAt >= @accessFromTask`;
++    }
+     if (search) {
+       req.input('qTask', sql.NVarChar(120), `%${search}%`);
+       where += ` AND (
+diff --git a/modules/followups/followups.routes.js b/modules/followups/followups.routes.js
+index e9554f8..03e4536 100644
+--- a/modules/followups/followups.routes.js
++++ b/modules/followups/followups.routes.js
+@@ -1,15 +1,20 @@
+ const express = require('express');
+ const router = express.Router();
+ const followupsController = require('./followups.controller');
+-const { authenticate } = require('../../core/auth.middleware');
++const { authenticate, requirePolicy } = require('../../core/auth.middleware');
++const policy = require('../../shared/authorization.policy');
+ // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
+ router.use(authenticate);
+ 
++// آلية مشتركة مع وحدة المهام (مرآة GetTasksAsync): بوابة frmDailyTasks.
++const canView = requirePolicy(policy.crm.tasks.canView);
++const canMutate = requirePolicy(policy.crm.tasks.canMutate);
++
+ // GET /api/followups?scope=today|overdue|upcoming|all&source=all|lead|opportunity|task&employeeId=&search=
+-router.get('/', followupsController.getAll);
+-router.get('/summary', followupsController.getSummary);
++router.get('/', canView, followupsController.getAll);
++router.get('/summary', canView, followupsController.getSummary);
+ 
+ // POST /api/followups/leads/:id/complete  (LeadInteractionId)
+-router.post('/leads/:id/complete', followupsController.completeLead);
++router.post('/leads/:id/complete', canMutate, followupsController.completeLead);
+ 
+ module.exports = router;
+diff --git a/modules/interactions/interactions.controller.js b/modules/interactions/interactions.controller.js
+index c68c7e4..43cad00 100644
+--- a/modules/interactions/interactions.controller.js
++++ b/modules/interactions/interactions.controller.js
+@@ -1,13 +1,17 @@
+ const interactionsQueries = require('./interactions.queries');
++const policy = require('../../shared/authorization.policy');
++const crmScope = require('../../shared/crm-scope');
+ const { successResponse, errorResponse } = require('../../shared/response.helper');
+ 
+ // تسجيل تواصل جديد - مع منع إغلاق مباشر لغير المصرح
+ async function create(req, res) {
+   try {
+     const { isNewClient, clientName, partyId, stageId } = req.body;
+-    const authenticatedUsername = req.auth?.username || req.user?.Username;
++    // CRM-11(ب): الهوية والدور من الجلسة فقط — كان احتياط الجسم/الترويسة
++    // يسمح بإعلان دور مدير لتجاوز اعتماد الإغلاق.
++    const authenticatedUsername = req.auth?.username;
+     const createdBy = authenticatedUsername || req.body.createdBy;
+-    const actorRole = req.auth?.role || req.user?.Role || req.body.actorRole || req.headers['x-user-role'];
++    const actorRole = req.auth?.role || '';
+ 
+     if (isNewClient && !String(clientName || '').trim()) {
+       return errorResponse(res, 'اسم العميل مطلوب', 400);
+@@ -39,11 +43,14 @@ async function create(req, res) {
+       }
+     }
+ 
+-    const result = await interactionsQueries.createInteraction({
+-      ...req.body,
+-      createdBy,
+-      actorRole,
+-    });
++    const body = { ...req.body, createdBy, actorRole };
++    // موظف التواصل/الفرصة الجديدة: لغير مدير رؤية-الكل هو موظف الجلسة.
++    if (!policy.crm.interactions.canViewAll(req.auth) && req.auth.employeeId) {
++      body.employeeId = req.auth.employeeId;
++      body.EmployeeId = req.auth.employeeId;
++    }
++
++    const result = await interactionsQueries.createInteraction(body);
+ 
+     return res.json({
+       success: true,
+@@ -60,7 +67,15 @@ async function create(req, res) {
+ async function getByOpportunityId(req, res) {
+   try {
+     const { id } = req.params;
+-    const interactions = await interactionsQueries.getInteractionsByOpportunityId(id);
++    // CRM-03 + CRM-11(ب): القطع على InteractionDate (InteractionService.cs:22-23)
++    // والنطاق الذاتي عبر موظف الفرصة — كلاهما من الجلسة.
++    const scope = {
++      accessFrom: crmScope.getCrmAccessFrom(req.auth),
++      employeeId: policy.crm.interactions.canViewAll(req.auth)
++        ? null
++        : (crmScope.toIntOrNull(req.auth.employeeId) || -1),
++    };
++    const interactions = await interactionsQueries.getInteractionsByOpportunityId(id, scope);
+     return res.json(interactions);
+   } catch (err) {
+     console.error('خطأ في جلب سجل التفاعلات:', err);
+diff --git a/modules/interactions/interactions.queries.js b/modules/interactions/interactions.queries.js
+index aea5b79..0f4a7a2 100644
+--- a/modules/interactions/interactions.queries.js
++++ b/modules/interactions/interactions.queries.js
+@@ -283,10 +283,31 @@ async function createInteraction(data) {
+ }
+ 
+ // جلب سجل التفاعلات لفرصة معينة (Timeline)
+-async function getInteractionsByOpportunityId(opportunityId) {
++// scope (اختياري، يضبطه المتحكم من الجلسة): accessFrom = القطع الزمني
++// CRM-03 على InteractionDate كما في InteractionService.cs:22-23؛
++// employeeId = النطاق الذاتي (فرص هذا الموظف فقط) لغير مديري رؤية الكل.
++async function getInteractionsByOpportunityId(opportunityId, scope = {}) {
+   const pool = await connectDB();
+-  const result = await pool.request()
+-    .input('oppId', sql.Int, opportunityId)
++  const request = pool.request()
++    .input('oppId', sql.Int, opportunityId);
++
++  let scopeWhere = '';
++  if (scope.accessFrom) {
++    const af = new Date(scope.accessFrom);
++    if (!Number.isNaN(af.getTime())) {
++      request.input('accessFrom', sql.DateTime, af);
++      scopeWhere += ' AND i.InteractionDate >= @accessFrom';
++    }
++  }
++  if (scope.employeeId !== undefined && scope.employeeId !== null) {
++    request.input('scopeEmployeeId', sql.Int, scope.employeeId);
++    scopeWhere += ` AND EXISTS (
++      SELECT 1 FROM SalesOpportunities so
++      WHERE so.OpportunityID = i.OpportunityID AND so.EmployeeID = @scopeEmployeeId
++    )`;
++  }
++
++  const result = await request
+     .query(`
+       SELECT 
+         i.InteractionID,
+@@ -306,7 +327,7 @@ async function getInteractionsByOpportunityId(opportunityId) {
+       LEFT JOIN ContactStatus cst ON i.StatusID = cst.StatusID
+       LEFT JOIN SalesStages sb ON i.StageBeforeID = sb.StageID
+       LEFT JOIN SalesStages sa ON i.StageAfterID = sa.StageID
+-      WHERE i.OpportunityID = @oppId
++      WHERE i.OpportunityID = @oppId${scopeWhere}
+       ORDER BY i.CreatedAt DESC
+     `);
+   return result.recordset;
+diff --git a/modules/interactions/interactions.routes.js b/modules/interactions/interactions.routes.js
+index c6702d0..738155d 100644
+--- a/modules/interactions/interactions.routes.js
++++ b/modules/interactions/interactions.routes.js
+@@ -1,21 +1,27 @@
+ const express = require('express');
+ const router = express.Router();
+ const interactionsController = require('./interactions.controller');
+-const { authenticate } = require('../../core/auth.middleware');
++const { authenticate, requirePolicy } = require('../../core/auth.middleware');
++const policy = require('../../shared/authorization.policy');
+ // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
+ router.use(authenticate);
+ 
++// CRM-11(أ): العرض frmInteractionsLog:View أو frmNewInteraction:View،
++// والإنشاء frmNewInteraction:Add (ZakiScreenMap.cs:62,69).
++const canView = requirePolicy(policy.crm.interactions.canView);
++const canCreate = requirePolicy(policy.crm.interactions.canCreate);
++
+ // ===================================
+ // 📞 Interactions Routes
+ // ===================================
+ 
+ // تسجيل تواصل جديد (الـ Flow الكامل)
+ // POST /api/interactions/create
+-router.post('/create', interactionsController.create);
++router.post('/create', canCreate, interactionsController.create);
+ 
+ // جلب سجل تفاعلات فرصة معينة
+ // GET /api/interactions/opportunity/:id
+-router.get('/opportunity/:id', interactionsController.getByOpportunityId);
++router.get('/opportunity/:id', canView, interactionsController.getByOpportunityId);
+ 
+ // تصدير الراوتر
+ module.exports = router;
+\ No newline at end of file
+diff --git a/modules/leads/leads.controller.js b/modules/leads/leads.controller.js
+index 3664752..8ab58eb 100644
+--- a/modules/leads/leads.controller.js
++++ b/modules/leads/leads.controller.js
+@@ -1,21 +1,53 @@
+ const leadsQueries = require('./leads.queries');
++const policy = require('../../shared/authorization.policy');
++const crmScope = require('../../shared/crm-scope');
+ const { successResponse, errorResponse } = require('../../shared/response.helper');
+ 
++// CRM-11(ب): الهوية والنطاق من الجلسة الموثّقة فقط (req.auth) — كان اسم
++// الفاعل يُقرأ من الجسم/الترويسات فيستطيع أي مرسِل إعلان نفسه أي موظف،
++// وكان employeeId القادم من العميل يوسّع النتائج لأي موظف آخر.
+ function actorName(req) {
+-  return (
+-    req.body?.userName ||
+-    req.body?.username ||
+-    req.body?.createdBy ||
+-    req.query?.userName ||
+-    req.headers['x-username'] ||
+-    'MobileUser'
++  return req.auth?.username || 'MobileUser';
++}
++
++// فلاتر القائمة/الإحصائيات بعد فرض نطاق الجلسة: القطع الزمني CRM-03 +
++// موظف النطاق الفعّال (معامل العميل فلتر لمديري رؤية الكل فقط).
++function scopedFilters(req) {
++  const accessFrom = crmScope.getCrmAccessFrom(req.auth);
++  const employeeId = crmScope.resolveEmployeeScope(
++    req.auth,
++    policy.crm.leads.canViewAll,
++    req.query.employeeId ?? req.query.assignedEmployeeId
+   );
++  return {
++    ...req.query,
++    employeeId,
++    assignedEmployeeId: employeeId,
++    accessFrom,
++  };
++}
++
++// حارس سجل مفرد: القطع الزمني + النطاق الذاتي (انظر shared/crm-scope).
++function leadVisible(req, lead) {
++  return crmScope.isRecordVisible(req.auth, policy.crm.leads.canViewAll, lead, {
++    dateValue: lead?.CreatedAt,
++    employeeValue: lead?.AssignedEmployeeId,
++  });
++}
++
++async function loadVisibleLead(req, res) {
++  const lead = await leadsQueries.getLeadById(req.params.id);
++  if (!lead || !leadVisible(req, lead)) {
++    errorResponse(res, 'العميل المحتمل غير موجود', 404);
++    return null;
++  }
++  return lead;
+ }
+ 
+ // GET /api/leads
+ async function getAll(req, res) {
+   try {
+-    const result = await leadsQueries.getLeads(req.query);
++    const result = await leadsQueries.getLeads(scopedFilters(req));
+     return res.json(result);
+   } catch (err) {
+     console.error('leads.getAll:', err);
+@@ -26,7 +58,7 @@ async function getAll(req, res) {
+ // GET /api/leads/stats
+ async function getStats(req, res) {
+   try {
+-    const stats = await leadsQueries.getStats(req.query);
++    const stats = await leadsQueries.getStats(scopedFilters(req));
+     return res.json(stats);
+   } catch (err) {
+     console.error('leads.getStats:', err);
+@@ -73,8 +105,8 @@ async function getFilterOptions(req, res) {
+ // GET /api/leads/:id
+ async function getById(req, res) {
+   try {
+-    const lead = await leadsQueries.getLeadById(req.params.id);
+-    if (!lead) return errorResponse(res, 'العميل المحتمل غير موجود', 404);
++    const lead = await loadVisibleLead(req, res);
++    if (!lead) return;
+     return res.json(lead);
+   } catch (err) {
+     console.error('leads.getById:', err);
+@@ -85,7 +117,15 @@ async function getById(req, res) {
+ // POST /api/leads
+ async function create(req, res) {
+   try {
+-    const result = await leadsQueries.createLead(req.body, actorName(req));
++    const body = { ...req.body };
++    // غير مدير رؤية-الكل: أي إسناد في الجسم يُستبدل بموظف الجلسة (أو يُترك
++    // بلا إسناد إن لم يكن للحساب موظف مرتبط) — لا إسناد باسم موظف آخر.
++    if (!policy.crm.leads.canViewAll(req.auth)) {
++      body.assignedEmployeeId = req.auth.employeeId || null;
++      body.AssignedEmployeeId = body.assignedEmployeeId;
++      body.employeeId = body.assignedEmployeeId;
++    }
++    const result = await leadsQueries.createLead(body, actorName(req));
+     if (!result.success) return errorResponse(res, result.message, 400);
+     return successResponse(res, result, result.message);
+   } catch (err) {
+@@ -97,6 +137,11 @@ async function create(req, res) {
+ // PUT /api/leads/:id - تم إلغاء طلب المدير من الليدز - رفض مباشر مسموح للجميع
+ async function update(req, res) {
+   try {
++    const existing = await loadVisibleLead(req, res);
++    if (!existing) return;
++    // غير مدير رؤية-الكل لا يعيد إسناد الليد لموظف آخر: الإسناد المطلوب
++    // يُستبدل بموظف الجلسة (إسناد ذاتي) أو يبقى كما هو عند عدم إرساله.
++    const reassignBlocked = !policy.crm.leads.canViewAll(req.auth);
+     const body = {
+       leadStatus: req.body.leadStatus ?? req.body.LeadStatus ?? req.body.status,
+       assignedEmployeeId:
+@@ -114,6 +159,9 @@ async function update(req, res) {
+       const raw = req.body.assignedEmployeeId ?? req.body.AssignedEmployeeId;
+       body.assignedEmployeeId = raw === null || raw === '' ? null : raw;
+     }
++    if (reassignBlocked && body.assignedEmployeeId !== undefined && body.assignedEmployeeId !== null) {
++      body.assignedEmployeeId = req.auth.employeeId || body.assignedEmployeeId;
++    }
+ 
+     const result = await leadsQueries.updateLead(req.params.id, body, actorName(req));
+     if (!result.success) return errorResponse(res, result.message, 400);
+@@ -127,8 +175,14 @@ async function update(req, res) {
+ // POST /api/leads/:id/convert
+ async function convertToClient(req, res) {
+   try {
++    const existing = await loadVisibleLead(req, res);
++    if (!existing) return;
+     const dto = {
+-      employeeId: req.body.employeeId ?? req.body.EmployeeId,
++      // موظف الفرصة الناتجة: لغير مدير رؤية-الكل هو موظف الجلسة/المُسند
++      // الحالي — لا موظف يختاره العميل من الجسم.
++      employeeId: policy.crm.leads.canViewAll(req.auth)
++        ? (req.body.employeeId ?? req.body.EmployeeId)
++        : (req.auth.employeeId || existing.AssignedEmployeeId || (req.body.employeeId ?? req.body.EmployeeId)),
+       expectedValue: req.body.expectedValue ?? req.body.ExpectedValue,
+       notes: req.body.notes ?? req.body.Notes,
+       sourceId: req.body.sourceId ?? req.body.SourceId,
+@@ -156,6 +210,8 @@ async function convertToClient(req, res) {
+ // GET /api/leads/:id/interactions
+ async function getInteractions(req, res) {
+   try {
++    const existing = await loadVisibleLead(req, res);
++    if (!existing) return;
+     const interactions = await leadsQueries.getLeadInteractions(req.params.id);
+     return res.json(interactions);
+   } catch (err) {
+@@ -171,6 +227,8 @@ async function getInteractions(req, res) {
+ // POST /api/leads/:id/interactions - تم إلغاء طلب المدير من الليدز - رفض مباشر مسموح
+ async function addInteraction(req, res) {
+   try {
++    const existing = await loadVisibleLead(req, res);
++    if (!existing) return;
+     const data = {
+       interactionType: req.body.interactionType ?? req.body.InteractionType,
+       summary: req.body.summary ?? req.body.Summary,
+@@ -178,7 +236,11 @@ async function addInteraction(req, res) {
+       newLeadStatus: req.body.newLeadStatus ?? req.body.NewLeadStatus,
+       rejectedReason: req.body.rejectedReason ?? req.body.RejectedReason,
+       nextFollowUpDate: req.body.nextFollowUpDate ?? req.body.NextFollowUpDate,
+-      employeeId: req.body.employeeId ?? req.body.EmployeeId,
++      // فاعل التواصل: موظف الجلسة لغير مدير رؤية-الكل (MyLeads.razor:735
++      // يستخدم موظف المستخدم الحالي) — لا موظف من الجسم.
++      employeeId: policy.crm.leads.canViewAll(req.auth)
++        ? (req.body.employeeId ?? req.body.EmployeeId)
++        : (req.auth.employeeId || existing.AssignedEmployeeId),
+     };
+ 
+     if (!data.notes && !data.summary && !data.interactionType) {
+@@ -202,11 +264,15 @@ async function addInteraction(req, res) {
+ // POST /api/leads/:id/reject-request
+ async function requestReject(req, res) {
+   try {
++    const existing = await loadVisibleLead(req, res);
++    if (!existing) return;
+     const result = await leadsQueries.requestLeadReject(
+       req.params.id,
+       {
+         reason: req.body.reason ?? req.body.rejectedReason ?? req.body.notes,
+-        employeeId: req.body.employeeId,
++        employeeId: policy.crm.leads.canViewAll(req.auth)
++          ? req.body.employeeId
++          : (req.auth.employeeId || existing.AssignedEmployeeId),
+       },
+       actorName(req)
+     );
+@@ -232,6 +298,8 @@ async function pendingRejectRequests(req, res) {
+ // GET /api/leads/:id/reject-request
+ async function leadPendingReject(req, res) {
+   try {
++    const existing = await loadVisibleLead(req, res);
++    if (!existing) return;
+     const row = await leadsQueries.getLeadPendingReject(req.params.id);
+     return res.json(row || null);
+   } catch (err) {
+@@ -243,14 +311,9 @@ async function leadPendingReject(req, res) {
+ // POST /api/leads/reject-requests/:requestId/decide
+ async function decideReject(req, res) {
+   try {
+-    const actorRole = (req.body.actorRole || req.headers['x-user-role'] || '').toString();
+-    const roleNorm = actorRole.toLowerCase().replace(/\s+/g, '').replace(/_/g, '');
+-    const isGm =
+-      roleNorm === 'generalmanager' ||
+-      roleNorm === 'admin' ||
+-      roleNorm === 'gm' ||
+-      roleNorm === 'generalmanager' ||
+-      roleNorm === 'general';
++    // CRM-11(ب): الدور من الجلسة الموثّقة فقط — كان يُقرأ من الجسم/الترويسة
++    // (actorRole / x-user-role) فيستطيع أي مرسِل إعلان نفسه مديرًا عامًا.
++    const isGm = policy.roles.admin(req.auth) || policy.roles.generalManager(req.auth);
+ 
+     // Strict gate: فقط GM/Admin يمكنه البت في طلبات الرفض
+     if (!isGm) {
+diff --git a/modules/leads/leads.queries.js b/modules/leads/leads.queries.js
+index 77b5541..fa6a833 100644
+--- a/modules/leads/leads.queries.js
++++ b/modules/leads/leads.queries.js
+@@ -85,6 +85,14 @@ async function getLeads(filters = {}) {
+     where += ' AND l.AssignedEmployeeId = @employeeId ';
+   }
+ 
++  // CRM-03: القطع الزمني من الجلسة (يضبطه المتحكم من CrmAccessFrom) —
++  // على CreatedAt كما في بلازور (OpportunityService/CrmCustomerProfile).
++  const accessFrom = filters.accessFrom ? new Date(filters.accessFrom) : null;
++  if (accessFrom && !Number.isNaN(accessFrom.getTime())) {
++    request.input('accessFrom', sql.DateTime, accessFrom);
++    where += ' AND l.CreatedAt >= @accessFrom ';
++  }
++
+   const city = filters.city != null ? String(filters.city).trim() : '';
+   if (city && city !== 'الكل') {
+     request.input('city', sql.NVarChar(100), city);
+@@ -154,6 +162,7 @@ async function getLeads(filters = {}) {
+     dataReq.input('search', sql.NVarChar(100), `%${String(filters.search).trim()}%`);
+   }
+   if (employeeId) dataReq.input('employeeId', sql.Int, employeeId);
++  if (accessFrom && !Number.isNaN(accessFrom.getTime())) dataReq.input('accessFrom', sql.DateTime, accessFrom);
+   if (city && city !== 'الكل') dataReq.input('city', sql.NVarChar(100), city);
+   if (projectType && projectType !== 'الكل') {
+     dataReq.input('projectType', sql.NVarChar(150), projectType);
+@@ -261,6 +270,14 @@ async function getStats(filters = {}) {
+     request.input('employeeId', sql.Int, employeeId);
+     where += ' AND AssignedEmployeeId = @employeeId ';
+   }
++  // CRM-03: القطع الزمني من الجلسة على CreatedAt (انظر getLeads).
++  if (filters.accessFrom) {
++    const af = new Date(filters.accessFrom);
++    if (!Number.isNaN(af.getTime())) {
++      request.input('accessFrom', sql.DateTime, af);
++      where += ' AND CreatedAt >= @accessFrom ';
++    }
++  }
+   const city = filters.city != null ? String(filters.city).trim() : '';
+   if (city && city !== 'الكل') {
+     request.input('city', sql.NVarChar(100), city);
+diff --git a/modules/leads/leads.routes.js b/modules/leads/leads.routes.js
+index d5abd34..e898a09 100644
+--- a/modules/leads/leads.routes.js
++++ b/modules/leads/leads.routes.js
+@@ -1,28 +1,40 @@
+ const express = require('express');
+ const router = express.Router();
+ const leadsController = require('./leads.controller');
+-const { authenticate } = require('../../core/auth.middleware');
++const { authenticate, requirePolicy } = require('../../core/auth.middleware');
++const policy = require('../../shared/authorization.policy');
+ // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
+ router.use(authenticate);
+ 
++// CRM-11(أ): سياسات بلازور على القراءة والكتابة (LeadsCrmPermissions.cs):
++// العرض frm_LeadsCRM:View، الإضافة :Add، التعديل والتحويل :Edit،
++// وقائمة طلبات الرفض لمديري رؤية الكل والبت فيها للـ Admin/المدير العام.
++const canView = requirePolicy(policy.crm.leads.canView);
++const canAdd = requirePolicy(policy.crm.leads.canAdd);
++const canEdit = requirePolicy(policy.crm.leads.canEdit);
++const canViewAll = requirePolicy(policy.crm.leads.canViewAll);
++const canDecideReject = requirePolicy(
++  (a) => policy.roles.admin(a) || policy.roles.generalManager(a)
++);
++
+ // Static paths FIRST (before /:id)
+-router.get('/stats', leadsController.getStats);
+-router.get('/employees', leadsController.getEmployees);
+-router.get('/meta', leadsController.getMeta);
+-router.get('/filter-options', leadsController.getFilterOptions);
+-router.get('/reject-requests/pending', leadsController.pendingRejectRequests);
+-router.post('/reject-requests/:requestId/decide', leadsController.decideReject);
++router.get('/stats', canView, leadsController.getStats);
++router.get('/employees', canView, leadsController.getEmployees);
++router.get('/meta', canView, leadsController.getMeta);
++router.get('/filter-options', canView, leadsController.getFilterOptions);
++router.get('/reject-requests/pending', canViewAll, leadsController.pendingRejectRequests);
++router.post('/reject-requests/:requestId/decide', canDecideReject, leadsController.decideReject);
+ 
+-router.get('/', leadsController.getAll);
+-router.post('/', leadsController.create);
++router.get('/', canView, leadsController.getAll);
++router.post('/', canAdd, leadsController.create);
+ 
+-router.get('/:id/interactions', leadsController.getInteractions);
+-router.post('/:id/interactions', leadsController.addInteraction);
+-router.post('/:id/convert', leadsController.convertToClient);
+-router.post('/:id/reject-request', leadsController.requestReject);
+-router.get('/:id/reject-request', leadsController.leadPendingReject);
++router.get('/:id/interactions', canView, leadsController.getInteractions);
++router.post('/:id/interactions', canEdit, leadsController.addInteraction);
++router.post('/:id/convert', canEdit, leadsController.convertToClient);
++router.post('/:id/reject-request', canEdit, leadsController.requestReject);
++router.get('/:id/reject-request', canView, leadsController.leadPendingReject);
+ 
+-router.get('/:id', leadsController.getById);
+-router.put('/:id', leadsController.update);
++router.get('/:id', canView, leadsController.getById);
++router.put('/:id', canEdit, leadsController.update);
+ 
+ module.exports = router;
+diff --git a/modules/opportunities/opportunities.controller.js b/modules/opportunities/opportunities.controller.js
+index 69e1ef7..4ebd749 100644
+--- a/modules/opportunities/opportunities.controller.js
++++ b/modules/opportunities/opportunities.controller.js
+@@ -1,8 +1,40 @@
+ // opportunities.controller.js
+ 
+ const opportunitiesQueries = require('./opportunities.queries');
++const policy = require('../../shared/authorization.policy');
++const crmScope = require('../../shared/crm-scope');
+ const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
+ 
++// CRM-03 + CRM-11(ب): فلاتر الفرص بعد فرض نطاق الجلسة — القطع الزمني
++// يُدمج في dateFrom (الأكبر يحكم، وبلازور يطبّق الشرطين على CreatedAt:
++// OpportunityService.cs:109-111)، وموظف النطاق الفعّال من الجلسة لغير
++// مديري رؤية الكل (معامل العميل لا يوسّع النتائج).
++function scopedFilters(req, source) {
++  const accessFrom = crmScope.getCrmAccessFrom(req.auth);
++  return {
++    ...source,
++    employeeId: crmScope.resolveEmployeeScope(
++      req.auth, policy.crm.opportunities.canViewAll, source.employeeId),
++    dateFrom: crmScope.clampDateFrom(source.dateFrom, accessFrom),
++  };
++}
++
++function opportunityVisible(req, opp) {
++  return crmScope.isRecordVisible(req.auth, policy.crm.opportunities.canViewAll, opp, {
++    dateValue: opp?.CreatedAt,
++    employeeValue: opp?.EmployeeID ?? opp?.EmployeeId,
++  });
++}
++
++async function loadVisibleOpportunity(req, res, id) {
++  const opp = await opportunitiesQueries.getOpportunityById(id);
++  if (!opp || !opportunityVisible(req, opp)) {
++    notFoundResponse(res, 'الفرصة غير موجودة');
++    return null;
++  }
++  return opp;
++}
++
+ // ===================================
+ // 📋 Lookups Controllers
+ // ===================================
+@@ -95,14 +127,14 @@ async function getSummary(req, res) {
+   try {
+     const { employeeId, sourceId, adTypeId, stageId, dateFrom, dateTo } = req.query;
+ 
+-    const summary = await opportunitiesQueries.getOpportunitiesSummary({
++    const summary = await opportunitiesQueries.getOpportunitiesSummary(scopedFilters(req, {
+       employeeId,
+       sourceId,
+       adTypeId,
+       stageId,
+       dateFrom,
+       dateTo
+-    });
++    }));
+ 
+     return res.json(summary);
+   } catch (err) {
+@@ -131,7 +163,7 @@ async function getAll(req, res) {
+       limit = 30
+     } = req.query;
+ 
+-const opportunities = await opportunitiesQueries.getAllOpportunities({
++const scoped = scopedFilters(req, {
+   search,
+   stageId,
+   sourceId,
+@@ -145,16 +177,9 @@ const opportunities = await opportunitiesQueries.getAllOpportunities({
+   limit
+ });
+ 
+-const total = await opportunitiesQueries.getTotalOpportunitiesCount({
+-  search,
+-  stageId,
+-  sourceId,
+-  adTypeId,
+-  employeeId,
+-  followUpStatus,
+-  dateFrom,
+-  dateTo
+-});
++const opportunities = await opportunitiesQueries.getAllOpportunities(scoped);
++
++const total = await opportunitiesQueries.getTotalOpportunitiesCount(scoped);
+ 
+ return res.json({
+   data: opportunities,
+@@ -190,8 +215,8 @@ async function checkOpenOpportunity(req, res) {
+ async function getById(req, res) {
+   try {
+     const { id } = req.params;
+-    const opportunity = await opportunitiesQueries.getOpportunityById(id);
+-    if (!opportunity) return notFoundResponse(res, 'الفرصة غير موجودة');
++    const opportunity = await loadVisibleOpportunity(req, res, id);
++    if (!opportunity) return;
+     return res.json(opportunity);
+   } catch (err) {
+     console.error('خطأ في جلب تفاصيل الفرصة:', err);
+@@ -204,7 +229,13 @@ async function create(req, res) {
+     const { partyId } = req.body;
+     if (!partyId) return errorResponse(res, 'العميل مطلوب', 400);
+ 
+-    const opportunityId = await opportunitiesQueries.createOpportunity(req.body);
++    const body = { ...req.body };
++    // المنشئ وموظف الفرصة من الجلسة لغير مدير رؤية-الكل — لا من الجسم.
++    body.createdBy = req.auth?.username || body.createdBy;
++    if (!policy.crm.opportunities.canViewAll(req.auth)) {
++      body.employeeId = req.auth.employeeId || body.employeeId;
++    }
++    const opportunityId = await opportunitiesQueries.createOpportunity(body);
+ 
+     return res.json({
+       success: true,
+@@ -220,13 +251,21 @@ async function create(req, res) {
+ async function update(req, res) {
+   try {
+     const { id } = req.params;
+-    const authenticatedRole = req.auth?.role || req.user?.Role;
+-    const authenticatedUsername = req.auth?.username || req.user?.Username;
++    const existing = await loadVisibleOpportunity(req, res, id);
++    if (!existing) return;
++    // CRM-11(ب): الدور والفاعل من الجلسة فقط (كان احتياط الجسم/الترويسة
++    // يسمح بإعلان دور مدير لإغلاق مباشر).
++    const authenticatedRole = req.auth?.role || '';
++    const authenticatedUsername = req.auth?.username || 'MobileUser';
+     const body = {
+       ...req.body,
+-      actorRole: authenticatedRole || req.body.actorRole || req.headers['x-user-role'] || '',
+-      updatedBy: authenticatedUsername || req.body.updatedBy || req.body.userName || 'MobileUser',
++      actorRole: authenticatedRole,
++      updatedBy: authenticatedUsername,
+     };
++    // غير مدير رؤية-الكل لا ينقل الفرصة لموظف آخر.
++    if (!policy.crm.opportunities.canViewAll(req.auth)) {
++      body.employeeId = existing.EmployeeID ?? existing.EmployeeId ?? body.employeeId;
++    }
+     const stageId = body.stageId ?? body.StageID ?? body.StageId ?? body.stageID;
+ 
+     // مرحلتا 4 و5 فقط تحتاجان موافقة. Stage 3 (تم البيع) مباشر.
+@@ -261,7 +300,9 @@ async function update(req, res) {
+ async function requestClosure(req, res) {
+   try {
+     const { id } = req.params;
+-    const actor = req.auth?.username || req.user?.Username || req.body.userName || req.body.updatedBy || 'MobileUser';
++    const existing = await loadVisibleOpportunity(req, res, id);
++    if (!existing) return;
++    const actor = req.auth?.username || 'MobileUser';
+     const result = await opportunitiesQueries.requestClosureApproval(parseInt(id, 10), {
+       requestedStageId: req.body.requestedStageId || req.body.stageId || req.body.RequestedStageId,
+       lostReasonId: req.body.lostReasonId || req.body.LostReasonID,
+@@ -288,6 +329,8 @@ async function getClosureRequests(req, res) {
+ 
+ async function getPendingClosureByOpp(req, res) {
+   try {
++    const existing = await loadVisibleOpportunity(req, res, req.params.id);
++    if (!existing) return;
+     const row = await opportunitiesQueries.getPendingClosureByOpportunity(parseInt(req.params.id, 10));
+     return res.json(row || null);
+   } catch (err) {
+@@ -332,7 +375,9 @@ async function rejectClosure(req, res) {
+ 
+ async function executeClosure(req, res) {
+   try {
+-    const actor = req.auth?.username || req.user?.Username || req.body.userName || 'MobileUser';
++    const existing = await loadVisibleOpportunity(req, res, req.params.id);
++    if (!existing) return;
++    const actor = req.auth?.username || 'MobileUser';
+     const result = await opportunitiesQueries.executeApprovedClosure(parseInt(req.params.id, 10), actor);
+     if (!result.success) return res.json(result);
+     return res.json({ success: true, message: result.message });
+@@ -345,10 +390,14 @@ async function executeClosure(req, res) {
+ async function updateStage(req, res) {
+   try {
+     const { id } = req.params;
+-    const { stageId, updatedBy } = req.body;
++    const { stageId } = req.body;
+     if (!stageId) return errorResponse(res, 'المرحلة مطلوبة', 400);
+ 
+-    await opportunitiesQueries.updateOpportunityStage(id, stageId, updatedBy);
++    const existing = await loadVisibleOpportunity(req, res, id);
++    if (!existing) return;
++    // ملاحظة: نقل مرحلة الخروج من هذا المسار يمر بحارس الخدمة في
++    // updateOpportunityStage كما هو (لا تغيير سلوك هنا).
++    await opportunitiesQueries.updateOpportunityStage(id, stageId, req.auth?.username || 'MobileUser');
+     return res.json({ success: true, message: 'تم تغيير المرحلة بنجاح' });
+   } catch (err) {
+     console.error('خطأ في تغيير المرحلة:', err);
+@@ -359,6 +408,8 @@ async function updateStage(req, res) {
+ async function remove(req, res) {
+   try {
+     const { id } = req.params;
++    const existing = await loadVisibleOpportunity(req, res, id);
++    if (!existing) return;
+     await opportunitiesQueries.deleteOpportunity(id);
+     return res.json({ success: true, message: 'تم حذف الفرصة بنجاح' });
+   } catch (err) {
+@@ -373,7 +424,7 @@ async function remove(req, res) {
+ 
+ async function createWithClient(req, res) {
+   try {
+-    const { clientName, phone1, createdBy } = req.body;
++    const { clientName, phone1 } = req.body;
+ 
+     // التحقق من البيانات المطلوبة
+     if (!clientName || !clientName.trim()) {
+@@ -384,11 +435,16 @@ async function createWithClient(req, res) {
+       return errorResponse(res, 'رقم الهاتف مطلوب', 400);
+     }
+ 
+-    if (!createdBy) {
++    // المنشئ من الجلسة دائمًا؛ وموظف الفرصة من الجلسة لغير مدير رؤية-الكل.
++    const body = { ...req.body, createdBy: req.auth?.username || req.body.createdBy };
++    if (!body.createdBy) {
+       return errorResponse(res, 'اسم المستخدم مطلوب', 400);
+     }
++    if (!policy.crm.opportunities.canViewAll(req.auth)) {
++      body.employeeId = req.auth.employeeId || body.employeeId;
++    }
+ 
+-    const result = await opportunitiesQueries.createOpportunityWithClient(req.body);
++    const result = await opportunitiesQueries.createOpportunityWithClient(body);
+ 
+     if (result.success) {
+       return res.json({
+@@ -442,13 +498,13 @@ async function getPipelineSummary(req, res) {
+   try {
+     const { employeeId, sourceId, adTypeId, dateFrom, dateTo } = req.query;
+ 
+-    const pipeline = await opportunitiesQueries.getPipelineSummary({
++    const pipeline = await opportunitiesQueries.getPipelineSummary(scopedFilters(req, {
+       employeeId,
+       sourceId,
+       adTypeId,
+       dateFrom,
+       dateTo
+-    });
++    }));
+ 
+     return res.json(pipeline);
+   } catch (err) {
+@@ -482,7 +538,7 @@ async function searchClients(req, res) {
+ // KANBAN BOARD
+ async function getKanban(req, res) {
+   try {
+-    const board = await opportunitiesQueries.getKanbanBoard(req.query);
++    const board = await opportunitiesQueries.getKanbanBoard(scopedFilters(req, req.query));
+     return res.json({ success: true, data: board });
+   } catch (err) {
+     console.error('opportunities.getKanban:', err);
+diff --git a/modules/opportunities/opportunities.routes.js b/modules/opportunities/opportunities.routes.js
+index 24e94de..cc05e85 100644
+--- a/modules/opportunities/opportunities.routes.js
++++ b/modules/opportunities/opportunities.routes.js
+@@ -1,45 +1,56 @@
+ const express = require('express');
+ const router = express.Router();
+ const opportunitiesController = require('./opportunities.controller');
+-const { authenticate } = require('../../core/auth.middleware');
++const { authenticate, requirePolicy } = require('../../core/auth.middleware');
++const policy = require('../../shared/authorization.policy');
+ // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
+ router.use(authenticate);
+ 
++// CRM-11(أ): سياسات بلازور — العرض frmNewInteraction:View (أو
++// frmSalesPipeline:View لشاشة المراحل)، الإضافة/التعديل/الحذف على
++// frmNewInteraction، وإدارة طلبات الإغلاق لأدوار الإدارة الثلاثة
++// (CrmOpportunities.razor:1147-1152).
++const canView = requirePolicy(policy.crm.opportunities.canView);
++const canAdd = requirePolicy(policy.crm.opportunities.canAdd);
++const canEdit = requirePolicy(policy.crm.opportunities.canEdit);
++const canDelete = requirePolicy(policy.crm.opportunities.canDelete);
++const canManageClosure = requirePolicy(policy.crm.opportunities.canManageClosure);
++
+ // ===================================
+ // 📋 Lookups Routes
+ // ===================================
+ 
+ // جلب مراحل البيع
+ // GET /api/opportunities/stages
+-router.get('/stages', opportunitiesController.getStages);
++router.get('/stages', canView, opportunitiesController.getStages);
+ 
+ // جلب مصادر التواصل
+ // GET /api/opportunities/sources
+-router.get('/sources', opportunitiesController.getSources);
++router.get('/sources', canView, opportunitiesController.getSources);
+ 
+ // جلب حالات التواصل
+ // GET /api/opportunities/statuses
+-router.get('/statuses', opportunitiesController.getStatuses);
++router.get('/statuses', canView, opportunitiesController.getStatuses);
+ 
+ // جلب أنواع الإعلانات
+ // GET /api/opportunities/ad-types
+-router.get('/ad-types', opportunitiesController.getAdTypes);
++router.get('/ad-types', canView, opportunitiesController.getAdTypes);
+ 
+ // جلب فئات الاهتمام
+ // GET /api/opportunities/categories
+-router.get('/categories', opportunitiesController.getCategories);
++router.get('/categories', canView, opportunitiesController.getCategories);
+ 
+ // جلب أسباب الخسارة
+ // GET /api/opportunities/lost-reasons
+-router.get('/lost-reasons', opportunitiesController.getLostReasons);
++router.get('/lost-reasons', canView, opportunitiesController.getLostReasons);
+ 
+ // جلب أنواع المهام
+ // GET /api/opportunities/task-types
+-router.get('/task-types', opportunitiesController.getTaskTypes);
++router.get('/task-types', canView, opportunitiesController.getTaskTypes);
+ 
+ // جلب الموظفين
+ // GET /api/opportunities/employees
+-router.get('/employees', opportunitiesController.getEmployees);
++router.get('/employees', canView, opportunitiesController.getEmployees);
+ 
+ // ===================================
+ // ➕ إنشاء فرصة مع عميل
+@@ -47,11 +58,11 @@ router.get('/employees', opportunitiesController.getEmployees);
+ 
+ // إنشاء فرصة مع عميل جديد أو موجود
+ // POST /api/opportunities/create-with-client
+-router.post('/create-with-client', opportunitiesController.createWithClient);
++router.post('/create-with-client', canAdd, opportunitiesController.createWithClient);
+ 
+ // البحث عن عميل بالتليفون
+ // GET /api/opportunities/search-by-phone?phone=01xxxxxxxx
+-router.get('/search-by-phone', opportunitiesController.searchByPhone);
++router.get('/search-by-phone', canView, opportunitiesController.searchByPhone);
+ 
+ // ===================================
+ // 📊 الإحصائيات
+@@ -59,25 +70,25 @@ router.get('/search-by-phone', opportunitiesController.searchByPhone);
+ 
+ // ملخص الفرص
+ // GET /api/opportunities/summary
+-router.get('/summary', opportunitiesController.getSummary);
++router.get('/summary', canView, opportunitiesController.getSummary);
+ 
+ // ✅ ملخص الـ Pipeline - لازم يكون قبل /:id
+-router.get('/pipeline-summary', opportunitiesController.getPipelineSummary);
++router.get('/pipeline-summary', canView, opportunitiesController.getPipelineSummary);
+ 
+ // KANBAN BOARD
+ // GET /api/opportunities/kanban?employeeId=&sourceId=&adTypeId=&dateFrom=&dateTo=&search=&stageId=&isOverdue=&hasFollowUp=
+-router.get('/kanban', opportunitiesController.getKanban);
++router.get('/kanban', canView, opportunitiesController.getKanban);
+ 
+ // ===================================
+ // 🛑 طلبات موافقة إغلاق الفرص - مطابقة بلازور
+ // ===================================
+-router.get('/closure-requests/pending', opportunitiesController.getClosureRequests);
+-router.get('/closure-requests', opportunitiesController.getClosureRequests);
+-router.get('/:id/closure-request', opportunitiesController.getPendingClosureByOpp);
+-router.post('/:id/request-closure', opportunitiesController.requestClosure);
+-router.post('/closure-requests/:requestId/approve', opportunitiesController.approveClosure);
+-router.post('/closure-requests/:requestId/reject', opportunitiesController.rejectClosure);
+-router.post('/:id/execute-closure', opportunitiesController.executeClosure);
++router.get('/closure-requests/pending', canManageClosure, opportunitiesController.getClosureRequests);
++router.get('/closure-requests', canManageClosure, opportunitiesController.getClosureRequests);
++router.get('/:id/closure-request', canView, opportunitiesController.getPendingClosureByOpp);
++router.post('/:id/request-closure', canEdit, opportunitiesController.requestClosure);
++router.post('/closure-requests/:requestId/approve', canManageClosure, opportunitiesController.approveClosure);
++router.post('/closure-requests/:requestId/reject', canManageClosure, opportunitiesController.rejectClosure);
++router.post('/:id/execute-closure', canEdit, opportunitiesController.executeClosure);
+ 
+ // ===================================
+ // 🎯 الفرص - CRUD
+@@ -85,35 +96,35 @@ router.post('/:id/execute-closure', opportunitiesController.executeClosure);
+ 
+ // التحقق من وجود فرصة مفتوحة للعميل
+ // GET /api/opportunities/check-open/:partyId
+-router.get('/check-open/:partyId', opportunitiesController.checkOpenOpportunity);
++router.get('/check-open/:partyId', canView, opportunitiesController.checkOpenOpportunity);
+ 
+ // جلب كل الفرص
+ // GET /api/opportunities?search=xxx&stageId=xxx&sourceId=xxx&employeeId=xxx&followUpStatus=xxx
+-router.get('/', opportunitiesController.getAll);
++router.get('/', canView, opportunitiesController.getAll);
+ 
+ // بحث عن عملاء
+ //// GET /api/opportunities/search-clients?q=أحمد
+-router.get('/search-clients', opportunitiesController.searchClients);
++router.get('/search-clients', canView, opportunitiesController.searchClients);
+ 
+ // جلب فرصة بالـ ID
+ // GET /api/opportunities/:id
+-router.get('/:id', opportunitiesController.getById);
++router.get('/:id', canView, opportunitiesController.getById);
+ 
+ // إضافة فرصة جديدة
+ // POST /api/opportunities
+-router.post('/', opportunitiesController.create);
++router.post('/', canAdd, opportunitiesController.create);
+ 
+ // تعديل فرصة
+ // PUT /api/opportunities/:id
+-router.put('/:id', opportunitiesController.update);
++router.put('/:id', canEdit, opportunitiesController.update);
+ 
+ // تغيير مرحلة الفرصة
+ // PUT /api/opportunities/:id/stage
+-router.put('/:id/stage', opportunitiesController.updateStage);
++router.put('/:id/stage', canEdit, opportunitiesController.updateStage);
+ 
+ // حذف فرصة
+ // DELETE /api/opportunities/:id
+-router.delete('/:id', opportunitiesController.remove);
++router.delete('/:id', canDelete, opportunitiesController.remove);
+ 
+ 
+ 
+diff --git a/modules/tasks/tasks.controller.js b/modules/tasks/tasks.controller.js
+index 815701e..3d2c2bc 100644
+--- a/modules/tasks/tasks.controller.js
++++ b/modules/tasks/tasks.controller.js
+@@ -1,7 +1,37 @@
+ const tasksQueries = require('./tasks.queries');
+ const policy = require('../../shared/authorization.policy');
++const crmScope = require('../../shared/crm-scope');
+ const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
+ 
++// CRM-03 + CRM-11(ب) لمهام CRM (غير التكليفات العامة المحروسة أصلًا):
++// المكلَّف الفعّال من الجلسة لغير مديري رؤية الكل — معامل assignedTo /
++// opportunityEmployeeId من العميل لا يوسّع النتائج؛ والقطع الزمني على
++// القائمة الرئيسية كما في TaskService.GetTasksAsync (CreatedAt).
++function effectiveAssignedTo(req, clientValue) {
++  return crmScope.resolveEmployeeScope(req.auth, policy.crm.tasks.canViewAll, clientValue);
++}
++
++function taskVisible(req, task) {
++  return crmScope.isRecordVisible(req.auth, policy.crm.tasks.canViewAll, task, {
++    dateValue: task?.CreatedAt,
++    employeeValue: task?.AssignedTo,
++  });
++}
++
++async function loadVisibleCrmTask(req, res, id) {
++  const task = await tasksQueries.getTaskById(id);
++  if (!task) {
++    notFoundResponse(res, 'المهمة غير موجودة');
++    return null;
++  }
++  if (String(task.TaskScope || '').toLowerCase() === 'general') return task;
++  if (!taskVisible(req, task)) {
++    notFoundResponse(res, 'المهمة غير موجودة');
++    return null;
++  }
++  return task;
++}
++
+ // ═══════════════════════════════════════════════════════════
+ // الهوية (مرحلة 1 — الحزمة C): الفاعل هو مستخدم التوكن دائمًا (req.auth).
+ // لا يُقرأ اسم المستخدم/الدور/المنشئ من query أو الترويسات أو الجسم إطلاقًا —
+@@ -36,8 +66,13 @@ async function getAll(req, res) {
+   try {
+     //const { assignedTo, status, priority, startDate, endDate } = req.query;
+     const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId } = req.query;
++    const viewAll = policy.crm.tasks.canViewAll(req.auth);
+     const tasks = await tasksQueries.getAllTasks({
+-      assignedTo, status, priority, startDate, endDate, opportunityEmployeeId
++      assignedTo: effectiveAssignedTo(req, assignedTo),
++      status, priority, startDate, endDate,
++      // فلتر صاحب الفرصة معامل نطاق من العميل — لمديري رؤية الكل فقط.
++      opportunityEmployeeId: viewAll ? opportunityEmployeeId : undefined,
++      accessFrom: crmScope.getCrmAccessFrom(req.auth),
+     });
+     return res.json(tasks);
+   } catch (err) {
+@@ -50,7 +85,7 @@ async function getAll(req, res) {
+ async function getToday(req, res) {
+   try {
+     const { assignedTo } = req.query;
+-    const tasks = await tasksQueries.getTodayTasks(assignedTo);
++    const tasks = await tasksQueries.getTodayTasks(effectiveAssignedTo(req, assignedTo));
+     return res.json(tasks);
+   } catch (err) {
+     console.error('خطأ في جلب مهام اليوم:', err);
+@@ -62,7 +97,7 @@ async function getToday(req, res) {
+ async function getOverdue(req, res) {
+   try {
+     const { assignedTo } = req.query;
+-    const tasks = await tasksQueries.getOverdueTasks(assignedTo);
++    const tasks = await tasksQueries.getOverdueTasks(effectiveAssignedTo(req, assignedTo));
+     return res.json(tasks);
+   } catch (err) {
+     console.error('خطأ في جلب المهام المتأخرة:', err);
+@@ -74,7 +109,7 @@ async function getOverdue(req, res) {
+ async function getSummary(req, res) {
+   try {
+     const { assignedTo } = req.query;
+-    const summary = await tasksQueries.getTasksSummary(assignedTo);
++    const summary = await tasksQueries.getTasksSummary(effectiveAssignedTo(req, assignedTo));
+     return res.json(summary);
+   } catch (err) {
+     console.error('خطأ في جلب الملخص:', err);
+@@ -88,11 +123,8 @@ async function getById(req, res) {
+     const id = parseTaskId(req.params.id);
+     if (id === null) return invalidTaskIdResponse(res);
+ 
+-    const task = await tasksQueries.getTaskById(id);
+-
+-    if (!task) {
+-      return notFoundResponse(res, 'المهمة غير موجودة');
+-    }
++    const task = await loadVisibleCrmTask(req, res, id);
++    if (!task) return;
+ 
+     return res.json(task);
+   } catch (err) {
+@@ -104,14 +136,18 @@ async function getById(req, res) {
+ // إنشاء مهمة
+ async function create(req, res) {
+   try {
+-    const { assignedTo, dueDate } = req.body;
++    const { dueDate } = req.body;
++
++    // المكلَّف الفعّال: لغير مدير رؤية-الكل هو موظف الجلسة نفسه — إنشاء
++    // مهمة باسم موظف آخر من الجسم لا يُقبل (النطاق من الجلسة فقط).
++    const assignedTo = effectiveAssignedTo(req, req.body.assignedTo) || req.body.assignedTo;
+ 
+     if (!assignedTo || !dueDate) {
+       return errorResponse(res, 'الموظف المسؤول وتاريخ الاستحقاق مطلوبين', 400);
+     }
+ 
+     // المنشئ هو مستخدم التوكن — أي createdBy في الجسم يُتجاهل.
+-    const taskId = await tasksQueries.createTask({ ...req.body, createdBy: req.auth.username });
++    const taskId = await tasksQueries.createTask({ ...req.body, assignedTo, createdBy: req.auth.username });
+ 
+     return res.json({
+       success: true,
+@@ -148,7 +184,18 @@ async function update(req, res) {
+       });
+     }
+ 
+-    await tasksQueries.updateTask(id, req.body);
++    // مهمة CRM: بوابة الوحدة + النطاق الذاتي على السجل نفسه.
++    if (!policy.crm.tasks.canMutate(req.auth)) {
++      return errorResponse(res, 'غير مصرح لك بهذا الإجراء', 403);
++    }
++    if (existing && !taskVisible(req, existing)) {
++      return notFoundResponse(res, 'المهمة غير موجودة');
++    }
++    const body = { ...req.body };
++    if (!policy.crm.tasks.canViewAll(req.auth)) {
++      body.assignedTo = existing?.AssignedTo ?? body.assignedTo;
++    }
++    await tasksQueries.updateTask(id, body);
+ 
+     return res.json({
+       success: true,
+@@ -177,6 +224,9 @@ async function updateStatus(req, res) {
+       return errorResponse(res, 'الحالة مطلوبة', 400);
+     }
+ 
++    const existing = await loadVisibleCrmTask(req, res, id);
++    if (!existing) return;
++
+     // المُتمّ هو مستخدم التوكن — أي completedBy في الجسم يُتجاهل.
+     await tasksQueries.updateTaskStatus(id, status, req.auth.username, completionNotes);
+ 
+@@ -196,6 +246,9 @@ async function remove(req, res) {
+     const id = parseTaskId(req.params.id);
+     if (id === null) return invalidTaskIdResponse(res);
+ 
++    const existing = await loadVisibleCrmTask(req, res, id);
++    if (!existing) return;
++
+     await tasksQueries.deleteTask(id);
+ 
+     return res.json({
+diff --git a/modules/tasks/tasks.queries.js b/modules/tasks/tasks.queries.js
+index 2f63eae..0f4f7c4 100644
+--- a/modules/tasks/tasks.queries.js
++++ b/modules/tasks/tasks.queries.js
+@@ -57,7 +57,7 @@ function normalizeSqlTime(value) {
+ // جلب كل المهام (شامل التعديلات الجديدة)
+ async function getAllTasks(filters = {}) {
+   const pool = await connectDB();
+-  const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId } = filters;
++  const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId, accessFrom } = filters;
+ 
+   let query = `
+     SELECT 
+@@ -116,6 +116,16 @@ async function getAllTasks(filters = {}) {
+     request.input('assignedTo', sql.Int, assignedTo);
+   }
+ 
++  // CRM-03: القطع الزمني من الجلسة — مرآة TaskService.GetTasksAsync
++  // (TaskService.cs:34-35: t.CreatedAt >= crmAccess على قائمة المهام).
++  if (accessFrom) {
++    const af = new Date(accessFrom);
++    if (!Number.isNaN(af.getTime())) {
++      query += ` AND t.CreatedAt >= @accessFrom`;
++      request.input('accessFrom', sql.DateTime, af);
++    }
++  }
++
+   // باقي الفلاتر العادية
+   if (status) {
+     query += ` AND t.Status = @status`;
+diff --git a/modules/tasks/tasks.routes.js b/modules/tasks/tasks.routes.js
+index 964ba78..48f2907 100644
+--- a/modules/tasks/tasks.routes.js
++++ b/modules/tasks/tasks.routes.js
+@@ -1,10 +1,18 @@
+ const express = require('express');
+ const router = express.Router();
+ const tasksController = require('./tasks.controller');
+-const { authenticate } = require('../../core/auth.middleware');
++const { authenticate, requirePolicy } = require('../../core/auth.middleware');
++const policy = require('../../shared/authorization.policy');
+ // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
+ router.use(authenticate);
+ 
++// CRM-11(أ): بوابة وحدة مهام المتابعة frmDailyTasks:View على مسارات مهام
++// CRM (بلا مطالبات كتابة منفصلة في بلازور). التكليفات العامة وإشاراتي
++// محروسة أصلًا بحرّاسها الخاصة من التوكن داخل المتحكم/الاستعلامات فلا
++// تُقفل هنا حتى لا تُضيَّق عن بلازور.
++const canViewTasks = requirePolicy(policy.crm.tasks.canView);
++const canMutateTasks = requirePolicy(policy.crm.tasks.canMutate);
++
+ // ===================================
+ // Tasks Routes
+ // ===================================
+@@ -13,7 +21,7 @@ router.use(authenticate);
+ 
+ // ملخص المهام
+ // GET /api/tasks/summary?assignedTo=xxx
+-router.get('/summary', tasksController.getSummary);
++router.get('/summary', canViewTasks, tasksController.getSummary);
+ 
+ // عدّاد إشاراتي (@) لشريط «مهامي» — الهوية من التوكن فقط
+ // GET /api/tasks/my-mentions-count
+@@ -25,11 +33,11 @@ router.get('/my-mentions', tasksController.getMyMentions);
+ 
+ // مهام اليوم
+ // GET /api/tasks/today?assignedTo=xxx
+-router.get('/today', tasksController.getToday);
++router.get('/today', canViewTasks, tasksController.getToday);
+ 
+ // المهام المتأخرة
+ // GET /api/tasks/overdue?assignedTo=xxx
+-router.get('/overdue', tasksController.getOverdue);
++router.get('/overdue', canViewTasks, tasksController.getOverdue);
+ 
+ // التكليفات العامة - مطابقة بلازور GeneralTasks
+ router.get('/general', tasksController.getGeneral);
+@@ -37,15 +45,15 @@ router.post('/general', tasksController.createGeneral);
+ 
+ // جلب كل المهام
+ // GET /api/tasks?assignedTo=xxx&status=xxx&priority=xxx&startDate=xxx&endDate=xxx
+-router.get('/', tasksController.getAll);
++router.get('/', canViewTasks, tasksController.getAll);
+ 
+ // إنشاء مهمة جديدة
+ // POST /api/tasks
+-router.post('/', tasksController.create);
++router.post('/', canMutateTasks, tasksController.create);
+ 
+ // جلب مهمة بالـ ID
+ // GET /api/tasks/:id
+-router.get('/:id', tasksController.getById);
++router.get('/:id', canViewTasks, tasksController.getById);
+ 
+ // تعديل مهمة
+ // PUT /api/tasks/:id
+@@ -53,11 +61,11 @@ router.put('/:id', tasksController.update);
+ 
+ // تحديث حالة المهمة
+ // PUT /api/tasks/:id/status
+-router.put('/:id/status', tasksController.updateStatus);
++router.put('/:id/status', canMutateTasks, tasksController.updateStatus);
+ 
+ // حذف مهمة
+ // DELETE /api/tasks/:id
+-router.delete('/:id', tasksController.remove);
++router.delete('/:id', canMutateTasks, tasksController.remove);
+ 
+ router.post('/:id/start', tasksController.startTask);
+ router.post('/:id/complete', tasksController.completeTask);
+diff --git a/shared/authorization.policy.js b/shared/authorization.policy.js
+index a10f9fb..36ddf59 100644
+--- a/shared/authorization.policy.js
++++ b/shared/authorization.policy.js
+@@ -576,12 +576,83 @@ const loans = {
+     || hasClaim(a, 'frmEmployeeLoans:Delete'),
+ };
+ 
++// ============================================================
++// Phase 0 — CRM (CRM-11): بوابات وحدات الليدات/الفرص/المهام/التفاعلات.
++// مرآة بلازور حرفيًا:
++//  - الليدات: LeadsCrmPermissions.cs:9-12 — View/Add/Edit/Delete على
++//    frm_LeadsCRM، والتحويل = Edit (CanConvert)، ولوحة الليدات بأدوار
++//    CanViewDashboard (Admin/SalesManager/SocialView/GeneralManager/
++//    SocialManager).
++//  - الفرص: شاشة CrmOpportunities.razor:1147-1150 — View/Add/Edit/Delete
++//    على frmNewInteraction (والشاشة نفسها في خريطة الشاشات/القائمة
++//    frmSalesPipeline:View — ZakiScreenMap.cs:61)، وإدارة طلبات الإغلاق
++//    والغلق المباشر بأدوار Admin/SalesManager/GeneralManager
++//    (CrmOpportunities.razor:1151-1152).
++//  - المهام: شاشة مهام المتابعة frmDailyTasks:View (ZakiScreenMap.cs:63 +
++//    SidebarNav) — لا توجد في بلازور مطالبات Add/Edit/Delete منفصلة
++//    للمهام (صفحة CrmTasks بلا بوابات كتابة؛ الاستثناء الوحيد frmTasks:Export
++//    للتصدير)، فالكتابة هنا على مطالبة الوحدة نفسها.
++//  - التفاعلات: سجل التواصلات frmInteractionsLog:View (ZakiScreenMap.cs:69)
++//    والتواصل الجديد frmNewInteraction:View/Add (ZakiScreenMap.cs:62).
++//  - رؤية الكل (تجاوز النطاق الذاتي): مديرو CRM في بلازور — Admin/
++//    GeneralManager/AccountManager (B2bCrmPermissions.CanViewAll) +
++//    SalesManager (CanViewDashboard + إدارة الإغلاق). من عداهم — ولو حمل
++//    مطالبة الوحدة — نطاقه ذاتي من جلسته (MyLeads.razor:513-521).
++// ============================================================
++const crmViewAll = (a) => roles.admin(a)
++  || roles.generalManager(a)
++  || roles.accountManager(a)
++  || roles.salesManager(a);
++
++const crm = {
++  canViewAll: crmViewAll,
++  leads: {
++    canView: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:View'),
++    canAdd: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Add'),
++    canEdit: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Edit'),
++    canConvert: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Edit'),
++    canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_LeadsCRM:Delete'),
++    canViewDashboard: (a) => roles.admin(a)
++      || roles.salesManager(a)
++      || roles.generalManager(a)
++      || isRole(a, 'SocialView')
++      || isRole(a, 'SocialManager'),
++    canViewAll: crmViewAll,
++  },
++  opportunities: {
++    canView: (a) => roles.admin(a)
++      || hasAnyClaim(a, 'frmNewInteraction:View', 'frmSalesPipeline:View'),
++    canAdd: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Add'),
++    canEdit: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Edit'),
++    canDelete: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Delete'),
++    canManageClosure: (a) => roles.admin(a)
++      || roles.salesManager(a)
++      || roles.generalManager(a),
++    canDirectClose: (a) => roles.admin(a)
++      || roles.salesManager(a)
++      || roles.generalManager(a),
++    canViewAll: crmViewAll,
++  },
++  tasks: {
++    canView: (a) => roles.admin(a) || hasClaim(a, 'frmDailyTasks:View'),
++    canMutate: (a) => roles.admin(a) || hasClaim(a, 'frmDailyTasks:View'),
++    canViewAll: crmViewAll,
++  },
++  interactions: {
++    canView: (a) => roles.admin(a)
++      || hasAnyClaim(a, 'frmInteractionsLog:View', 'frmNewInteraction:View'),
++    canCreate: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Add'),
++    canViewAll: crmViewAll,
++  },
++};
++
+ module.exports = {
+   norm,
+   isRole,
+   hasClaim,
+   hasAnyClaim,
+   roles,
++  crm,
+   generalTasks,
+   invoices,
+   payments,
+diff --git a/shared/crm-scope.js b/shared/crm-scope.js
+new file mode 100644
+index 0000000..aa35337
+--- /dev/null
++++ b/shared/crm-scope.js
+@@ -0,0 +1,90 @@
++// ════════════════════════════════════════════════════════════════════
++//  CRM-03 + CRM-11(ب) — نطاق بيانات CRM من الجلسة الموثّقة فقط.
++//  مرآة Services/CrmDataScoping.cs في بلازور (e7fe778):
++//   - GetAccessFromDate (CrmDataScoping.cs:12-18): Admin → لا قطع؛
++//     بلا Claim/قيمة → لا قطع؛ قيمة غير صالحة → لا قطع.
++//   - مصدر القيمة في بلازور: Users.CrmAccessFromDate → Claim
++//     «CrmAccessFrom» (Program.cs:424-425). في الـ API تُقرأ من سجل
++//     المستخدم عند كل مصادقة (core/auth.middleware.loadAuthenticatedUser)
++//     وتُتاح كـ auth.crmAccessFrom — فلا حاجة لادعاء JWT جديد.
++//  النطاق الذاتي: MyLeads.razor:513-521 يضبط AssignedEmployeeId على
++//  موظف المستخدم الحالي المستخرج من جلسته؛ هنا الموظف هو
++//  auth.employeeId (Users.employeeID المرتبط بالحساب) حصرًا — أي معامل
++//  نطاق يرسله العميل (employeeId/assignedTo ونحوهما) لا يوسّع النتائج
++//  عن نطاق الجلسة لمن ليس من مديري «رؤية الكل» (crm.canViewAll).
++// ════════════════════════════════════════════════════════════════════
++const policy = require('./authorization.policy');
++
++function toIntOrNull(value) {
++  if (value === undefined || value === null || value === '') return null;
++  const n = parseInt(value, 10);
++  return Number.isNaN(n) ? null : n;
++}
++
++// تاريخ بدء الاطّلاع الفعّال للجلسة (Date منتصف الليل) أو null = بلا قطع.
++function getCrmAccessFrom(auth) {
++  if (!auth) return null;
++  if (policy.roles.admin(auth)) return null; // CrmDataScoping.cs:15 — Admin معفى
++  const raw = auth.crmAccessFrom;
++  if (raw === undefined || raw === null || raw === '') return null;
++  const d = raw instanceof Date ? raw : new Date(raw);
++  if (Number.isNaN(d.getTime())) return null; // TryParse فاشل → null كما في بلازور
++  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
++}
++
++// النطاق الفعّال لقوائم الوحدة:
++//  - مدير رؤية-الكل: معامل العميل فلتر اختياري كما في قوائم بلازور العامة.
++//  - غيره: يُتجاهل معامل العميل ويُفرض موظف الجلسة؛ بلا موظف مرتبط → -1
++//    (قيمة صادقة في شروط الاستعلامات فتُصفّي كل شيء — لا صفوف؛ أما 0
++//    فتقرؤها الاستعلامات القائمة «بلا فلتر» فتوسّع النتائج خطأً).
++function resolveEmployeeScope(auth, canViewAllFn, clientEmployeeId) {
++  if (canViewAllFn(auth)) return toIntOrNull(clientEmployeeId);
++  const own = toIntOrNull(auth?.employeeId);
++  return own && own > 0 ? own : -1;
++}
++
++// دمج تاريخ «من» الذي يرسله العميل مع القطع الزمني: الأكبر يحكم
++// (بلازور يطبّق الشرطين معًا بـ AND — LeadsCrmService.cs:1046-1051 يرفع
++// DateFrom إلى القطع، وOpportunityService يضيف شرط CreatedAt مستقلًا).
++// تُرجع سلسلة YYYY-MM-DD أو null.
++function clampDateFrom(clientDateFrom, accessFrom) {
++  let result = null;
++  if (clientDateFrom) {
++    const d = new Date(clientDateFrom);
++    if (!Number.isNaN(d.getTime())) result = d;
++  }
++  if (accessFrom && (!result || accessFrom > result)) result = accessFrom;
++  if (!result) return null;
++  const pad = (n) => String(n).padStart(2, '0');
++  return `${result.getFullYear()}-${pad(result.getMonth() + 1)}-${pad(result.getDate())}`;
++}
++
++// هل سجل مفرد ظاهر لهذه الجلسة؟ (للمسارات التفصيلية والكتابة على سجل)
++//  - القطع الزمني على حقل تاريخ السجل كما في موضعه ببلازور.
++//  - النطاق الذاتي لغير مديري رؤية-الكل: السجل له أو غير مُسند بعد
++//    (غير المُسند قابل للعمل عليه — إسناده يبدأ من التفاعل/التعديل كما
++//    في MyLeads)، وسجل موظف آخر مخفي (404 عند المستدعي لا 403).
++function isRecordVisible(auth, canViewAllFn, record, { dateValue, employeeValue } = {}) {
++  if (!record) return false;
++  const accessFrom = getCrmAccessFrom(auth);
++  if (accessFrom && dateValue) {
++    const d = dateValue instanceof Date ? dateValue : new Date(dateValue);
++    if (!Number.isNaN(d.getTime()) && d < accessFrom) return false;
++  }
++  if (!canViewAllFn(auth)) {
++    const owner = toIntOrNull(employeeValue);
++    if (owner !== null && owner > 0) {
++      const own = toIntOrNull(auth?.employeeId);
++      if (!own || owner !== own) return false;
++    }
++  }
++  return true;
++}
++
++module.exports = {
++  getCrmAccessFrom,
++  resolveEmployeeScope,
++  clampDateFrom,
++  isRecordVisible,
++  toIntOrNull,
++};

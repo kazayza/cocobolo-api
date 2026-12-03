@@ -1,13 +1,17 @@
 const interactionsQueries = require('./interactions.queries');
+const policy = require('../../shared/authorization.policy');
+const crmScope = require('../../shared/crm-scope');
 const { successResponse, errorResponse } = require('../../shared/response.helper');
 
 // تسجيل تواصل جديد - مع منع إغلاق مباشر لغير المصرح
 async function create(req, res) {
   try {
     const { isNewClient, clientName, partyId, stageId } = req.body;
-    const authenticatedUsername = req.auth?.username || req.user?.Username;
+    // CRM-11(ب): الهوية والدور من الجلسة فقط — كان احتياط الجسم/الترويسة
+    // يسمح بإعلان دور مدير لتجاوز اعتماد الإغلاق.
+    const authenticatedUsername = req.auth?.username;
     const createdBy = authenticatedUsername || req.body.createdBy;
-    const actorRole = req.auth?.role || req.user?.Role || req.body.actorRole || req.headers['x-user-role'];
+    const actorRole = req.auth?.role || '';
 
     if (isNewClient && !String(clientName || '').trim()) {
       return errorResponse(res, 'اسم العميل مطلوب', 400);
@@ -39,11 +43,14 @@ async function create(req, res) {
       }
     }
 
-    const result = await interactionsQueries.createInteraction({
-      ...req.body,
-      createdBy,
-      actorRole,
-    });
+    const body = { ...req.body, createdBy, actorRole };
+    // موظف التواصل/الفرصة الجديدة: لغير مدير رؤية-الكل هو موظف الجلسة.
+    if (!policy.crm.interactions.canViewAll(req.auth) && req.auth.employeeId) {
+      body.employeeId = req.auth.employeeId;
+      body.EmployeeId = req.auth.employeeId;
+    }
+
+    const result = await interactionsQueries.createInteraction(body);
 
     return res.json({
       success: true,
@@ -60,7 +67,15 @@ async function create(req, res) {
 async function getByOpportunityId(req, res) {
   try {
     const { id } = req.params;
-    const interactions = await interactionsQueries.getInteractionsByOpportunityId(id);
+    // CRM-03 + CRM-11(ب): القطع على InteractionDate (InteractionService.cs:22-23)
+    // والنطاق الذاتي عبر موظف الفرصة — كلاهما من الجلسة.
+    const scope = {
+      accessFrom: crmScope.getCrmAccessFrom(req.auth),
+      employeeId: policy.crm.interactions.canViewAll(req.auth)
+        ? null
+        : (crmScope.toIntOrNull(req.auth.employeeId) || -1),
+    };
+    const interactions = await interactionsQueries.getInteractionsByOpportunityId(id, scope);
     return res.json(interactions);
   } catch (err) {
     console.error('خطأ في جلب سجل التفاعلات:', err);
