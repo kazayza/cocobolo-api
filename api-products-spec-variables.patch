@@ -1,0 +1,1175 @@
+diff --git a/modules/products/products-spec.test.js b/modules/products/products-spec.test.js
+new file mode 100644
+index 0000000..342d1f3
+--- /dev/null
++++ b/modules/products/products-spec.test.js
+@@ -0,0 +1,418 @@
++// اختبارات متغيرات المواصفات (Spec) — مرآة SpecService و
++// SpecVariableRules في بلازور:
++// ١) قواعد «لا يوجد» والمتغير الكتالوجي والمقاسات الأساسية الخمسة
++// ٢) أسماء الناقص ورسالة بلازور الحرفية + حارس الاكتمال
++// ٣) تطبيع الإجابات (قصّ/إلغاء OptionId عند «لا يوجد»)
++// ٤) ضد قاعدة وهمية عاملة: تشكيل الأسئلة القياسية بخياراتها
++//    واقتراحاتها، وحفظ/قراءة الإجابات بأنواعها الثلاثة مع خطوة
++//    إزالة بلازور، وصور المتغيرات ذهابًا وإيابًا
++// التشغيل: node --test modules/products/products-spec.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++const spec = require('./spec-variables');
++const { products: productPolicy } = require('../../shared/authorization.policy');
++
++// ═══════════════ ١) القواعد النقية ═══════════════
++
++test('«لا يوجد»: تُقبل بمسافات أو دونها ولا تُقبل قيمة أخرى', () => {
++  assert.equal(spec.isNone('لا يوجد'), true);
++  assert.equal(spec.isNone('لايوجد'), true);
++  assert.equal(spec.isNone('  لا  يوجد '), true);
++  assert.equal(spec.isNone('زان'), false);
++  assert.equal(spec.isNone(''), false);
++  assert.equal(spec.isNone(null), false);
++  assert.equal(spec.isNone(undefined), false);
++});
++
++const Q = {
++  color: { questionId: 1, questionNameAr: 'اللون', dataType: 'Text', listId: 10, listCode: 'COLOR', listNameAr: 'ألوان' },
++  wood: { questionId: 2, questionNameAr: 'نوع الخشب', dataType: 'Choice', listId: 11, listCode: 'WOOD', listNameAr: 'أنواع الخشب' },
++  bedSize: { questionId: 3, questionNameAr: 'تسمية المقاس', dataType: 'Choice', listId: 12, listCode: 'BEDSIZE', listNameAr: 'تسمية المقاس' },
++  length: { questionId: 4, questionNameAr: 'الطول', dataType: 'Number', listId: null, unitName: 'سم' },
++  thickness: { questionId: 5, questionNameAr: 'السمك', dataType: 'Number', listId: null, unitName: 'سم' },
++  sizeNamed: { questionId: 6, questionNameAr: 'المقاس', dataType: 'Text', listId: 13, listCode: 'SIZE', listNameAr: 'مقاسات' },
++  plainText: { questionId: 7, questionNameAr: 'ملحوظة', dataType: 'Text', listId: null },
++};
++
++test('المتغير الكتالوجي: قوائم النص/الاختيار فقط — لا مقاس ولا رقم ولا نص حر', () => {
++  assert.equal(spec.isCatalogVariable(Q.color), true);
++  assert.equal(spec.isCatalogVariable(Q.wood), true);
++  assert.equal(spec.isCatalogVariable(Q.bedSize), false); // BEDSIZE مستثنى
++  assert.equal(spec.isCatalogVariable(Q.sizeNamed), false); // اسم مقاس مستثنى
++  assert.equal(spec.isCatalogVariable(Q.length), false); // رقم
++  assert.equal(spec.isCatalogVariable(Q.plainText), false); // بلا قائمة
++});
++
++test('المقاسات الأساسية: الخمسة فقط وبنوع رقم', () => {
++  for (const name of ['الطول', 'العرض', 'الارتفاع', 'العمق', 'القطر']) {
++    assert.equal(
++      spec.isBasicDimension({ questionNameAr: name, dataType: 'Number' }),
++      true,
++      name
++    );
++  }
++  assert.equal(spec.isBasicDimension(Q.thickness), false);
++  assert.equal(spec.isBasicDimension(Q.color), false);
++  assert.equal(spec.isBasicDimension({ questionNameAr: 'الطول', dataType: 'Text' }), false);
++});
++
++test('التجميع كما في SpecFieldsEditor.GroupOf', () => {
++  assert.equal(spec.groupOf({ questionNameAr: 'طول داخلي', dataType: 'Number' }), 'المقاس الداخلي');
++  assert.equal(spec.groupOf({ questionNameAr: 'عرض خارجي', dataType: 'Number' }), 'المقاس الخارجي');
++  assert.equal(spec.groupOf(Q.thickness), 'مقاسات إضافية');
++  assert.equal(spec.groupOf(Q.length), 'المقاس الأساسي');
++  assert.equal(spec.groupOf(Q.wood), 'الاختيارات');
++});
++
++// ═══════════════ ٢) النقص والرسالة والحارس ═══════════════
++
++test('الناقص: الكتالوجي فقط، و«لا يوجد» إجابة كاملة', () => {
++  const questions = [Q.color, Q.wood, Q.bedSize, Q.length];
++  const answers = {
++    1: { questionId: 1, textValue: 'لا يوجد' },
++    4: { questionId: 4, numberValue: 200 },
++  };
++  assert.deepEqual(spec.missingNames(questions, answers), ['نوع الخشب']);
++  assert.deepEqual(
++    spec.missingNames(questions, {
++      1: { questionId: 1, textValue: 'أبيض' },
++      2: { questionId: 2, textValue: 'زان' },
++    }),
++    []
++  );
++  // إجابة برقم فقط لا تُكمل متغيرًا كتالوجيًا (النص هو الحامل في بلازور)
++  assert.deepEqual(
++    spec.missingNames(questions, { 1: { questionId: 1, numberValue: 5 } }),
++    ['اللون', 'نوع الخشب']
++  );
++});
++
++test('رسالة بلازور الحرفية بموضوع وبدونه', () => {
++  assert.equal(
++    spec.missingMessage('القطعة سرير', ['اللون', 'نوع الخشب']),
++    'القطعة سرير. نسيت إضافة متغير من المتغيرات: اللون، نوع الخشب'
++  );
++  assert.equal(
++    spec.missingMessage('', ['اللون']),
++    'نسيت إضافة متغير من المتغيرات: اللون'
++  );
++  assert.equal(
++    spec.missingMessage('متغيرات البديل', ['القماش']),
++    'متغيرات البديل. نسيت إضافة متغير من المتغيرات: القماش'
++  );
++});
++
++test('حارس الاكتمال: يرفض النقص ويقبل الاكتمال و«لا يوجد»', () => {
++  const questions = [Q.color, Q.wood];
++  const full = [
++    { questionId: 1, textValue: 'لا يوجد' },
++    { questionId: 2, textValue: 'زان', optionId: 21 },
++  ];
++  assert.equal(spec.completenessError(questions, full, 'القطعة سرير'), null);
++  assert.equal(
++    spec.completenessError(questions, [full[0]], 'القطعة سرير'),
++    'القطعة سرير. نسيت إضافة متغير من المتغيرات: نوع الخشب'
++  );
++  assert.equal(spec.completenessError([], [], 'القطعة سرير'), null);
++});
++
++// ═══════════════ ٣) التطبيع والمالك ═══════════════
++
++test('تطبيع الإجابة: قصّ النص و«لا يوجد» تلغي الاختيار', () => {
++  assert.deepEqual(
++    spec.normalizeAnswer({ questionId: 2, optionId: 21, textValue: '  زان ' }),
++    { questionId: 2, optionId: 21, numberValue: null, textValue: 'زان' }
++  );
++  assert.deepEqual(
++    spec.normalizeAnswer({ questionId: 1, optionId: 9, textValue: 'لا يوجد' }),
++    { questionId: 1, optionId: null, numberValue: null, textValue: 'لا يوجد' }
++  );
++  assert.deepEqual(
++    spec.normalizeAnswer({ questionId: 4, numberValue: '200.5' }),
++    { questionId: 4, optionId: null, numberValue: 200.5, textValue: null }
++  );
++  assert.equal(
++    spec.normalizeAnswer({ questionId: 1, textValue: '   ' }).textValue,
++    null
++  );
++  assert.equal(spec.normalizeAnswer({ questionId: 0 }), null);
++  assert.equal(spec.normalizeAnswer(null), null);
++  assert.equal(spec.answerHasValue({ optionId: null, numberValue: null, textValue: null }), false);
++  assert.equal(spec.answerHasValue({ optionId: null, numberValue: 0, textValue: null }), true);
++});
++
++test('نوع المالك: القيم الثلاث فقط', () => {
++  assert.equal(spec.sanitizeOwnerType('Component'), 'Component');
++  assert.equal(spec.sanitizeOwnerType('alternative'), 'Alternative');
++  assert.equal(spec.sanitizeOwnerType('Product'), 'Product');
++  assert.equal(spec.sanitizeOwnerType('Order'), null);
++  assert.equal(spec.sanitizeOwnerType(''), null);
++});
++
++test('سياسة حفظ المواصفات: اتحاد تعديل المنتج وإدارة البدائل', () => {
++  const as = (role, claims = []) => ({ userId: 1, username: 't', role, claims });
++  assert.equal(productPolicy.canEditSpecVariables(as('Admin')), true);
++  assert.equal(productPolicy.canEditSpecVariables(as('factory')), true);
++  assert.equal(productPolicy.canEditSpecVariables(as('Account')), true);
++  assert.equal(productPolicy.canEditSpecVariables(as('Sales')), false);
++  assert.equal(productPolicy.canEditSpecVariables(as('SalesManager')), false);
++});
++
++// ═══════════════ ٤) قاعدة وهمية عاملة ═══════════════
++
++function makeType(name) {
++  const fn = (...args) => ({ __type: name, args });
++  fn.MAX = 'MAX';
++  return fn;
++}
++
++const DB = { questions: [], options: [], answers: [], components: [], alternatives: [], images: [] };
++
++function resetDB() {
++  DB.questions = [
++    { QuestionId: 1, ProductGroupId: 0, QuestionNameAr: 'اللون', DataType: 'Text', ListId: 10, UnitName: null, IsRequired: false, SortOrder: 1, ListNameAr: 'ألوان', ListCode: 'COLOR' },
++    { QuestionId: 2, ProductGroupId: 0, QuestionNameAr: 'نوع الخشب', DataType: 'Choice', ListId: 11, UnitName: null, IsRequired: false, SortOrder: 2, ListNameAr: 'أنواع الخشب', ListCode: 'WOOD' },
++    { QuestionId: 3, ProductGroupId: 0, QuestionNameAr: 'تسمية المقاس', DataType: 'Choice', ListId: 12, UnitName: null, IsRequired: false, SortOrder: 7, ListNameAr: 'تسمية المقاس', ListCode: 'BEDSIZE' },
++    { QuestionId: 4, ProductGroupId: 0, QuestionNameAr: 'الطول', DataType: 'Number', ListId: null, UnitName: 'سم', IsRequired: false, SortOrder: 10, ListNameAr: null, ListCode: null },
++  ];
++  DB.options = [
++    { OptionId: 21, ListId: 11, OptionNameAr: 'زان', IsActive: true },
++    { OptionId: 22, ListId: 11, OptionNameAr: 'موسكي', IsActive: true },
++    { OptionId: 23, ListId: 11, OptionNameAr: 'قديم', IsActive: false },
++    { OptionId: 31, ListId: 12, OptionNameAr: 'مفرد', IsActive: true },
++    { OptionId: 32, ListId: 12, OptionNameAr: 'مزدوج', IsActive: true },
++  ];
++  DB.answers = [
++    { OwnerType: 'Component', OwnerId: 501, QuestionId: 1, OptionId: null, NumberValue: null, TextValue: 'أبيض لؤلؤي' },
++    { OwnerType: 'Component', OwnerId: 501, QuestionId: 2, OptionId: null, NumberValue: null, TextValue: 'لا يوجد' },
++    { OwnerType: 'Product', OwnerId: 9, QuestionId: 1, OptionId: null, NumberValue: null, TextValue: 'أبيض لؤلؤي' },
++  ];
++  DB.components = [
++    { ComponentID: 501, ComponentName: 'سرير', ProductID: 42, ComponentKind: 'Piece', LinkedProductId: null },
++    { ComponentID: 502, ComponentName: 'دولاب جاهز', ProductID: 42, ComponentKind: 'Product', LinkedProductId: 9 },
++  ];
++  DB.alternatives = [{ AlternativeID: 77, ProductID: 42 }];
++  DB.images = [];
++}
++
++function dispatch(text, params) {
++  const sqlText = String(text).replace(/\s+/g, ' ');
++  if (sqlText.includes("OBJECT_ID('dbo.SpecQuestions')")) {
++    return { recordset: [{ QId: 1, AId: 2, LId: 3, OId: 4 }] };
++  }
++  if (sqlText.includes("OBJECT_ID('dbo.SpecVariableImages')")) {
++    return { recordset: [{ ImgId: 9 }] };
++  }
++  if (sqlText.includes("OBJECT_ID('dbo.ProductFactoryAlternatives')")) {
++    return { recordset: [{ AltId: 5, ImgId: 6 }] };
++  }
++  if (sqlText.includes("COL_LENGTH('dbo.ProductComponents', 'ComponentKind')")) {
++    return { recordset: [{ KindLen: 20, LinkLen: 4, NoteLen: 1000 }] };
++  }
++  if (sqlText.includes('FROM SpecQuestions q')) {
++    return { recordset: DB.questions.map((r) => ({ ...r })) };
++  }
++  if (sqlText.includes('FROM SpecOptions')) {
++    return { recordset: DB.options.filter((o) => o.IsActive).map((r) => ({ ...r })) };
++  }
++  if (sqlText.includes('SELECT DISTINCT QuestionId, TextValue FROM SpecAnswers')) {
++    const seen = new Set();
++    const rows = [];
++    for (const a of DB.answers) {
++      if (a.TextValue == null || a.TextValue === '') continue;
++      const key = `${a.QuestionId}|${a.TextValue}`;
++      if (seen.has(key)) continue;
++      seen.add(key);
++      rows.push({ QuestionId: a.QuestionId, TextValue: a.TextValue });
++    }
++    return { recordset: rows };
++  }
++  if (sqlText.includes('SELECT QuestionId, OptionId, NumberValue, TextValue FROM SpecAnswers')) {
++    return {
++      recordset: DB.answers
++        .filter((a) => a.OwnerType === params.ownerType && a.OwnerId === params.ownerId)
++        .map((r) => ({ ...r })),
++    };
++  }
++  if (sqlText.includes('UPDATE SpecAnswers SET')) {
++    const existing = DB.answers.find(
++      (a) => a.OwnerType === params.ownerType && a.OwnerId === params.ownerId && a.QuestionId === params.questionId
++    );
++    if (existing) {
++      existing.OptionId = params.optionId ?? null;
++      existing.NumberValue = params.numberValue ?? null;
++      existing.TextValue = params.textValue ?? null;
++    } else {
++      DB.answers.push({
++        OwnerType: params.ownerType,
++        OwnerId: params.ownerId,
++        QuestionId: params.questionId,
++        OptionId: params.optionId ?? null,
++        NumberValue: params.numberValue ?? null,
++        TextValue: params.textValue ?? null,
++      });
++    }
++    return { recordset: [], rowsAffected: [1] };
++  }
++  if (sqlText.includes('DELETE FROM SpecAnswers')) {
++    const inList = sqlText.match(/QuestionId IN \(([\d,]+)\)/);
++    const ids = inList ? inList[1].split(',').map(Number) : [];
++    DB.answers = DB.answers.filter(
++      (a) => !(a.OwnerType === params.ownerType && a.OwnerId === params.ownerId && ids.includes(a.QuestionId))
++    );
++    return { recordset: [], rowsAffected: [1] };
++  }
++  if (sqlText.includes('FROM ProductComponents WHERE ComponentID')) {
++    const row = DB.components.find((c) => c.ComponentID === params.componentId);
++    return { recordset: row ? [{ ...row }] : [] };
++  }
++  if (sqlText.includes('FROM ProductFactoryAlternatives WHERE AlternativeID')) {
++    const row = DB.alternatives.find((a) => a.AlternativeID === params.alternativeId);
++    return { recordset: row ? [{ ...row }] : [] };
++  }
++  if (sqlText.includes('INSERT INTO SpecVariableImages')) {
++    const imageId = DB.images.length + 100;
++    DB.images.push({
++      ImageId: imageId,
++      OwnerType: params.ownerType,
++      OwnerId: params.ownerId,
++      QuestionId: params.questionId,
++      ImagePath: params.imagePath,
++    });
++    return { recordset: [{ ImageId: imageId }] };
++  }
++  if (sqlText.includes('DELETE FROM SpecVariableImages')) {
++    const before = DB.images.length;
++    DB.images = DB.images.filter(
++      (i) => !(i.ImageId === params.imageId && i.OwnerType === params.ownerType && i.OwnerId === params.ownerId)
++    );
++    return { recordset: [], rowsAffected: [before - DB.images.length] };
++  }
++  if (sqlText.includes('SELECT ImageId, QuestionId, ImagePath FROM SpecVariableImages')) {
++    return {
++      recordset: DB.images
++        .filter((i) => i.OwnerType === params.ownerType && i.OwnerId === params.ownerId)
++        .map((r) => ({ ...r })),
++    };
++  }
++  throw new Error(`استعلام غير متوقع في الاختبارات: ${sqlText.slice(0, 120)}`);
++}
++
++class FakeRequest {
++  constructor() {
++    this.params = {};
++  }
++  input(name, type, value) {
++    this.params[name] = value !== undefined ? value : type;
++    return this;
++  }
++  async query(text) {
++    return dispatch(text, this.params);
++  }
++}
++
++const fakePool = { request: () => new FakeRequest() };
++const fakeSql = {
++  Int: makeType('Int'),
++  BigInt: makeType('BigInt'),
++  NVarChar: makeType('NVarChar'),
++  VarChar: makeType('VarChar'),
++  Decimal: makeType('Decimal'),
++  Float: makeType('Float'),
++  Bit: makeType('Bit'),
++  DateTime: makeType('DateTime'),
++  MAX: 'MAX',
++};
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = {
++  id: dbPath,
++  filename: dbPath,
++  loaded: true,
++  exports: { sql: fakeSql, connectDB: async () => fakePool },
++};
++
++const queries = require('./products.queries');
++
++test('الأسئلة القياسية: خيارات نشطة فقط واقتراحات مدمجة بلا «لا يوجد»', async () => {
++  resetDB();
++  const questions = await queries.getStandardSpecQuestions();
++  assert.equal(questions.length, 4);
++  const wood = questions.find((q) => q.questionId === 2);
++  assert.deepEqual(wood.options.map((o) => o.optionNameAr), ['زان', 'موسكي']);
++  assert.equal(wood.listCode, 'WOOD');
++  const color = questions.find((q) => q.questionId === 1);
++  // اقتراح من إجابة سابقة، وبلا تكرار وبلا «لا يوجد»
++  assert.ok(color.suggestions.includes('أبيض لؤلؤي'));
++  assert.ok(!color.suggestions.includes('لا يوجد'));
++  assert.equal(color.suggestions.filter((s) => s === 'أبيض لؤلؤي').length, 1);
++  const length = questions.find((q) => q.questionId === 4);
++  assert.equal(length.unitName, 'سم');
++  assert.deepEqual(length.options, []);
++});
++
++test('حفظ وقراءة الإجابات بأنواعها الثلاثة + خطوة إزالة بلازور', async () => {
++  resetDB();
++  // إجابة خيار (OptionId + نص) ورقم على المكون 502
++  await queries.saveSpecAnswers('Component', 502, [
++    { questionId: 2, optionId: 21, numberValue: null, textValue: 'زان' },
++    { questionId: 4, optionId: null, numberValue: 190, textValue: null },
++  ]);
++  let answers = await queries.getSpecAnswers('Component', 502);
++  assert.equal(answers.length, 2);
++  assert.equal(answers.find((a) => a.questionId === 2).optionId, 21);
++  assert.equal(answers.find((a) => a.questionId === 4).numberValue, 190);
++
++  // حفظ جديد بلا سؤال الخشب: صفّه يُحذف (خطوة إزالة بلازور)، والرقم يبقى
++  await queries.saveSpecAnswers('Component', 502, [
++    { questionId: 1, optionId: null, numberValue: null, textValue: 'لا يوجد' },
++  ]);
++  answers = await queries.getSpecAnswers('Component', 502);
++  assert.equal(answers.find((a) => a.questionId === 2), undefined);
++  assert.equal(answers.find((a) => a.questionId === 1).textValue, 'لا يوجد');
++  // سؤال الرقم ليس سؤال قائمة — إجابته لا تمسّها خطوة الإزالة
++  assert.equal(answers.find((a) => a.questionId === 4).numberValue, 190);
++});
++
++test('تحديث إجابة قائمة يبدّل قيمتها دون تكرار الصف', async () => {
++  resetDB();
++  await queries.saveSpecAnswers('Component', 501, [
++    { questionId: 1, optionId: null, numberValue: null, textValue: 'أخضر' },
++    { questionId: 2, optionId: 22, numberValue: null, textValue: 'موسكي' },
++  ]);
++  const answers = await queries.getSpecAnswers('Component', 501);
++  assert.equal(answers.filter((a) => a.questionId === 1).length, 1);
++  assert.equal(answers.find((a) => a.questionId === 1).textValue, 'أخضر');
++});
++
++test('معلومات المالكين: مكون بأنواعه وبديل موجود وغائب', async () => {
++  resetDB();
++  const piece = await queries.getSpecComponentOwnerInfo(501);
++  assert.equal(piece.componentKind, 'Piece');
++  assert.equal(piece.componentName, 'سرير');
++  const linked = await queries.getSpecComponentOwnerInfo(502);
++  assert.equal(linked.componentKind, 'Product');
++  assert.equal(await queries.getSpecComponentOwnerInfo(999), null);
++  assert.equal((await queries.getSpecAlternativeOwnerInfo(77)).found, true);
++  assert.equal((await queries.getSpecAlternativeOwnerInfo(78)).found, false);
++});
++
++test('صور المتغيرات: إضافة وقراءة وحذف مقيد بالمالك', async () => {
++  resetDB();
++  const added = await queries.addSpecVariableImage('Component', 501, 2, 'uploads/variable-images/a.jpg');
++  assert.equal(added.supported, true);
++  await queries.addSpecVariableImage('Component', 501, 2, 'uploads/variable-images/b.jpg');
++  await queries.addSpecVariableImage('Alternative', 77, 2, 'uploads/variable-images/c.jpg');
++  let images = await queries.getSpecVariableImages('Component', 501);
++  assert.equal(images.length, 2);
++  assert.equal(images[0].questionId, 2);
++  // حذف بمالك خاطئ لا يمسّ الصورة
++  const wrong = await queries.deleteSpecVariableImage('Alternative', 77, added.imageId);
++  assert.equal(wrong.removed, false);
++  const right = await queries.deleteSpecVariableImage('Component', 501, added.imageId);
++  assert.equal(right.removed, true);
++  images = await queries.getSpecVariableImages('Component', 501);
++  assert.equal(images.length, 1);
++});
+diff --git a/modules/products/products.controller.js b/modules/products/products.controller.js
+index b81eef2..fbd68b8 100644
+--- a/modules/products/products.controller.js
++++ b/modules/products/products.controller.js
+@@ -3,6 +3,7 @@ const productsQueries = require('./products.queries');
+ const factoryCost = require('./factory-cost.sheet');
+ const factoryAlternatives = require('./factory-alternatives');
+ const pricingWorkflow = require('./pricing-workflow');
++const specVars = require('./spec-variables');
+ const { products: productsPolicy } = require('../../shared/authorization.policy');
+ const pricingQueries = require('../pricing/pricing.queries');
+ const notificationsQueries = require('../notifications/notifications.queries');
+@@ -1003,6 +1004,179 @@ async function saveCostSheet(req, res) {
+   }
+ }
+ 
++// ═══════════════════════════════════════════════════════════════
++// متغيرات المواصفات (Spec) — مرآة SpecService في بلازور:
++// أسئلة قياسية، وإجابات مالك (Product/Alternative/Component)،
++// وصور لكل متغير في uploads/variable-images (حتى 5MB — حد بلازور).
++// تحقق الاكتمال هنا هو حارس بلازور نفسه (ProductForm :6009 وقاعدة
++// تبويب المكونات :915): كل متغير كتالوج على كل قطعة «في الغرفة»
++// وعلى البديل قبل الحفظ، و«لا يوجد» إجابة مقبولة.
++// ═══════════════════════════════════════════════════════════════
++
++async function getSpecQuestions(req, res) {
++  try {
++    const questions = await productsQueries.getStandardSpecQuestions();
++    return res.json({ success: true, questions });
++  } catch (err) {
++    console.error('خطأ في جلب أسئلة المواصفات:', err);
++    return errorResponse(res, 'فشل تحميل أسئلة المواصفات', 500, err.message);
++  }
++}
++
++function parseSpecOwner(req) {
++  const ownerType = specVars.sanitizeOwnerType(
++    req.query?.ownerType ?? req.body?.ownerType
++  );
++  const ownerId = parseInt(req.query?.ownerId ?? req.body?.ownerId, 10);
++  return { ownerType, ownerId };
++}
++
++async function getSpecAnswers(req, res) {
++  try {
++    const { ownerType, ownerId } = parseSpecOwner(req);
++    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
++    if (!Number.isInteger(ownerId) || ownerId <= 0) {
++      return errorResponse(res, 'معرّف المالك غير صالح', 400);
++    }
++    const answers = await productsQueries.getSpecAnswers(ownerType, ownerId);
++    return res.json({ success: true, answers });
++  } catch (err) {
++    console.error('خطأ في جلب إجابات المواصفات:', err);
++    return errorResponse(res, 'فشل تحميل إجابات المواصفات', 500, err.message);
++  }
++}
++
++async function saveSpecAnswers(req, res) {
++  try {
++    const { ownerType, ownerId } = parseSpecOwner(req);
++    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
++    // نص بلازور الحرفي من SaveAnswersAsync
++    if (!Number.isInteger(ownerId) || ownerId <= 0) {
++      return errorResponse(res, 'احفظ السجل أولاً ثم سجّل المتغيرات.', 400);
++    }
++    const rawAnswers = Array.isArray(req.body?.answers) ? req.body.answers : [];
++    const answers = rawAnswers.map(specVars.normalizeAnswer).filter(Boolean);
++
++    // تحقق الاكتمال قبل أي كتابة — كما يتحقق نموذج بلازور قبل الحفظ
++    if (ownerType === specVars.OWNERS.Component) {
++      const info = await productsQueries.getSpecComponentOwnerInfo(ownerId);
++      if (!info) return notFoundResponse(res, 'المكون غير موجود');
++      if (info.componentKind === 'Piece') {
++        const questions = await productsQueries.getStandardSpecQuestions();
++        const name = String(info.componentName ?? '').trim() || 'بدون اسم';
++        const error = specVars.completenessError(questions, answers, `القطعة ${name}`);
++        if (error) return errorResponse(res, error, 400);
++      }
++    } else if (ownerType === specVars.OWNERS.Alternative) {
++      const info = await productsQueries.getSpecAlternativeOwnerInfo(ownerId);
++      if (info && !info.found) return notFoundResponse(res, 'البديل غير موجود');
++      if (info && info.found) {
++        const questions = await productsQueries.getStandardSpecQuestions();
++        const error = specVars.completenessError(questions, answers, 'متغيرات البديل');
++        if (error) return errorResponse(res, error, 400);
++      }
++    }
++
++    const result = await productsQueries.saveSpecAnswers(ownerType, ownerId, answers);
++    return res.json({
++      success: true,
++      message: result.message || 'تم حفظ المتغيرات.',
++    });
++  } catch (err) {
++    console.error('خطأ في حفظ إجابات المواصفات:', err);
++    return errorResponse(res, 'فشل حفظ المتغيرات', 500, err.message);
++  }
++}
++
++async function getSpecVariableImages(req, res) {
++  try {
++    const { ownerType, ownerId } = parseSpecOwner(req);
++    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
++    if (!Number.isInteger(ownerId) || ownerId <= 0) {
++      return errorResponse(res, 'معرّف المالك غير صالح', 400);
++    }
++    const images = await productsQueries.getSpecVariableImages(ownerType, ownerId);
++    return res.json({ success: true, images });
++  } catch (err) {
++    console.error('خطأ في جلب صور المتغيرات:', err);
++    return errorResponse(res, 'فشل تحميل صور المتغيرات', 500, err.message);
++  }
++}
++
++const SPEC_IMG_FOLDER = 'uploads/variable-images';
++const uploadSpecVariableImage = multer({
++  storage: multer.memoryStorage(),
++  limits: { fileSize: 5 * 1024 * 1024 },
++  fileFilter: (req, file, cb) => {
++    const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
++    const ext = path.extname(file.originalname || '').toLowerCase();
++    if (!allowed.includes(ext)) {
++      return cb(new Error('صيغة الصورة غير مدعومة'));
++    }
++    cb(null, true);
++  },
++}).single('image');
++
++async function addSpecVariableImage(req, res) {
++  try {
++    const ownerType = specVars.sanitizeOwnerType(req.body?.ownerType);
++    const ownerId = parseInt(req.body?.ownerId, 10);
++    const questionId = parseInt(req.body?.questionId, 10);
++    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
++    if (!Number.isInteger(ownerId) || ownerId <= 0) {
++      return errorResponse(res, 'احفظ السجل أولاً ثم سجّل المتغيرات.', 400);
++    }
++    if (!Number.isInteger(questionId) || questionId <= 0) {
++      return errorResponse(res, 'السؤال غير صالح', 400);
++    }
++    if (!req.file) return errorResponse(res, 'لم يتم إرسال صورة', 400);
++
++    fs.mkdirSync(SPEC_IMG_FOLDER, { recursive: true });
++    const ext = path.extname(req.file.originalname || '').toLowerCase() || '.jpg';
++    const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
++    const relativePath = path.posix.join(SPEC_IMG_FOLDER, fileName);
++    fs.writeFileSync(path.join(SPEC_IMG_FOLDER, fileName), req.file.buffer);
++
++    const result = await productsQueries.addSpecVariableImage(
++      ownerType, ownerId, questionId, relativePath
++    );
++    if (!result.supported) {
++      try { fs.unlinkSync(path.join(SPEC_IMG_FOLDER, fileName)); } catch (_) { /* ignore */ }
++      return errorResponse(res, 'صور المتغيرات غير مهيأة في قاعدة البيانات بعد', 400);
++    }
++    return res.json({
++      success: true,
++      message: 'تمت إضافة صورة المتغير',
++      imageId: result.imageId,
++      imagePath: relativePath,
++      questionId,
++    });
++  } catch (err) {
++    console.error('خطأ في إضافة صورة متغير:', err);
++    return errorResponse(res, 'فشل إضافة صورة المتغير', 500, err.message);
++  }
++}
++
++async function deleteSpecVariableImage(req, res) {
++  try {
++    const imageId = parseInt(req.params.imageId, 10);
++    const { ownerType, ownerId } = parseSpecOwner(req);
++    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
++    if (!Number.isInteger(ownerId) || ownerId <= 0 || !Number.isInteger(imageId)) {
++      return errorResponse(res, 'معرّفات غير صالحة', 400);
++    }
++    const result = await productsQueries.deleteSpecVariableImage(ownerType, ownerId, imageId);
++    if (!result.supported) {
++      return errorResponse(res, 'صور المتغيرات غير مهيأة في قاعدة البيانات بعد', 400);
++    }
++    if (!result.removed) return notFoundResponse(res, 'الصورة غير موجودة');
++    return res.json({ success: true, message: 'تم حذف صورة المتغير' });
++  } catch (err) {
++    console.error('خطأ في حذف صورة متغير:', err);
++    return errorResponse(res, 'فشل حذف صورة المتغير', 500, err.message);
++  }
++}
++
+ // تصدير الدوال
+ module.exports = {
+   getGroups,
+@@ -1039,6 +1213,13 @@ module.exports = {
+   uploadAlternativeImage,
+   addAlternativeImage,
+   deleteAlternativeImage,
++  getSpecQuestions,
++  getSpecAnswers,
++  saveSpecAnswers,
++  getSpecVariableImages,
++  uploadSpecVariableImage,
++  addSpecVariableImage,
++  deleteSpecVariableImage,
+   // دوال نقية تُصدَّر للاختبارات فقط
+   _test: {
+     scopeProductPricing,
+diff --git a/modules/products/products.queries.js b/modules/products/products.queries.js
+index bcd921a..ecbac7a 100644
+--- a/modules/products/products.queries.js
++++ b/modules/products/products.queries.js
+@@ -2,6 +2,7 @@ const { sql, connectDB } = require('../../core/database');
+ const factoryCost = require('./factory-cost.sheet');
+ const alternatives = require('./factory-alternatives');
+ const workflow = require('./pricing-workflow');
++const specVars = require('./spec-variables');
+ 
+ // عمود IsWebsite أُضيف لقاعدة البيانات بسكربت مستقل (بلازور
+ // Database/Add_ProductWebsite.sql) وقد لا يكون موجودًا في كل البيئات —
+@@ -1488,6 +1489,280 @@ async function executeProductPricingTransition(productId, transitionId, actor) {
+   }
+ }
+ 
++// ═══════════════════════════════════════════════════════════════
++// متغيرات المواصفات (Spec) — مرآة SpecService في بلازور:
++// الأسئلة القياسية (ProductGroupId = 0) بخيارات قوائمها واقتراحات
++// نصوصها، وإجابات أي مالك (Product/Alternative/Component) في
++// SpecAnswers، وصور كل متغير في SpecVariableImages. بلازور نفسه
++// يتحمل غياب الجداول بصمت — دفاعي بالمثل في كل دالة.
++// ═══════════════════════════════════════════════════════════════
++
++let _specTablesPromise = null;
++function hasSpecTables(pool) {
++  if (!_specTablesPromise) {
++    _specTablesPromise = pool
++      .request()
++      .query(
++        "SELECT OBJECT_ID('dbo.SpecQuestions') AS QId, OBJECT_ID('dbo.SpecAnswers') AS AId, OBJECT_ID('dbo.SpecLists') AS LId, OBJECT_ID('dbo.SpecOptions') AS OId"
++      )
++      .then((result) => {
++        const row = result.recordset[0] || {};
++        return row.QId != null && row.AId != null && row.LId != null && row.OId != null;
++      })
++      .catch(() => false);
++  }
++  return _specTablesPromise;
++}
++
++let _specImagesTablePromise = null;
++function hasSpecVariableImagesTable(pool) {
++  if (!_specImagesTablePromise) {
++    _specImagesTablePromise = pool
++      .request()
++      .query("SELECT OBJECT_ID('dbo.SpecVariableImages') AS ImgId")
++      .then((result) => (result.recordset[0]?.ImgId ?? null) != null)
++      .catch(() => false);
++  }
++  return _specImagesTablePromise;
++}
++
++// الأسئلة القياسية كما يعرضها نموذج بلازور (GetStandardQuestionsAsync
++// ← LoadQuestionsAsync): نشطة وبمجموعة 0، مرتبة، ولكل سؤال خيارات
++// قائمته النشطة واقتراحات نصوصه (قيم سابقة + أسماء خيارات القائمة،
++// دون «لا يوجد» — كما يرشّح SpecValueRows الاقتراحات)
++async function getStandardSpecQuestions() {
++  const pool = await connectDB();
++  if (!(await hasSpecTables(pool))) return [];
++
++  const questionsResult = await pool.request().query(`
++    SELECT q.QuestionId, q.ProductGroupId, q.QuestionNameAr, q.DataType,
++           q.ListId, q.UnitName, q.IsRequired, q.SortOrder,
++           l.ListNameAr, l.ListCode
++    FROM SpecQuestions q
++    LEFT JOIN SpecLists l ON l.ListId = q.ListId
++    WHERE q.ProductGroupId = 0 AND q.IsActive = 1
++    ORDER BY q.SortOrder, q.QuestionId
++  `);
++  const rows = questionsResult.recordset || [];
++  if (rows.length === 0) return [];
++
++  const listIds = [...new Set(rows.map((r) => r.ListId).filter((v) => v != null))];
++  let options = [];
++  if (listIds.length > 0) {
++    const optionsResult = await pool.request().query(`
++      SELECT OptionId, ListId, OptionNameAr, IsActive FROM SpecOptions
++      WHERE IsActive = 1 AND ListId IN (${listIds.join(',')})
++      ORDER BY SortOrder, OptionNameAr
++    `);
++    options = optionsResult.recordset || [];
++  }
++
++  // اقتراحات النصوص (GetTextSuggestionsAsync): قيم الإجابات السابقة
++  // المميزة لكل سؤال + أسماء خيارات قائمته
++  const textsResult = await pool.request().query(`
++    SELECT DISTINCT QuestionId, TextValue FROM SpecAnswers
++    WHERE TextValue IS NOT NULL AND TextValue <> ''
++  `);
++  const textsByQuestion = new Map();
++  for (const row of textsResult.recordset || []) {
++    if (!textsByQuestion.has(row.QuestionId)) textsByQuestion.set(row.QuestionId, []);
++    textsByQuestion.get(row.QuestionId).push(row.TextValue);
++  }
++
++  return rows.map((q) => {
++    const ownOptions = options
++      .filter((o) => o.ListId === q.ListId)
++      .map((o) => ({
++        optionId: o.OptionId,
++        listId: o.ListId,
++        optionNameAr: o.OptionNameAr,
++        isActive: o.IsActive === true || o.IsActive === 1,
++      }));
++    const suggestionSet = new Map();
++    for (const value of [
++      ...(textsByQuestion.get(q.QuestionId) || []),
++      ...ownOptions.map((o) => o.optionNameAr),
++    ]) {
++      const text = String(value ?? '').trim();
++      if (text === '' || specVars.isNone(text)) continue;
++      suggestionSet.set(text.toLowerCase(), text);
++    }
++    return {
++      questionId: q.QuestionId,
++      productGroupId: q.ProductGroupId,
++      questionNameAr: q.QuestionNameAr,
++      dataType: q.DataType,
++      listId: q.ListId ?? null,
++      listNameAr: q.ListNameAr ?? null,
++      listCode: q.ListCode ?? null,
++      unitName: q.UnitName ?? null,
++      isRequired: q.IsRequired === true || q.IsRequired === 1,
++      sortOrder: q.SortOrder,
++      options: ownOptions,
++      suggestions: [...suggestionSet.values()].sort((a, b) => a.localeCompare(b)),
++    };
++  });
++}
++
++// إجابات مالك (GetAnswersAsync)
++async function getSpecAnswers(ownerType, ownerId) {
++  const pool = await connectDB();
++  if (!(await hasSpecTables(pool))) return [];
++  const result = await pool
++    .request()
++    .input('ownerType', sql.NVarChar(20), ownerType)
++    .input('ownerId', sql.Int, ownerId)
++    .query(`
++      SELECT QuestionId, OptionId, NumberValue, TextValue FROM SpecAnswers
++      WHERE OwnerType = @ownerType AND OwnerId = @ownerId
++    `);
++  return (result.recordset || []).map((r) => ({
++    questionId: r.QuestionId,
++    optionId: r.OptionId ?? null,
++    numberValue: r.NumberValue == null ? null : Number(r.NumberValue),
++    textValue: r.TextValue ?? null,
++  }));
++}
++
++// حفظ إجابات مالك (SaveAnswersAsync + خطوة إزالة بلازور في
++// SaveSpecDraftsAsync): إدراج/تحديث كل إجابة مرسلة، ثم حذف إجابات
++// أسئلة القوائم التي لم تعد مرسلة. غياب الجداول = نجاح صامت كما
++// يفعل بلازور عند IsUnavailable.
++async function saveSpecAnswers(ownerType, ownerId, answers) {
++  const pool = await connectDB();
++  if (!(await hasSpecTables(pool))) return { ok: true, message: '' };
++
++  for (const answer of answers) {
++    await pool
++      .request()
++      .input('ownerType', sql.NVarChar(20), ownerType)
++      .input('ownerId', sql.Int, ownerId)
++      .input('questionId', sql.Int, answer.questionId)
++      .input('optionId', sql.Int, answer.optionId)
++      .input('numberValue', sql.Decimal(18, 2), answer.numberValue)
++      .input('textValue', sql.NVarChar(300), answer.textValue)
++      .query(`
++        UPDATE SpecAnswers SET OptionId = @optionId, NumberValue = @numberValue,
++          TextValue = @textValue
++        WHERE OwnerType = @ownerType AND OwnerId = @ownerId AND QuestionId = @questionId;
++        IF @@ROWCOUNT = 0
++          INSERT INTO SpecAnswers (OwnerType, OwnerId, QuestionId, OptionId, NumberValue, TextValue)
++          VALUES (@ownerType, @ownerId, @questionId, @optionId, @numberValue, @textValue);
++      `);
++  }
++
++  // أسئلة القوائم في المجموعة القياسية غير المرسلة تُحذف إجاباتها
++  const questions = await getStandardSpecQuestions();
++  const listQuestionIds = questions
++    .filter((q) => q.listId != null && q.dataType !== specVars.DATA_TYPES.Number)
++    .map((q) => q.questionId);
++  const sentIds = new Set(answers.map((a) => a.questionId));
++  const removedIds = listQuestionIds.filter((id) => !sentIds.has(id));
++  if (removedIds.length > 0) {
++    await pool
++      .request()
++      .input('ownerType', sql.NVarChar(20), ownerType)
++      .input('ownerId', sql.Int, ownerId)
++      .query(`
++        DELETE FROM SpecAnswers
++        WHERE OwnerType = @ownerType AND OwnerId = @ownerId
++          AND QuestionId IN (${removedIds.join(',')})
++      `);
++  }
++  return { ok: true, message: 'تم حفظ المتغيرات.' };
++}
++
++// بيانات مكون لغرض تحقق الاكتمال (نوعه واسمه واسم منتجه)
++async function getSpecComponentOwnerInfo(componentId) {
++  const pool = await connectDB();
++  const compLink = await hasComponentLinkColumns(pool);
++  const result = await pool
++    .request()
++    .input('componentId', sql.Int, componentId)
++    .query(
++      compLink
++        ? 'SELECT ComponentID, ComponentName, ProductID, ComponentKind, LinkedProductId FROM ProductComponents WHERE ComponentID = @componentId'
++        : 'SELECT ComponentID, ComponentName, ProductID FROM ProductComponents WHERE ComponentID = @componentId'
++    );
++  const row = result.recordset?.[0];
++  if (!row) return null;
++  return {
++    componentId: row.ComponentID,
++    componentName: row.ComponentName ?? '',
++    productId: row.ProductID,
++    // بلا أعمدة الربط لا نوع معروف — تُعامل القطعة كـ «قطعة في الغرفة»
++    componentKind: compLink ? row.ComponentKind ?? 'Piece' : 'Piece',
++    linkedProductId: compLink ? row.LinkedProductId ?? null : null,
++  };
++}
++
++// وجود بديل لغرض تحقق الاكتمال: { found } أو null عند غياب الجداول
++async function getSpecAlternativeOwnerInfo(alternativeId) {
++  const pool = await connectDB();
++  if (!(await hasAlternativesTables(pool))) return null;
++  const result = await pool
++    .request()
++    .input('alternativeId', sql.Int, alternativeId)
++    .query(
++      'SELECT AlternativeID, ProductID FROM ProductFactoryAlternatives WHERE AlternativeID = @alternativeId'
++    );
++  const row = result.recordset?.[0];
++  return row
++    ? { found: true, alternativeId: row.AlternativeID, productId: row.ProductID }
++    : { found: false };
++}
++
++// صور متغيرات مالك (GetVariableImagesAsync) — جدول SpecVariableImages
++async function getSpecVariableImages(ownerType, ownerId) {
++  const pool = await connectDB();
++  if (!(await hasSpecVariableImagesTable(pool))) return [];
++  const result = await pool
++    .request()
++    .input('ownerType', sql.NVarChar(20), ownerType)
++    .input('ownerId', sql.Int, ownerId)
++    .query(`
++      SELECT ImageId, QuestionId, ImagePath FROM SpecVariableImages
++      WHERE OwnerType = @ownerType AND OwnerId = @ownerId ORDER BY ImageId
++    `);
++  return (result.recordset || []).map((r) => ({
++    imageId: r.ImageId,
++    questionId: r.QuestionId,
++    path: r.ImagePath ?? '',
++  }));
++}
++
++async function addSpecVariableImage(ownerType, ownerId, questionId, imagePath) {
++  const pool = await connectDB();
++  if (!(await hasSpecVariableImagesTable(pool))) return { supported: false };
++  const result = await pool
++    .request()
++    .input('ownerType', sql.NVarChar(20), ownerType)
++    .input('ownerId', sql.Int, ownerId)
++    .input('questionId', sql.Int, questionId)
++    .input('imagePath', sql.NVarChar(500), imagePath)
++    .query(`
++      INSERT INTO SpecVariableImages (OwnerType, OwnerId, QuestionId, ImagePath)
++      OUTPUT INSERTED.ImageId
++      VALUES (@ownerType, @ownerId, @questionId, @imagePath)
++    `);
++  return { supported: true, imageId: result.recordset[0].ImageId };
++}
++
++async function deleteSpecVariableImage(ownerType, ownerId, imageId) {
++  const pool = await connectDB();
++  if (!(await hasSpecVariableImagesTable(pool))) return { supported: false, removed: false };
++  const result = await pool
++    .request()
++    .input('ownerType', sql.NVarChar(20), ownerType)
++    .input('ownerId', sql.Int, ownerId)
++    .input('imageId', sql.Int, imageId)
++    .query(`
++      DELETE FROM SpecVariableImages
++      WHERE ImageId = @imageId AND OwnerType = @ownerType AND OwnerId = @ownerId
++    `);
++  return { supported: true, removed: (result.rowsAffected?.[0] ?? 0) > 0 };
++}
++
+ // تصدير الدوال
+ module.exports = {
+   getProductPriceChangeLog,
+@@ -1521,5 +1796,15 @@ module.exports = {
+   approveProductAlternative,
+   rejectProductAlternative,
+   addAlternativeImage,
+-  deleteAlternativeImage
++  deleteAlternativeImage,
++  hasSpecTables,
++  hasSpecVariableImagesTable,
++  getStandardSpecQuestions,
++  getSpecAnswers,
++  saveSpecAnswers,
++  getSpecComponentOwnerInfo,
++  getSpecAlternativeOwnerInfo,
++  getSpecVariableImages,
++  addSpecVariableImage,
++  deleteSpecVariableImage
+ };
+\ No newline at end of file
+diff --git a/modules/products/products.routes.js b/modules/products/products.routes.js
+index a016e84..23cfcfd 100644
+--- a/modules/products/products.routes.js
++++ b/modules/products/products.routes.js
+@@ -26,6 +26,45 @@ router.get('/stats', productsController.getStats);
+ // GET /api/products/pricing-statuses
+ router.get('/pricing-statuses', productsController.getPricingStatuses);
+ 
++// ═══════════════════════════════════════════════════════════════
++// متغيرات المواصفات (Spec) — مرآة SpecService في بلازور.
++// مسارات ثابتة الاسم قبل /:id حتى لا تُبتلع كمُعرّف منتج.
++// القراءة بجلسة (بيانات نموذج)، والحفظ ببوابة تحرير المواصفات
++// (تعديل المنتج أو إدارة البدائل — فئتا محرري النموذج في بلازور).
++// ═══════════════════════════════════════════════════════════════
++const canEditSpec = requirePolicy(
++  productPolicy.canEditSpecVariables,
++  'غير مصرح لك بحفظ متغيرات المواصفات'
++);
++
++// GET /api/products/spec-questions — الأسئلة القياسية بخياراتها واقتراحاتها
++router.get('/spec-questions', productsController.getSpecQuestions);
++
++// GET /api/products/spec-answers?ownerType=Component&ownerId=123
++router.get('/spec-answers', productsController.getSpecAnswers);
++
++// PUT /api/products/spec-answers  { ownerType, ownerId, answers }
++// بحارس اكتمال بلازور للقطع والبدائل داخل المتحكم
++router.put('/spec-answers', canEditSpec, productsController.saveSpecAnswers);
++
++// GET /api/products/spec-variable-images?ownerType=Component&ownerId=123
++router.get('/spec-variable-images', productsController.getSpecVariableImages);
++
++// POST /api/products/spec-variable-images (multipart: image + ownerType/ownerId/questionId)
++router.post(
++  '/spec-variable-images',
++  canEditSpec,
++  productsController.uploadSpecVariableImage,
++  productsController.addSpecVariableImage
++);
++
++// DELETE /api/products/spec-variable-images/:imageId?ownerType=Component&ownerId=123
++router.delete(
++  '/spec-variable-images/:imageId',
++  canEditSpec,
++  productsController.deleteSpecVariableImage
++);
++
+ // جلب كل المنتجات
+ // GET /api/products?search=xxx&groupId=xxx&statusId=xxx&ownership=all|showroom|linked&priced=all|priced|unpriced
+ router.get('/', productsController.getAll);
+diff --git a/modules/products/spec-variables.js b/modules/products/spec-variables.js
+new file mode 100644
+index 0000000..190257c
+--- /dev/null
++++ b/modules/products/spec-variables.js
+@@ -0,0 +1,163 @@
++// ═══════════════════════════════════════════════════════════════
++// متغيرات المواصفات (Spec) — مرآة DTOs و SpecVariableRules في بلازور
++// (DTOS/SpecDtos.cs + Services/SpecService.cs عند e7fe778):
++// الأسئلة القياسية من SpecQuestions بمجموعة المنتج 0، والإجابات في
++// SpecAnswers بمالك (Product | Alternative | Component)، وصور كل
++// متغير في SpecVariableImages بمسار uploads/variable-images.
++// «لا يوجد» إجابة مقبولة ومخزّنة كنص في TextValue بلا OptionId —
++// تمامًا كما يكتبها SpecValueRows.WriteDraft في بلازور.
++// ═══════════════════════════════════════════════════════════════
++
++const DATA_TYPES = { Number: 'Number', Choice: 'Choice', Text: 'Text' };
++
++const OWNERS = { Product: 'Product', Alternative: 'Alternative', Component: 'Component' };
++
++const NONE_TEXT = 'لا يوجد';
++
++// SpecVariableRules.IsNone: مقارنة بعد حذف كل المسافات من الطرفين
++function compact(value) {
++  return String(value ?? '').replace(/\s+/g, '');
++}
++
++function isNone(value) {
++  if (value == null || String(value).trim() === '') return false;
++  return compact(value).toLowerCase() === 'لايوجد';
++}
++
++// أسماء كتالوجات المقاسات — ليست متغيرات كتالوج (SpecVariableRules)
++const SIZE_CATALOG_NAMES = ['مقاسات', 'المقاس', 'مقاس', 'تسميةالمقاس'];
++
++function isSizeCatalogName(name) {
++  if (!name || String(name).trim() === '') return false;
++  return SIZE_CATALOG_NAMES.includes(compact(name));
++}
++
++// متغير كتالوج: له قائمة، وليس رقمًا، وليس كتالوج مقاس ولا تسمية مقاس —
++// هذه وحدها التي يشترط بلازور إجابتها على كل قطعة/بديل قبل الحفظ
++function isCatalogVariable(question) {
++  return (
++    question.listId != null &&
++    question.dataType !== DATA_TYPES.Number &&
++    String(question.listCode ?? '').toLowerCase() !== 'bedsize' &&
++    !isSizeCatalogName(question.questionNameAr) &&
++    !isSizeCatalogName(question.listNameAr)
++  );
++}
++
++// المقاسات الأساسية الخمسة (SpecVariableRules.IsBasicDimension)
++const BASIC_DIMENSION_NAMES = ['الطول', 'العرض', 'الارتفاع', 'العمق', 'القطر'];
++
++function isBasicDimension(question) {
++  const name = String(question.questionNameAr ?? '').trim();
++  return question.dataType === DATA_TYPES.Number && BASIC_DIMENSION_NAMES.includes(name);
++}
++
++// تجميع SpecFieldsEditor.GroupOf — لتقسيم بقية الأسئلة في الواجهة
++function groupOf(question) {
++  const name = String(question.questionNameAr ?? '');
++  if (name.includes('داخلي')) return 'المقاس الداخلي';
++  if (name.includes('خارجي')) return 'المقاس الخارجي';
++  if (
++    question.dataType === DATA_TYPES.Number &&
++    ['السمك', 'ارتفاع الجلسة', 'ارتفاع الظهر'].includes(name)
++  ) {
++    return 'مقاسات إضافية';
++  }
++  if (question.dataType === DATA_TYPES.Number) return 'المقاس الأساسي';
++  return 'الاختيارات';
++}
++
++// اسم العرض لسؤال (SpecVariableRules.MissingNames)
++function questionDisplayName(question) {
++  const name = String(question.questionNameAr ?? '').trim();
++  return name !== '' ? name : String(question.listNameAr ?? '').trim() || 'متغير';
++}
++
++// أسماء المتغيرات الكتالوجية الناقصة: بلا إجابة أو نصّها فارغ.
++// «لا يوجد» نص غير فارغ — إجابة مقبولة كما في بلازور حرفيًا.
++function missingNames(questions, answersByQuestionId) {
++  const missing = [];
++  for (const question of questions || []) {
++    if (!isCatalogVariable(question)) continue;
++    const answer = answersByQuestionId?.[question.questionId];
++    if (!answer || answer.textValue == null || String(answer.textValue).trim() === '') {
++      missing.push(questionDisplayName(question));
++    }
++  }
++  return missing;
++}
++
++// SpecVariableRules.MissingMessage بنصه الحرفي
++function missingMessage(subject, names) {
++  const joined = (names || []).join('، ');
++  const core = `نسيت إضافة متغير من المتغيرات: ${joined}`;
++  return !subject || String(subject).trim() === '' ? core : `${subject}. ${core}`;
++}
++
++// تطبيع إجابة واردة (مرآة SpecService.SaveAnswersAsync + WriteDraft):
++// قصّ النص، والفراغ = null، و«لا يوجد» تلغي الـ OptionId دائمًا
++function normalizeAnswer(raw) {
++  if (!raw || typeof raw !== 'object') return null;
++  const questionId = parseInt(raw.questionId ?? raw.QuestionId, 10);
++  if (!Number.isInteger(questionId) || questionId <= 0) return null;
++  let optionId = raw.optionId ?? raw.OptionId ?? null;
++  optionId = optionId == null ? null : parseInt(optionId, 10);
++  if (!Number.isInteger(optionId)) optionId = null;
++  let numberValue = raw.numberValue ?? raw.NumberValue ?? null;
++  numberValue = numberValue == null || numberValue === '' ? null : Number(numberValue);
++  if (numberValue != null && !Number.isFinite(numberValue)) numberValue = null;
++  let textValue = raw.textValue ?? raw.TextValue ?? null;
++  textValue = textValue == null ? null : String(textValue).trim();
++  if (textValue === '') textValue = null;
++  if (isNone(textValue)) optionId = null;
++  return { questionId, optionId, numberValue, textValue };
++}
++
++function answerHasValue(answer) {
++  return (
++    answer != null &&
++    (answer.optionId != null ||
++      answer.numberValue != null ||
++      (answer.textValue != null && String(answer.textValue).trim() !== ''))
++  );
++}
++
++// تحقق اكتمال مالك (قطعة/بديل) قبل الحفظ — مرآة تحقق ProductForm
++// (:6009 للقطع و SaveAlternativeAsync للبدائل): يعيد رسالة بلازور
++// الحرفية أو null عند الاكتمال/غياب متغيرات الكتالوج أصلًا
++function completenessError(questions, answers, subject) {
++  const byId = {};
++  for (const answer of answers || []) {
++    if (answer && answer.questionId) byId[answer.questionId] = answer;
++  }
++  const missing = missingNames(questions, byId);
++  return missing.length > 0 ? missingMessage(subject, missing) : null;
++}
++
++// نوع مالك صالح — القيم الثلاث في SpecOwners بلا حساسية لحالة الأحرف
++function sanitizeOwnerType(value) {
++  const wanted = String(value ?? '').trim().toLowerCase();
++  for (const owner of Object.values(OWNERS)) {
++    if (owner.toLowerCase() === wanted) return owner;
++  }
++  return null;
++}
++
++module.exports = {
++  DATA_TYPES,
++  OWNERS,
++  NONE_TEXT,
++  compact,
++  isNone,
++  isSizeCatalogName,
++  isCatalogVariable,
++  isBasicDimension,
++  groupOf,
++  questionDisplayName,
++  missingNames,
++  missingMessage,
++  normalizeAnswer,
++  answerHasValue,
++  completenessError,
++  sanitizeOwnerType,
++};
+diff --git a/shared/authorization.policy.js b/shared/authorization.policy.js
+index 692e27e..a10f9fb 100644
+--- a/shared/authorization.policy.js
++++ b/shared/authorization.policy.js
+@@ -146,6 +146,10 @@ const products = {
+   // ومطابقة AllowedRole لكل انتقال تُفرض من بيانات الجدول نفسه.
+   canUsePricingWorkflow: (a) => roles.admin(a) || roles.accountManager(a) || roles.salesManager(a)
+     || hasClaim(a, 'frm_ProductList:Edit'),
++  // متغيرات المواصفات (Spec): الحفظ جزء من تعديل المنتج (مكونات/منتج)
++  // ومن إدارة البدائل (متغيرات البديل) — اتحاد البوابتين كما يفتح
++  // بلازور النموذج نفسه للفئتين
++  canEditSpecVariables: (a) => products.canEdit(a) || products.canManageAlternatives(a),
+ };
+ 
+ const priceList = {

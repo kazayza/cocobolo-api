@@ -26,6 +26,45 @@ router.get('/stats', productsController.getStats);
 // GET /api/products/pricing-statuses
 router.get('/pricing-statuses', productsController.getPricingStatuses);
 
+// ═══════════════════════════════════════════════════════════════
+// متغيرات المواصفات (Spec) — مرآة SpecService في بلازور.
+// مسارات ثابتة الاسم قبل /:id حتى لا تُبتلع كمُعرّف منتج.
+// القراءة بجلسة (بيانات نموذج)، والحفظ ببوابة تحرير المواصفات
+// (تعديل المنتج أو إدارة البدائل — فئتا محرري النموذج في بلازور).
+// ═══════════════════════════════════════════════════════════════
+const canEditSpec = requirePolicy(
+  productPolicy.canEditSpecVariables,
+  'غير مصرح لك بحفظ متغيرات المواصفات'
+);
+
+// GET /api/products/spec-questions — الأسئلة القياسية بخياراتها واقتراحاتها
+router.get('/spec-questions', productsController.getSpecQuestions);
+
+// GET /api/products/spec-answers?ownerType=Component&ownerId=123
+router.get('/spec-answers', productsController.getSpecAnswers);
+
+// PUT /api/products/spec-answers  { ownerType, ownerId, answers }
+// بحارس اكتمال بلازور للقطع والبدائل داخل المتحكم
+router.put('/spec-answers', canEditSpec, productsController.saveSpecAnswers);
+
+// GET /api/products/spec-variable-images?ownerType=Component&ownerId=123
+router.get('/spec-variable-images', productsController.getSpecVariableImages);
+
+// POST /api/products/spec-variable-images (multipart: image + ownerType/ownerId/questionId)
+router.post(
+  '/spec-variable-images',
+  canEditSpec,
+  productsController.uploadSpecVariableImage,
+  productsController.addSpecVariableImage
+);
+
+// DELETE /api/products/spec-variable-images/:imageId?ownerType=Component&ownerId=123
+router.delete(
+  '/spec-variable-images/:imageId',
+  canEditSpec,
+  productsController.deleteSpecVariableImage
+);
+
 // جلب كل المنتجات
 // GET /api/products?search=xxx&groupId=xxx&statusId=xxx&ownership=all|showroom|linked&priced=all|priced|unpriced
 router.get('/', productsController.getAll);

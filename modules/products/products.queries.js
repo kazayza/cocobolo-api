@@ -2,6 +2,7 @@ const { sql, connectDB } = require('../../core/database');
 const factoryCost = require('./factory-cost.sheet');
 const alternatives = require('./factory-alternatives');
 const workflow = require('./pricing-workflow');
+const specVars = require('./spec-variables');
 
 // عمود IsWebsite أُضيف لقاعدة البيانات بسكربت مستقل (بلازور
 // Database/Add_ProductWebsite.sql) وقد لا يكون موجودًا في كل البيئات —
@@ -1488,6 +1489,280 @@ async function executeProductPricingTransition(productId, transitionId, actor) {
   }
 }
 
+// ═══════════════════════════════════════════════════════════════
+// متغيرات المواصفات (Spec) — مرآة SpecService في بلازور:
+// الأسئلة القياسية (ProductGroupId = 0) بخيارات قوائمها واقتراحات
+// نصوصها، وإجابات أي مالك (Product/Alternative/Component) في
+// SpecAnswers، وصور كل متغير في SpecVariableImages. بلازور نفسه
+// يتحمل غياب الجداول بصمت — دفاعي بالمثل في كل دالة.
+// ═══════════════════════════════════════════════════════════════
+
+let _specTablesPromise = null;
+function hasSpecTables(pool) {
+  if (!_specTablesPromise) {
+    _specTablesPromise = pool
+      .request()
+      .query(
+        "SELECT OBJECT_ID('dbo.SpecQuestions') AS QId, OBJECT_ID('dbo.SpecAnswers') AS AId, OBJECT_ID('dbo.SpecLists') AS LId, OBJECT_ID('dbo.SpecOptions') AS OId"
+      )
+      .then((result) => {
+        const row = result.recordset[0] || {};
+        return row.QId != null && row.AId != null && row.LId != null && row.OId != null;
+      })
+      .catch(() => false);
+  }
+  return _specTablesPromise;
+}
+
+let _specImagesTablePromise = null;
+function hasSpecVariableImagesTable(pool) {
+  if (!_specImagesTablePromise) {
+    _specImagesTablePromise = pool
+      .request()
+      .query("SELECT OBJECT_ID('dbo.SpecVariableImages') AS ImgId")
+      .then((result) => (result.recordset[0]?.ImgId ?? null) != null)
+      .catch(() => false);
+  }
+  return _specImagesTablePromise;
+}
+
+// الأسئلة القياسية كما يعرضها نموذج بلازور (GetStandardQuestionsAsync
+// ← LoadQuestionsAsync): نشطة وبمجموعة 0، مرتبة، ولكل سؤال خيارات
+// قائمته النشطة واقتراحات نصوصه (قيم سابقة + أسماء خيارات القائمة،
+// دون «لا يوجد» — كما يرشّح SpecValueRows الاقتراحات)
+async function getStandardSpecQuestions() {
+  const pool = await connectDB();
+  if (!(await hasSpecTables(pool))) return [];
+
+  const questionsResult = await pool.request().query(`
+    SELECT q.QuestionId, q.ProductGroupId, q.QuestionNameAr, q.DataType,
+           q.ListId, q.UnitName, q.IsRequired, q.SortOrder,
+           l.ListNameAr, l.ListCode
+    FROM SpecQuestions q
+    LEFT JOIN SpecLists l ON l.ListId = q.ListId
+    WHERE q.ProductGroupId = 0 AND q.IsActive = 1
+    ORDER BY q.SortOrder, q.QuestionId
+  `);
+  const rows = questionsResult.recordset || [];
+  if (rows.length === 0) return [];
+
+  const listIds = [...new Set(rows.map((r) => r.ListId).filter((v) => v != null))];
+  let options = [];
+  if (listIds.length > 0) {
+    const optionsResult = await pool.request().query(`
+      SELECT OptionId, ListId, OptionNameAr, IsActive FROM SpecOptions
+      WHERE IsActive = 1 AND ListId IN (${listIds.join(',')})
+      ORDER BY SortOrder, OptionNameAr
+    `);
+    options = optionsResult.recordset || [];
+  }
+
+  // اقتراحات النصوص (GetTextSuggestionsAsync): قيم الإجابات السابقة
+  // المميزة لكل سؤال + أسماء خيارات قائمته
+  const textsResult = await pool.request().query(`
+    SELECT DISTINCT QuestionId, TextValue FROM SpecAnswers
+    WHERE TextValue IS NOT NULL AND TextValue <> ''
+  `);
+  const textsByQuestion = new Map();
+  for (const row of textsResult.recordset || []) {
+    if (!textsByQuestion.has(row.QuestionId)) textsByQuestion.set(row.QuestionId, []);
+    textsByQuestion.get(row.QuestionId).push(row.TextValue);
+  }
+
+  return rows.map((q) => {
+    const ownOptions = options
+      .filter((o) => o.ListId === q.ListId)
+      .map((o) => ({
+        optionId: o.OptionId,
+        listId: o.ListId,
+        optionNameAr: o.OptionNameAr,
+        isActive: o.IsActive === true || o.IsActive === 1,
+      }));
+    const suggestionSet = new Map();
+    for (const value of [
+      ...(textsByQuestion.get(q.QuestionId) || []),
+      ...ownOptions.map((o) => o.optionNameAr),
+    ]) {
+      const text = String(value ?? '').trim();
+      if (text === '' || specVars.isNone(text)) continue;
+      suggestionSet.set(text.toLowerCase(), text);
+    }
+    return {
+      questionId: q.QuestionId,
+      productGroupId: q.ProductGroupId,
+      questionNameAr: q.QuestionNameAr,
+      dataType: q.DataType,
+      listId: q.ListId ?? null,
+      listNameAr: q.ListNameAr ?? null,
+      listCode: q.ListCode ?? null,
+      unitName: q.UnitName ?? null,
+      isRequired: q.IsRequired === true || q.IsRequired === 1,
+      sortOrder: q.SortOrder,
+      options: ownOptions,
+      suggestions: [...suggestionSet.values()].sort((a, b) => a.localeCompare(b)),
+    };
+  });
+}
+
+// إجابات مالك (GetAnswersAsync)
+async function getSpecAnswers(ownerType, ownerId) {
+  const pool = await connectDB();
+  if (!(await hasSpecTables(pool))) return [];
+  const result = await pool
+    .request()
+    .input('ownerType', sql.NVarChar(20), ownerType)
+    .input('ownerId', sql.Int, ownerId)
+    .query(`
+      SELECT QuestionId, OptionId, NumberValue, TextValue FROM SpecAnswers
+      WHERE OwnerType = @ownerType AND OwnerId = @ownerId
+    `);
+  return (result.recordset || []).map((r) => ({
+    questionId: r.QuestionId,
+    optionId: r.OptionId ?? null,
+    numberValue: r.NumberValue == null ? null : Number(r.NumberValue),
+    textValue: r.TextValue ?? null,
+  }));
+}
+
+// حفظ إجابات مالك (SaveAnswersAsync + خطوة إزالة بلازور في
+// SaveSpecDraftsAsync): إدراج/تحديث كل إجابة مرسلة، ثم حذف إجابات
+// أسئلة القوائم التي لم تعد مرسلة. غياب الجداول = نجاح صامت كما
+// يفعل بلازور عند IsUnavailable.
+async function saveSpecAnswers(ownerType, ownerId, answers) {
+  const pool = await connectDB();
+  if (!(await hasSpecTables(pool))) return { ok: true, message: '' };
+
+  for (const answer of answers) {
+    await pool
+      .request()
+      .input('ownerType', sql.NVarChar(20), ownerType)
+      .input('ownerId', sql.Int, ownerId)
+      .input('questionId', sql.Int, answer.questionId)
+      .input('optionId', sql.Int, answer.optionId)
+      .input('numberValue', sql.Decimal(18, 2), answer.numberValue)
+      .input('textValue', sql.NVarChar(300), answer.textValue)
+      .query(`
+        UPDATE SpecAnswers SET OptionId = @optionId, NumberValue = @numberValue,
+          TextValue = @textValue
+        WHERE OwnerType = @ownerType AND OwnerId = @ownerId AND QuestionId = @questionId;
+        IF @@ROWCOUNT = 0
+          INSERT INTO SpecAnswers (OwnerType, OwnerId, QuestionId, OptionId, NumberValue, TextValue)
+          VALUES (@ownerType, @ownerId, @questionId, @optionId, @numberValue, @textValue);
+      `);
+  }
+
+  // أسئلة القوائم في المجموعة القياسية غير المرسلة تُحذف إجاباتها
+  const questions = await getStandardSpecQuestions();
+  const listQuestionIds = questions
+    .filter((q) => q.listId != null && q.dataType !== specVars.DATA_TYPES.Number)
+    .map((q) => q.questionId);
+  const sentIds = new Set(answers.map((a) => a.questionId));
+  const removedIds = listQuestionIds.filter((id) => !sentIds.has(id));
+  if (removedIds.length > 0) {
+    await pool
+      .request()
+      .input('ownerType', sql.NVarChar(20), ownerType)
+      .input('ownerId', sql.Int, ownerId)
+      .query(`
+        DELETE FROM SpecAnswers
+        WHERE OwnerType = @ownerType AND OwnerId = @ownerId
+          AND QuestionId IN (${removedIds.join(',')})
+      `);
+  }
+  return { ok: true, message: 'تم حفظ المتغيرات.' };
+}
+
+// بيانات مكون لغرض تحقق الاكتمال (نوعه واسمه واسم منتجه)
+async function getSpecComponentOwnerInfo(componentId) {
+  const pool = await connectDB();
+  const compLink = await hasComponentLinkColumns(pool);
+  const result = await pool
+    .request()
+    .input('componentId', sql.Int, componentId)
+    .query(
+      compLink
+        ? 'SELECT ComponentID, ComponentName, ProductID, ComponentKind, LinkedProductId FROM ProductComponents WHERE ComponentID = @componentId'
+        : 'SELECT ComponentID, ComponentName, ProductID FROM ProductComponents WHERE ComponentID = @componentId'
+    );
+  const row = result.recordset?.[0];
+  if (!row) return null;
+  return {
+    componentId: row.ComponentID,
+    componentName: row.ComponentName ?? '',
+    productId: row.ProductID,
+    // بلا أعمدة الربط لا نوع معروف — تُعامل القطعة كـ «قطعة في الغرفة»
+    componentKind: compLink ? row.ComponentKind ?? 'Piece' : 'Piece',
+    linkedProductId: compLink ? row.LinkedProductId ?? null : null,
+  };
+}
+
+// وجود بديل لغرض تحقق الاكتمال: { found } أو null عند غياب الجداول
+async function getSpecAlternativeOwnerInfo(alternativeId) {
+  const pool = await connectDB();
+  if (!(await hasAlternativesTables(pool))) return null;
+  const result = await pool
+    .request()
+    .input('alternativeId', sql.Int, alternativeId)
+    .query(
+      'SELECT AlternativeID, ProductID FROM ProductFactoryAlternatives WHERE AlternativeID = @alternativeId'
+    );
+  const row = result.recordset?.[0];
+  return row
+    ? { found: true, alternativeId: row.AlternativeID, productId: row.ProductID }
+    : { found: false };
+}
+
+// صور متغيرات مالك (GetVariableImagesAsync) — جدول SpecVariableImages
+async function getSpecVariableImages(ownerType, ownerId) {
+  const pool = await connectDB();
+  if (!(await hasSpecVariableImagesTable(pool))) return [];
+  const result = await pool
+    .request()
+    .input('ownerType', sql.NVarChar(20), ownerType)
+    .input('ownerId', sql.Int, ownerId)
+    .query(`
+      SELECT ImageId, QuestionId, ImagePath FROM SpecVariableImages
+      WHERE OwnerType = @ownerType AND OwnerId = @ownerId ORDER BY ImageId
+    `);
+  return (result.recordset || []).map((r) => ({
+    imageId: r.ImageId,
+    questionId: r.QuestionId,
+    path: r.ImagePath ?? '',
+  }));
+}
+
+async function addSpecVariableImage(ownerType, ownerId, questionId, imagePath) {
+  const pool = await connectDB();
+  if (!(await hasSpecVariableImagesTable(pool))) return { supported: false };
+  const result = await pool
+    .request()
+    .input('ownerType', sql.NVarChar(20), ownerType)
+    .input('ownerId', sql.Int, ownerId)
+    .input('questionId', sql.Int, questionId)
+    .input('imagePath', sql.NVarChar(500), imagePath)
+    .query(`
+      INSERT INTO SpecVariableImages (OwnerType, OwnerId, QuestionId, ImagePath)
+      OUTPUT INSERTED.ImageId
+      VALUES (@ownerType, @ownerId, @questionId, @imagePath)
+    `);
+  return { supported: true, imageId: result.recordset[0].ImageId };
+}
+
+async function deleteSpecVariableImage(ownerType, ownerId, imageId) {
+  const pool = await connectDB();
+  if (!(await hasSpecVariableImagesTable(pool))) return { supported: false, removed: false };
+  const result = await pool
+    .request()
+    .input('ownerType', sql.NVarChar(20), ownerType)
+    .input('ownerId', sql.Int, ownerId)
+    .input('imageId', sql.Int, imageId)
+    .query(`
+      DELETE FROM SpecVariableImages
+      WHERE ImageId = @imageId AND OwnerType = @ownerType AND OwnerId = @ownerId
+    `);
+  return { supported: true, removed: (result.rowsAffected?.[0] ?? 0) > 0 };
+}
+
 // تصدير الدوال
 module.exports = {
   getProductPriceChangeLog,
@@ -1521,5 +1796,15 @@ module.exports = {
   approveProductAlternative,
   rejectProductAlternative,
   addAlternativeImage,
-  deleteAlternativeImage
+  deleteAlternativeImage,
+  hasSpecTables,
+  hasSpecVariableImagesTable,
+  getStandardSpecQuestions,
+  getSpecAnswers,
+  saveSpecAnswers,
+  getSpecComponentOwnerInfo,
+  getSpecAlternativeOwnerInfo,
+  getSpecVariableImages,
+  addSpecVariableImage,
+  deleteSpecVariableImage
 };

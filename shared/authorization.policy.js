@@ -146,6 +146,10 @@ const products = {
   // ومطابقة AllowedRole لكل انتقال تُفرض من بيانات الجدول نفسه.
   canUsePricingWorkflow: (a) => roles.admin(a) || roles.accountManager(a) || roles.salesManager(a)
     || hasClaim(a, 'frm_ProductList:Edit'),
+  // متغيرات المواصفات (Spec): الحفظ جزء من تعديل المنتج (مكونات/منتج)
+  // ومن إدارة البدائل (متغيرات البديل) — اتحاد البوابتين كما يفتح
+  // بلازور النموذج نفسه للفئتين
+  canEditSpecVariables: (a) => products.canEdit(a) || products.canManageAlternatives(a),
 };
 
 const priceList = {

@@ -3,6 +3,7 @@ const productsQueries = require('./products.queries');
 const factoryCost = require('./factory-cost.sheet');
 const factoryAlternatives = require('./factory-alternatives');
 const pricingWorkflow = require('./pricing-workflow');
+const specVars = require('./spec-variables');
 const { products: productsPolicy } = require('../../shared/authorization.policy');
 const pricingQueries = require('../pricing/pricing.queries');
 const notificationsQueries = require('../notifications/notifications.queries');
@@ -1003,6 +1004,179 @@ async function saveCostSheet(req, res) {
   }
 }
 
+// ═══════════════════════════════════════════════════════════════
+// متغيرات المواصفات (Spec) — مرآة SpecService في بلازور:
+// أسئلة قياسية، وإجابات مالك (Product/Alternative/Component)،
+// وصور لكل متغير في uploads/variable-images (حتى 5MB — حد بلازور).
+// تحقق الاكتمال هنا هو حارس بلازور نفسه (ProductForm :6009 وقاعدة
+// تبويب المكونات :915): كل متغير كتالوج على كل قطعة «في الغرفة»
+// وعلى البديل قبل الحفظ، و«لا يوجد» إجابة مقبولة.
+// ═══════════════════════════════════════════════════════════════
+
+async function getSpecQuestions(req, res) {
+  try {
+    const questions = await productsQueries.getStandardSpecQuestions();
+    return res.json({ success: true, questions });
+  } catch (err) {
+    console.error('خطأ في جلب أسئلة المواصفات:', err);
+    return errorResponse(res, 'فشل تحميل أسئلة المواصفات', 500, err.message);
+  }
+}
+
+function parseSpecOwner(req) {
+  const ownerType = specVars.sanitizeOwnerType(
+    req.query?.ownerType ?? req.body?.ownerType
+  );
+  const ownerId = parseInt(req.query?.ownerId ?? req.body?.ownerId, 10);
+  return { ownerType, ownerId };
+}
+
+async function getSpecAnswers(req, res) {
+  try {
+    const { ownerType, ownerId } = parseSpecOwner(req);
+    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
+    if (!Number.isInteger(ownerId) || ownerId <= 0) {
+      return errorResponse(res, 'معرّف المالك غير صالح', 400);
+    }
+    const answers = await productsQueries.getSpecAnswers(ownerType, ownerId);
+    return res.json({ success: true, answers });
+  } catch (err) {
+    console.error('خطأ في جلب إجابات المواصفات:', err);
+    return errorResponse(res, 'فشل تحميل إجابات المواصفات', 500, err.message);
+  }
+}
+
+async function saveSpecAnswers(req, res) {
+  try {
+    const { ownerType, ownerId } = parseSpecOwner(req);
+    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
+    // نص بلازور الحرفي من SaveAnswersAsync
+    if (!Number.isInteger(ownerId) || ownerId <= 0) {
+      return errorResponse(res, 'احفظ السجل أولاً ثم سجّل المتغيرات.', 400);
+    }
+    const rawAnswers = Array.isArray(req.body?.answers) ? req.body.answers : [];
+    const answers = rawAnswers.map(specVars.normalizeAnswer).filter(Boolean);
+
+    // تحقق الاكتمال قبل أي كتابة — كما يتحقق نموذج بلازور قبل الحفظ
+    if (ownerType === specVars.OWNERS.Component) {
+      const info = await productsQueries.getSpecComponentOwnerInfo(ownerId);
+      if (!info) return notFoundResponse(res, 'المكون غير موجود');
+      if (info.componentKind === 'Piece') {
+        const questions = await productsQueries.getStandardSpecQuestions();
+        const name = String(info.componentName ?? '').trim() || 'بدون اسم';
+        const error = specVars.completenessError(questions, answers, `القطعة ${name}`);
+        if (error) return errorResponse(res, error, 400);
+      }
+    } else if (ownerType === specVars.OWNERS.Alternative) {
+      const info = await productsQueries.getSpecAlternativeOwnerInfo(ownerId);
+      if (info && !info.found) return notFoundResponse(res, 'البديل غير موجود');
+      if (info && info.found) {
+        const questions = await productsQueries.getStandardSpecQuestions();
+        const error = specVars.completenessError(questions, answers, 'متغيرات البديل');
+        if (error) return errorResponse(res, error, 400);
+      }
+    }
+
+    const result = await productsQueries.saveSpecAnswers(ownerType, ownerId, answers);
+    return res.json({
+      success: true,
+      message: result.message || 'تم حفظ المتغيرات.',
+    });
+  } catch (err) {
+    console.error('خطأ في حفظ إجابات المواصفات:', err);
+    return errorResponse(res, 'فشل حفظ المتغيرات', 500, err.message);
+  }
+}
+
+async function getSpecVariableImages(req, res) {
+  try {
+    const { ownerType, ownerId } = parseSpecOwner(req);
+    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
+    if (!Number.isInteger(ownerId) || ownerId <= 0) {
+      return errorResponse(res, 'معرّف المالك غير صالح', 400);
+    }
+    const images = await productsQueries.getSpecVariableImages(ownerType, ownerId);
+    return res.json({ success: true, images });
+  } catch (err) {
+    console.error('خطأ في جلب صور المتغيرات:', err);
+    return errorResponse(res, 'فشل تحميل صور المتغيرات', 500, err.message);
+  }
+}
+
+const SPEC_IMG_FOLDER = 'uploads/variable-images';
+const uploadSpecVariableImage = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!allowed.includes(ext)) {
+      return cb(new Error('صيغة الصورة غير مدعومة'));
+    }
+    cb(null, true);
+  },
+}).single('image');
+
+async function addSpecVariableImage(req, res) {
+  try {
+    const ownerType = specVars.sanitizeOwnerType(req.body?.ownerType);
+    const ownerId = parseInt(req.body?.ownerId, 10);
+    const questionId = parseInt(req.body?.questionId, 10);
+    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
+    if (!Number.isInteger(ownerId) || ownerId <= 0) {
+      return errorResponse(res, 'احفظ السجل أولاً ثم سجّل المتغيرات.', 400);
+    }
+    if (!Number.isInteger(questionId) || questionId <= 0) {
+      return errorResponse(res, 'السؤال غير صالح', 400);
+    }
+    if (!req.file) return errorResponse(res, 'لم يتم إرسال صورة', 400);
+
+    fs.mkdirSync(SPEC_IMG_FOLDER, { recursive: true });
+    const ext = path.extname(req.file.originalname || '').toLowerCase() || '.jpg';
+    const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const relativePath = path.posix.join(SPEC_IMG_FOLDER, fileName);
+    fs.writeFileSync(path.join(SPEC_IMG_FOLDER, fileName), req.file.buffer);
+
+    const result = await productsQueries.addSpecVariableImage(
+      ownerType, ownerId, questionId, relativePath
+    );
+    if (!result.supported) {
+      try { fs.unlinkSync(path.join(SPEC_IMG_FOLDER, fileName)); } catch (_) { /* ignore */ }
+      return errorResponse(res, 'صور المتغيرات غير مهيأة في قاعدة البيانات بعد', 400);
+    }
+    return res.json({
+      success: true,
+      message: 'تمت إضافة صورة المتغير',
+      imageId: result.imageId,
+      imagePath: relativePath,
+      questionId,
+    });
+  } catch (err) {
+    console.error('خطأ في إضافة صورة متغير:', err);
+    return errorResponse(res, 'فشل إضافة صورة المتغير', 500, err.message);
+  }
+}
+
+async function deleteSpecVariableImage(req, res) {
+  try {
+    const imageId = parseInt(req.params.imageId, 10);
+    const { ownerType, ownerId } = parseSpecOwner(req);
+    if (!ownerType) return errorResponse(res, 'نوع المالك غير صالح', 400);
+    if (!Number.isInteger(ownerId) || ownerId <= 0 || !Number.isInteger(imageId)) {
+      return errorResponse(res, 'معرّفات غير صالحة', 400);
+    }
+    const result = await productsQueries.deleteSpecVariableImage(ownerType, ownerId, imageId);
+    if (!result.supported) {
+      return errorResponse(res, 'صور المتغيرات غير مهيأة في قاعدة البيانات بعد', 400);
+    }
+    if (!result.removed) return notFoundResponse(res, 'الصورة غير موجودة');
+    return res.json({ success: true, message: 'تم حذف صورة المتغير' });
+  } catch (err) {
+    console.error('خطأ في حذف صورة متغير:', err);
+    return errorResponse(res, 'فشل حذف صورة المتغير', 500, err.message);
+  }
+}
+
 // تصدير الدوال
 module.exports = {
   getGroups,
@@ -1039,6 +1213,13 @@ module.exports = {
   uploadAlternativeImage,
   addAlternativeImage,
   deleteAlternativeImage,
+  getSpecQuestions,
+  getSpecAnswers,
+  saveSpecAnswers,
+  getSpecVariableImages,
+  uploadSpecVariableImage,
+  addSpecVariableImage,
+  deleteSpecVariableImage,
   // دوال نقية تُصدَّر للاختبارات فقط
   _test: {
     scopeProductPricing,
