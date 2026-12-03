@@ -1,0 +1,1067 @@
+diff --git a/modules/products/factory-cost.sheet.js b/modules/products/factory-cost.sheet.js
+new file mode 100644
+index 0000000..d760085
+--- /dev/null
++++ b/modules/products/factory-cost.sheet.js
+@@ -0,0 +1,250 @@
++// ===================================
++// ورقة تكلفة المصنع — مرآة حرفية لمنطق بلازور:
++//   Services/FactoryCostSheet.cs (FactoryCostMath + FactoryCostSheetStore)
++//   Services/FactoryCostCatalog.cs (أسماء البنود الافتراضية)
++// التخزين: صفوف PriceHistory بـ PriceType = 'CostSheet' فقط (ورقة المنتج).
++// صفوف 'CostPart' (أوراق المكونات) ملك لبلازور وحده — لا تُقرأ هنا ولا تُمسّ
++// عند الحفظ، لأن الموبايل لا يحرّر أوراق المكونات؛ بلازور يعيد كتابة النوعين
++// معًا لأنه يحملهما معًا في الذاكرة، أما هنا فحذف CostPart سيُفقد بيانات
++// لا يملك الموبايل نسختها. رقم الدفعة (Batch) يُحسب فوق النوعين معًا كما
++// يفعل بلازور حتى لا تتصادم الدفعات بين الكاتبين.
++// ===================================
++
++const PRICE_TYPE = 'CostSheet';
++const PART_PRICE_TYPE = 'CostPart';
++const SEP = '¦'; // U+00A6 — نفس فاصل بلازور
++
++const TIERS = ['CClass', 'Premium', 'Elite'];
++
++// أعمدة سعر التكلفة في جدول Products لكل باقة (بلازور ProductForm:
++// CClassCost→PurchasePriceCClass، PremiumCost→PurchasePrice،
++// EliteCost→PurchasePriceElite)
++const TIER_COST_COLUMN = {
++  CClass: 'PurchasePriceCClass',
++  Premium: 'PurchasePrice',
++  Elite: 'PurchasePriceElite',
++};
++
++const INDIRECT_RATE = 0.15;
++const PROFIT_RATE = 0.05;
++const DEVIATION_RATE = 0.02;
++
++const DEFAULT_ITEM_NAMES = ['قماش', 'دهان', 'نجارة', 'إسفنج', 'خشب', 'إكسسوار'];
++
++// تقريب منزلتين بعيدًا عن الصفر — مرآة Math.Round(v, 2, AwayFromZero).
++// الكسور هنا موجبة عمليًا (المبالغ تُصفّى من السالب قبل الحساب)، ودفعة
++// الإبسيلون تعالج تمثيل الفاصلة العائمة (2.675*100 = 267.49999...).
++function round2(value) {
++  const n = Number(value) || 0;
++  const r = Math.round(Math.abs(n) * 100 + 1e-9) / 100;
++  return n < 0 ? -r : r;
++}
++
++// مرآة FactoryCostMath.NonNegative
++function nonNegative(value) {
++  const n = Number(value);
++  if (!Number.isFinite(n)) return 0;
++  return n < 0 ? 0 : n;
++}
++
++function emptySheet(tier) {
++  return {
++    tier,
++    packaging: 0,
++    internalTransport: 0,
++    delivery: 0,
++    lines: [],
++    loadedWithData: false,
++  };
++}
++
++function emptySheets() {
++  return {
++    CClass: emptySheet('CClass'),
++    Premium: emptySheet('Premium'),
++    Elite: emptySheet('Elite'),
++  };
++}
++
++// مرآة FactoryCostTierSheet.HasAmounts
++function sheetHasAmounts(sheet) {
++  if (!sheet) return false;
++  return (
++    nonNegative(sheet.packaging) !== 0 ||
++    nonNegative(sheet.internalTransport) !== 0 ||
++    nonNegative(sheet.delivery) !== 0 ||
++    (sheet.lines || []).some((line) => nonNegative(line.amount) !== 0)
++  );
++}
++
++// مرآة FactoryCostMath: Direct/Base/Indirect/Profit/Deviation/Total
++function computeTotals(sheet) {
++  const lines = sheet?.lines || [];
++  const direct = round2(
++    lines.reduce((sum, line) => sum + nonNegative(line.amount), 0)
++  );
++  const base = round2(
++    direct + nonNegative(sheet?.packaging) + nonNegative(sheet?.internalTransport)
++  );
++  const indirect = round2(base * INDIRECT_RATE);
++  const profit = round2((base + indirect) * PROFIT_RATE);
++  const deviation = round2(base * DEVIATION_RATE);
++  const total = round2(
++    base + indirect + profit + deviation + nonNegative(sheet?.delivery)
++  );
++  return { direct, base, indirect, profit, deviation, total };
++}
++
++// مرآة FactoryCostSheetStore.Read: أحدث دفعة فقط (أعلى OldPrice) من صفوف
++// 'CostSheet'، وتفكيك ChangeReason بالفاصل ¦:
++// [tier, kind, sort, name, statement, notes]
++function parseSheets(rows) {
++  const sheets = emptySheets();
++  const list = (rows || []).filter((row) => row && row.PriceType === PRICE_TYPE);
++  if (list.length === 0) return { sheets, batch: 0 };
++
++  const batch = Math.max(...list.map((row) => Number(row.OldPrice) || 0));
++  for (const row of list) {
++    if ((Number(row.OldPrice) || 0) !== batch) continue;
++    const parts = String(row.ChangeReason || '').split(SEP);
++    if (parts.length < 2) continue;
++    const tier = parts[0];
++    const kind = parts[1];
++    if (!TIERS.includes(tier)) continue;
++    const sheet = sheets[tier];
++    const amount = nonNegative(row.NewPrice);
++    if (kind === 'pack') sheet.packaging = amount;
++    else if (kind === 'internal') sheet.internalTransport = amount;
++    else if (kind === 'deliver') sheet.delivery = amount;
++    else if (kind === 'item') {
++      sheet.lines.push({
++        name: parts[3] || '',
++        statement: parts[4] || '',
++        notes: parts[5] || '',
++        amount,
++      });
++    } else {
++      continue;
++    }
++    sheet.loadedWithData = true;
++  }
++  return { sheets, batch };
++}
++
++// مرآة FactoryCostSheetStore.Clip: استبدال الفاصل بمسافة + قصّ + تقليم
++function clip(value, max) {
++  const text = String(value ?? '').replaceAll(SEP, ' ').trim();
++  return text.length <= max ? text : text.slice(0, max);
++}
++
++// مرآة FactoryCostSheetStore.BuildRows (ورقة المنتج فقط — بلا أجزاء مكونات)
++function buildRows(productId, user, customerId, sheets, batch, now = new Date()) {
++  const rows = [];
++  const changedBy = String(user || '').trim() ? String(user) : 'System';
++
++  function add(tier, kind, sort, name, statement, notes, amount) {
++    let reason = [
++      tier,
++      kind,
++      String(sort),
++      clip(name, 40),
++      clip(statement, 50),
++      clip(notes, 50),
++    ].join(SEP);
++    if (reason.length > 255) reason = reason.slice(0, 255);
++    rows.push({
++      productId,
++      priceType: PRICE_TYPE,
++      oldPrice: batch,
++      newPrice: round2(nonNegative(amount)),
++      changedBy,
++      changedAt: now,
++      changeReason: reason,
++      customerId: customerId ?? null,
++    });
++  }
++
++  for (const tier of TIERS) {
++    const sheet = sheets?.[tier];
++    if (!sheet) continue;
++    add(tier, 'pack', 0, '', '', '', sheet.packaging);
++    add(tier, 'internal', 0, '', '', '', sheet.internalTransport);
++    add(tier, 'deliver', 0, '', '', '', sheet.delivery);
++    let sort = 1;
++    for (const line of sheet.lines || []) {
++      const name = String(line?.name ?? '');
++      const statement = String(line?.statement ?? '');
++      const notes = String(line?.notes ?? '');
++      const amount = Number(line?.amount) || 0;
++      if (
++        name.trim() === '' &&
++        statement.trim() === '' &&
++        notes.trim() === '' &&
++        amount === 0
++      ) {
++        continue;
++      }
++      add(tier, 'item', sort++, name, statement, notes, amount);
++    }
++  }
++  return rows;
++}
++
++// تطبيع ورقة واردة من العميل إلى الشكل الداخلي الآمن
++function sanitizeSheet(raw, tier) {
++  const sheet = emptySheet(tier);
++  if (!raw || typeof raw !== 'object') return sheet;
++  sheet.packaging = nonNegative(raw.packaging);
++  sheet.internalTransport = nonNegative(raw.internalTransport);
++  sheet.delivery = nonNegative(raw.delivery);
++  const rawLines = Array.isArray(raw.lines) ? raw.lines.slice(0, 200) : [];
++  sheet.lines = rawLines.map((line) => ({
++    name: String(line?.name ?? ''),
++    statement: String(line?.statement ?? ''),
++    notes: String(line?.notes ?? ''),
++    amount: nonNegative(line?.amount),
++  }));
++  return sheet;
++}
++
++function sanitizeSheets(raw) {
++  const sheets = emptySheets();
++  for (const tier of TIERS) {
++    sheets[tier] = sanitizeSheet(raw?.[tier], tier);
++  }
++  return sheets;
++}
++
++// شكل الاستجابة للعميل: الورقة + إجمالياتها المحسوبة بنفس صيغة بلازور
++function sheetToResponse(sheet) {
++  return {
++    packaging: nonNegative(sheet.packaging),
++    internalTransport: nonNegative(sheet.internalTransport),
++    delivery: nonNegative(sheet.delivery),
++    lines: (sheet.lines || []).map((line) => ({
++      name: String(line.name ?? ''),
++      statement: String(line.statement ?? ''),
++      notes: String(line.notes ?? ''),
++      amount: nonNegative(line.amount),
++    })),
++    totals: computeTotals(sheet),
++  };
++}
++
++module.exports = {
++  PRICE_TYPE,
++  PART_PRICE_TYPE,
++  SEP,
++  TIERS,
++  TIER_COST_COLUMN,
++  DEFAULT_ITEM_NAMES,
++  round2,
++  nonNegative,
++  emptySheets,
++  sheetHasAmounts,
++  computeTotals,
++  parseSheets,
++  buildRows,
++  sanitizeSheets,
++  sheetToResponse,
++};
+diff --git a/modules/products/products-pricing.test.js b/modules/products/products-pricing.test.js
+new file mode 100644
+index 0000000..faecc8d
+--- /dev/null
++++ b/modules/products/products-pricing.test.js
+@@ -0,0 +1,229 @@
++// اختبارات جولة إصلاح المنتجات — بلا قاعدة بيانات حية:
++// ١) حساب ورقة تكلفة المصنع وترميزها (مرآة FactoryCostMath/Store في بلازور)
++// ٢) نطاق رؤية الأسعار بالدور (scopeProductPricing) بعد إدخال المحاسب
++// ٣) ترشيح حقول كتابة الأسعار بالدور (filterProductWriteByRole)
++// ٤) سياسات ورقة التكلفة في authorization.policy
++// التشغيل: node --test modules/products/products-pricing.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++// ── تعطيل قاعدة البيانات وفايربيز قبل تحميل المتحكم ──────────────
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = {
++  id: dbPath,
++  filename: dbPath,
++  loaded: true,
++  exports: {
++    sql: {},
++    connectDB: async () => {
++      throw new Error('قاعدة البيانات معطلة في الاختبارات');
++    },
++  },
++};
++const firebasePath = require.resolve('../../core/firebase');
++require.cache[firebasePath] = {
++  id: firebasePath,
++  filename: firebasePath,
++  loaded: true,
++  exports: { sendPushNotification: async () => {}, isFirebaseReady: () => false },
++};
++
++const factoryCost = require('./factory-cost.sheet');
++const { _test } = require('./products.controller');
++const { products: productPolicy } = require('../../shared/authorization.policy');
++
++// ═══════════════ ١) حساب الورقة ═══════════════
++
++test('حساب الورقة: مثال محسوب يدويًا بمراحل بلازور الخمس', () => {
++  const sheet = {
++    tier: 'Premium',
++    packaging: 10,
++    internalTransport: 5,
++    delivery: 20,
++    lines: [
++      { name: 'قماش', statement: '', notes: '', amount: 100 },
++      { name: 'نجارة', statement: '', notes: '', amount: 50 },
++    ],
++  };
++  const totals = factoryCost.computeTotals(sheet);
++  assert.equal(totals.direct, 150); // 100 + 50
++  assert.equal(totals.base, 165); // 150 + 10 + 5 (التوصيل خارج الأساس)
++  assert.equal(totals.indirect, 24.75); // 165 × 15%
++  assert.equal(totals.profit, 9.49); // (165 + 24.75) × 5% = 9.4875 → 9.49
++  assert.equal(totals.deviation, 3.3); // 165 × 2%
++  assert.equal(totals.total, 222.54); // 165 + 24.75 + 9.49 + 3.3 + 20
++});
++
++test('حساب الورقة: السالب يُصفّى والتقريب بعيدًا عن الصفر', () => {
++  const sheet = {
++    tier: 'CClass',
++    packaging: -10,
++    internalTransport: 0,
++    delivery: -5,
++    lines: [{ name: 'خشب', statement: '', notes: '', amount: 2.675 }],
++  };
++  const totals = factoryCost.computeTotals(sheet);
++  assert.equal(totals.direct, 2.68); // 2.675 → 2.68 AwayFromZero
++  assert.equal(totals.base, 2.68); // التغليف السالب صار صفرًا
++  assert.equal(totals.total, factoryCost.round2(2.68 + 0.4 + 0.15 + 0.05));
++});
++
++test('الترميز: بناء الصفوف ثم قراءتها يعيد الورقة نفسها', () => {
++  const sheets = factoryCost.emptySheets();
++  sheets.CClass.lines = [
++    { name: 'قماش', statement: 'قطن', notes: 'ملاحظة', amount: 300 },
++    { name: 'دهان', statement: '', notes: '', amount: 120.5 },
++  ];
++  sheets.CClass.packaging = 25;
++  sheets.Elite.delivery = 75;
++
++  const rows = factoryCost.buildRows(42, 'tester', 7, sheets, 3);
++  // كل صفوفنا من نوع ورقة المنتج وتحمل الدفعة نفسها والعميل نفسه
++  assert.ok(rows.every((r) => r.priceType === 'CostSheet'));
++  assert.ok(rows.every((r) => r.oldPrice === 3));
++  assert.ok(rows.every((r) => r.customerId === 7));
++
++  const parsed = factoryCost.parseSheets(
++    rows.map((r) => ({
++      PriceType: r.priceType,
++      OldPrice: r.oldPrice,
++      NewPrice: r.newPrice,
++      ChangeReason: r.changeReason,
++    }))
++  );
++  assert.equal(parsed.batch, 3);
++  assert.equal(parsed.sheets.CClass.packaging, 25);
++  assert.equal(parsed.sheets.CClass.lines.length, 2);
++  assert.equal(parsed.sheets.CClass.lines[0].name, 'قماش');
++  assert.equal(parsed.sheets.CClass.lines[0].statement, 'قطن');
++  assert.equal(parsed.sheets.CClass.lines[1].amount, 120.5);
++  assert.equal(parsed.sheets.Elite.delivery, 75);
++  assert.equal(parsed.sheets.Premium.loadedWithData, true); // صفوف التغليف تُكتب دائمًا
++});
++
++test('الترميز: القراءة تأخذ أحدث دفعة فقط وتتجاهل الأقدم', () => {
++  const mk = (batch, amount) => ({
++    PriceType: 'CostSheet',
++    OldPrice: batch,
++    NewPrice: amount,
++    ChangeReason: ['CClass', 'pack', '0', '', '', ''].join(factoryCost.SEP),
++  });
++  const { sheets, batch } = factoryCost.parseSheets([mk(1, 999), mk(2, 40)]);
++  assert.equal(batch, 2);
++  assert.equal(sheets.CClass.packaging, 40);
++});
++
++test('الترميز: الأسطر الفارغة تمامًا لا تُكتب، والفاصل داخل النص يُستبدل', () => {
++  const sheets = factoryCost.emptySheets();
++  sheets.Premium.lines = [
++    { name: '', statement: '', notes: '', amount: 0 },
++    { name: `بند${factoryCost.SEP}ملتصق`, statement: '', notes: '', amount: 10 },
++    { name: 'اسم طويل '.repeat(10), statement: '', notes: '', amount: 0 },
++  ];
++  const rows = factoryCost.buildRows(1, 'u', null, sheets, 1);
++  const itemRows = rows.filter((r) =>
++    r.changeReason.split(factoryCost.SEP)[1] === 'item' &&
++    r.changeReason.startsWith('Premium')
++  );
++  assert.equal(itemRows.length, 2); // الفارغ سقط
++  const first = itemRows[0].changeReason.split(factoryCost.SEP);
++  assert.equal(first[3], 'بند ملتصق'); // الفاصل صار مسافة
++  const second = itemRows[1].changeReason.split(factoryCost.SEP);
++  assert.equal(second[3].length, 40); // الاسم يُقصّ عند 40 حرفًا كبلازور
++});
++
++// ═══════════════ ٢) نطاق رؤية الأسعار ═══════════════
++
++const fullProduct = {
++  ProductID: 5,
++  ProductName: 'كنبة',
++  PurchasePrice: 100,
++  PurchasePriceCClass: 90,
++  PurchasePriceElite: 110,
++  SuggestedSalePrice: 160,
++  SuggestedSalePriceCClass: 140,
++  SuggestedSalePriceElite: 180,
++};
++
++test('الرؤية: المحاسب يرى التكلفة والبيع كاملين — قاعدة بلازور حرفيًا', () => {
++  for (const role of ['Account', 'Accountant', 'Admin', 'AccountManager']) {
++    const scoped = _test.scopeProductPricing(fullProduct, { role });
++    assert.equal(scoped.PurchasePrice, 100, role);
++    assert.equal(scoped.PurchasePriceCClass, 90, role);
++    assert.equal(scoped.SuggestedSalePrice, 160, role);
++    assert.equal(scoped.SuggestedSalePriceElite, 180, role);
++  }
++});
++
++test('الرؤية: المصنع يرى التكلفة فقط ولا يرى البيع أبدًا', () => {
++  const scoped = _test.scopeProductPricing(fullProduct, { role: 'factory' });
++  assert.equal(scoped.PurchasePrice, 100);
++  assert.equal(scoped.SuggestedSalePrice, undefined);
++  assert.equal(scoped.SuggestedSalePriceCClass, undefined);
++  assert.equal(scoped.SuggestedSalePriceElite, undefined);
++});
++
++test('الرؤية: المبيعات ترى البيع فقط وتُحذف منها التكلفة', () => {
++  for (const role of ['Sales', 'SalesManager']) {
++    const scoped = _test.scopeProductPricing(fullProduct, { role });
++    assert.equal(scoped.PurchasePrice, undefined, role);
++    assert.equal(scoped.PurchasePriceElite, undefined, role);
++    assert.equal(scoped.SuggestedSalePrice, 160, role);
++  }
++});
++
++// ═══════════════ ٣) ترشيح حقول الكتابة ═══════════════
++
++const writeBody = {
++  productName: 'كنبة',
++  purchasePrice: 100,
++  purchasePriceCClass: 90,
++  purchasePriceElite: 110,
++  suggestedSalePrice: 160,
++  suggestedSalePriceCClass: 140,
++  suggestedSalePriceElite: 180,
++};
++
++test('الكتابة: المصنع لا يستطيع كتابة أسعار البيع وتُحذف من جسمه', () => {
++  const filtered = _test.filterProductWriteByRole(writeBody, { role: 'factory' });
++  assert.equal(filtered.purchasePrice, 100);
++  assert.equal(filtered.suggestedSalePrice, undefined);
++  assert.equal(filtered.suggestedSalePriceCClass, undefined);
++  assert.equal(filtered.suggestedSalePriceElite, undefined);
++  assert.equal(filtered.productName, 'كنبة');
++});
++
++test('الكتابة: المبيعات ترى البيع لكن لا تعدّله (طلب تعديل فقط) — تُحذف التكلفة والبيع معًا', () => {
++  // بلازور: CanEditSale = CanPriceAndCost فقط؛ المبيعات خارج مجموعتي التحرير
++  for (const role of ['Sales', 'SalesManager']) {
++    const filtered = _test.filterProductWriteByRole(writeBody, { role });
++    assert.equal(filtered.purchasePrice, undefined, role);
++    assert.equal(filtered.purchasePriceCClass, undefined, role);
++    assert.equal(filtered.purchasePriceElite, undefined, role);
++    assert.equal(filtered.suggestedSalePrice, undefined, role);
++    assert.equal(filtered.suggestedSalePriceCClass, undefined, role);
++    assert.equal(filtered.suggestedSalePriceElite, undefined, role);
++    assert.equal(filtered.productName, 'كنبة', role);
++  }
++});
++
++test('الكتابة: المحاسب والمدير ومدير الحسابات يكتبون الكل', () => {
++  for (const role of ['Account', 'Accountant', 'Admin', 'AccountManager']) {
++    const filtered = _test.filterProductWriteByRole(writeBody, { role });
++    assert.deepEqual(filtered, writeBody, role);
++  }
++});
++
++// ═══════════════ ٤) سياسات ورقة التكلفة ═══════════════
++
++test('السياسة: ورقة التكلفة رؤيةً وحفظًا لأدوار بلازور الأربعة فقط', () => {
++  for (const role of ['Admin', 'AccountManager', 'Account', 'factory']) {
++    assert.equal(productPolicy.canSeeCostSheet({ role }), true, role);
++    assert.equal(productPolicy.canEditCostSheet({ role }), true, role);
++  }
++  for (const role of ['Sales', 'SalesManager', 'GeneralManager', 'User']) {
++    assert.equal(productPolicy.canSeeCostSheet({ role }), false, role);
++    assert.equal(productPolicy.canEditCostSheet({ role }), false, role);
++  }
++});
+diff --git a/modules/products/products.controller.js b/modules/products/products.controller.js
+index 0192d15..45c56c6 100644
+--- a/modules/products/products.controller.js
++++ b/modules/products/products.controller.js
+@@ -1,5 +1,6 @@
+ const { sql, connectDB } = require('../../core/database');
+ const productsQueries = require('./products.queries');
++const factoryCost = require('./factory-cost.sheet');
+ const notificationsQueries = require('../notifications/notifications.queries');
+ const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
+ const multer = require('multer');
+@@ -14,7 +15,14 @@ function normalizeRole(value) {
+ function scopeProductPricing(product, auth) {
+   const scoped = { ...product };
+   const role = normalizeRole(auth?.role);
+-  const canSeeFullPricing = role === 'admin' || role === 'accountmanager';
++  // بلازور ProductForm (CanPriceAndCost): Admin | AccountManager | Account
++  // يرون التكلفة والبيع كاملين — المحاسب كان ساقطًا هنا خلافًا لبلازور
++  // وخلافًا لسياسة قائمة الأسعار في الـ API نفسه.
++  const canSeeFullPricing =
++    role === 'admin' ||
++    role === 'accountmanager' ||
++    role === 'account' ||
++    role === 'accountant';
+   const isFactory = role === 'factory';
+ 
+   if (!canSeeFullPricing && !isFactory) {
+@@ -32,6 +40,50 @@ function scopeProductPricing(product, auth) {
+   return scoped;
+ }
+ 
++// ===================================
++// ترشيح حقول كتابة الأسعار بالدور — بلازور ProductForm:
++//   CanEditCost = Admin | AccountManager | Account | factory
++//   CanEditSale = Admin | AccountManager | Account
++// الحقول غير المسموحة تُحذف من الجسم قبل الكتابة، واستعلام التعديل
++// يتجاهل الأعمدة غائبة المفتاح، فتبقى قيمها في القاعدة كما هي (في
++// بلازور الحقول المعطّلة لا تُكتب أصلًا — والمصنع خصوصًا كان يستطيع
++// نظريًا كتابة أسعار بيع عبر الـ API رغم تعطيلها في وجهه ببلازور).
++// ===================================
++const COST_WRITE_FIELDS = ['purchasePrice', 'purchasePriceCClass', 'purchasePriceElite'];
++const SALE_WRITE_FIELDS = ['suggestedSalePrice', 'suggestedSalePriceCClass', 'suggestedSalePriceElite'];
++
++function canEditCostPrices(auth) {
++  const role = normalizeRole(auth?.role);
++  return (
++    role === 'admin' ||
++    role === 'accountmanager' ||
++    role === 'account' ||
++    role === 'accountant' ||
++    role === 'factory'
++  );
++}
++
++function canEditSalePrices(auth) {
++  const role = normalizeRole(auth?.role);
++  return (
++    role === 'admin' ||
++    role === 'accountmanager' ||
++    role === 'account' ||
++    role === 'accountant'
++  );
++}
++
++function filterProductWriteByRole(body, auth) {
++  const filtered = { ...(body || {}) };
++  if (!canEditCostPrices(auth)) {
++    for (const field of COST_WRITE_FIELDS) delete filtered[field];
++  }
++  if (!canEditSalePrices(auth)) {
++    for (const field of SALE_WRITE_FIELDS) delete filtered[field];
++  }
++  return filtered;
++}
++
+ // ===================================
+ // رفع صور المنتجات (زي بلازور — ملف على القرص)
+ // ===================================
+@@ -125,7 +177,9 @@ async function create(req, res) {
+       return errorResponse(res, 'اسم المنتج مطلوب', 400);
+     }
+ 
+-    const productId = await productsQueries.createProduct(req.body);
++    const productId = await productsQueries.createProduct(
++      filterProductWriteByRole(req.body, req.auth)
++    );
+     // 👇👇👇 كود الإشعار السحري 👇👇👇
+     // إرسال إشعار للمصنع للتسعير
+     try {
+@@ -162,7 +216,10 @@ async function update(req, res) {
+       return errorResponse(res, 'اسم المنتج مطلوب', 400);
+     }
+ 
+-    await productsQueries.updateProduct(id, req.body);
++    await productsQueries.updateProduct(
++      id,
++      filterProductWriteByRole(req.body, req.auth)
++    );
+ 
+     return res.json({
+       success: true,
+@@ -409,6 +466,74 @@ async function getProductPdf(req, res) {
+ 
+ 
+ 
++// ===================================
++// ورقة تكلفة المصنع — قراءة وحفظ (الأدوار من سياسات المسارات:
++// ShowCost للقراءة وCanEditCost للحفظ، بتعريف بلازور)
++// ===================================
++async function getCostSheet(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++
++    const data = await productsQueries.getProductCostSheet(productId);
++    if (!data) return notFoundResponse(res, 'المنتج غير موجود');
++
++    const tiers = {};
++    for (const tier of factoryCost.TIERS) {
++      tiers[tier] = factoryCost.sheetToResponse(data.sheets[tier]);
++    }
++
++    return res.json({
++      success: true,
++      tiers,
++      itemNames: data.itemNames,
++    });
++  } catch (err) {
++    console.error('خطأ في جلب ورقة التكلفة:', err);
++    return errorResponse(res, 'فشل تحميل ورقة التكلفة', 500, err.message);
++  }
++}
++
++async function saveCostSheet(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++
++    const rawSheets = req.body?.sheets ?? req.body;
++    if (!rawSheets || typeof rawSheets !== 'object') {
++      return errorResponse(res, 'بيانات الورقة مطلوبة', 400);
++    }
++
++    const sheets = factoryCost.sanitizeSheets(rawSheets);
++    const user =
++      req.auth?.username || req.body?.changedBy || 'System';
++    const result = await productsQueries.saveProductCostSheet(
++      productId,
++      sheets,
++      user
++    );
++    if (!result) return notFoundResponse(res, 'المنتج غير موجود');
++
++    const totals = {};
++    for (const tier of factoryCost.TIERS) {
++      totals[tier] = result.totals[tier].total;
++    }
++
++    return res.json({
++      success: true,
++      message: 'تم حفظ ورقة التكلفة بنجاح',
++      totals,
++    });
++  } catch (err) {
++    console.error('خطأ في حفظ ورقة التكلفة:', err);
++    return errorResponse(res, 'فشل حفظ ورقة التكلفة', 500, err.message);
++  }
++}
++
+ // تصدير الدوال
+ module.exports = {
+   getGroups,
+@@ -418,6 +543,8 @@ module.exports = {
+   getById,
+   create,
+   update,
++  getCostSheet,
++  saveCostSheet,
+   uploadProductImage,
+   addImage,
+   deleteImage,
+@@ -425,5 +552,12 @@ module.exports = {
+   remove,
+   getProductPdf,
+   uploadProductPdf,
+-  uploadPdf
++  uploadPdf,
++  // دوال نقية تُصدَّر للاختبارات فقط
++  _test: {
++    scopeProductPricing,
++    filterProductWriteByRole,
++    canEditCostPrices,
++    canEditSalePrices,
++  },
+ };
+\ No newline at end of file
+diff --git a/modules/products/products.queries.js b/modules/products/products.queries.js
+index 2b84987..76647df 100644
+--- a/modules/products/products.queries.js
++++ b/modules/products/products.queries.js
+@@ -1,4 +1,22 @@
+ const { sql, connectDB } = require('../../core/database');
++const factoryCost = require('./factory-cost.sheet');
++
++// عمود IsWebsite أُضيف لقاعدة البيانات بسكربت مستقل (بلازور
++// Database/Add_ProductWebsite.sql) وقد لا يكون موجودًا في كل البيئات —
++// نتحقق مرة واحدة ونحتفظ بالنتيجة طوال عمر العملية (نفس حذر وحدة التسعير).
++let _isWebsiteColumnPromise = null;
++function hasIsWebsiteColumn(pool) {
++  if (!_isWebsiteColumnPromise) {
++    _isWebsiteColumnPromise = pool
++      .request()
++      .query(
++        "SELECT COL_LENGTH('dbo.Products', 'IsWebsite') AS ColLen"
++      )
++      .then((result) => (result.recordset[0]?.ColLen ?? null) != null)
++      .catch(() => false);
++  }
++  return _isWebsiteColumnPromise;
++}
+ 
+ // جلب مجموعات المنتجات
+ async function getProductGroups() {
+@@ -124,14 +142,28 @@ async function getAllProducts(search = '', groupId = null, statusId = null, owne
+ async function getProductById(id) {
+   const pool = await connectDB();
+ 
++  // اسم حالة التسعير + الرصيد الفعلي من المخزون (نفس تعريف قائمة
++  // المنتجات) + IsWebsite عند غياب عموده من القاعدة
++  const websiteSelect = (await hasIsWebsiteColumn(pool))
++    ? ''
++    : ', CAST(0 AS bit) AS IsWebsite';
++
+   // جلب بيانات المنتج
+   const productResult = await pool.request()
+     .input('id', sql.Int, id)
+     .query(`
+-      SELECT p.*, pg.GroupName, pa.PartyName AS CustomerName
++      SELECT p.*, pg.GroupName, pa.PartyName AS CustomerName,
++        ps.StatusName AS PricingStatusName,
++        ISNULL((
++          SELECT SUM(sl.Quantity)
++          FROM StockLevels sl
++          WHERE sl.ProductID = p.ProductID
++        ), 0) AS StockQuantity
++        ${websiteSelect}
+       FROM Products p
+       INNER JOIN ProductGroups pg ON p.ProductGroupID = pg.ProductGroupID
+       LEFT JOIN Parties pa ON p.Customer = pa.PartyID
++      LEFT JOIN ProductPricingStatus ps ON p.PricingStatusID = ps.PricingStatusID
+       WHERE p.ProductID = @id
+     `);
+ 
+@@ -167,7 +199,8 @@ async function getProductById(id) {
+ // إضافة منتج جديد
+ async function createProduct(productData) {
+   const pool = await connectDB();
+-  const result = await pool.request()
++  const withWebsite = await hasIsWebsiteColumn(pool);
++  const request = pool.request()
+     .input('productName', sql.NVarChar(100), productData.productName)
+     .input('productDescription', sql.NVarChar(150), productData.productDescription || '')
+     .input('manufacturingDescription', sql.NVarChar(sql.MAX), productData.manufacturingDescription)
+@@ -182,7 +215,11 @@ async function createProduct(productData) {
+     .input('pricingType', sql.NVarChar(50), productData.pricingType)
+     .input('qty', sql.Int, productData.qty || 1)
+     .input('period', sql.Int, productData.period || 0)
+-    .input('createdBy', sql.NVarChar(100), productData.createdBy)
++    .input('createdBy', sql.NVarChar(100), productData.createdBy);
++  if (withWebsite) {
++    request.input('isWebsite', sql.Bit, productData.isWebsite ? 1 : 0);
++  }
++  const result = await request
+     .query(`
+       INSERT INTO Products (
+         ProductName, ProductDescription, ManufacturingDescription,
+@@ -190,6 +227,7 @@ async function createProduct(productData) {
+         PurchasePriceCClass, SuggestedSalePriceCClass,
+         PurchasePriceElite, SuggestedSalePriceElite,                -- ✅
+         PricingType, QTY, Period, CreatedBy, CreatedAt
++        ${withWebsite ? ', IsWebsite' : ''}
+       )
+       OUTPUT INSERTED.ProductID
+       VALUES (
+@@ -198,40 +236,67 @@ async function createProduct(productData) {
+         @purchasePriceCClass, @suggestedSalePriceCClass,
+         @purchasePriceElite, @suggestedSalePriceElite,              -- ✅
+         @pricingType, @qty, @period, @createdBy, GETDATE()
++        ${withWebsite ? ', @isWebsite' : ''}
+       )
+     `);
+   return result.recordset[0].ProductID;
+ }
+ 
+ // تعديل منتج
++// أعمدة الأسعار الستة تُكتب فقط إذا وُجد مفتاحها في البيانات الواردة:
++// المتحكم يحذف حقول الأسعار ممن لا يملك تحريرها بالدور (مرآة بلازور حيث
++// الحقول المخفية لا تُكتب أصلًا)، فغياب المفتاح يعني «اترك القيمة كما هي»
++// لا «صفّرها» — وهذا ما يحمي التكلفة من المسح عند تعديل مبيعات لاسم منتج.
++const PRICE_FIELD_MAP = [
++  ['purchasePrice', 'PurchasePrice'],
++  ['suggestedSalePrice', 'SuggestedSalePrice'],
++  ['purchasePriceCClass', 'PurchasePriceCClass'],
++  ['suggestedSalePriceCClass', 'SuggestedSalePriceCClass'],
++  ['purchasePriceElite', 'PurchasePriceElite'],
++  ['suggestedSalePriceElite', 'SuggestedSalePriceElite'],
++];
++
+ async function updateProduct(id, productData) {
+   const pool = await connectDB();
+-  await pool.request()
++  const withWebsite = await hasIsWebsiteColumn(pool);
++  const request = pool.request()
+     .input('id', sql.Int, id)
+     .input('productName', sql.NVarChar(100), productData.productName)
+     .input('productDescription', sql.NVarChar(150), productData.productDescription || '')
+     .input('manufacturingDescription', sql.NVarChar(sql.MAX), productData.manufacturingDescription)
+     .input('productGroupId', sql.Int, productData.productGroupId)
+     .input('customerId', sql.Int, productData.customerId || null)
+-    .input('purchasePrice', sql.Decimal(18, 2), productData.purchasePrice || 0)
+-    .input('suggestedSalePrice', sql.Decimal(18, 2), productData.suggestedSalePrice || 0)
+-    .input('purchasePriceCClass', sql.Decimal(18, 2), productData.purchasePriceCClass || 0)
+-    .input('suggestedSalePriceCClass', sql.Decimal(18, 2), productData.suggestedSalePriceCClass || 0)
+-     .input('purchasePriceElite', sql.Decimal(18, 2), productData.purchasePriceElite || 0)          // ✅
+-    .input('suggestedSalePriceElite', sql.Decimal(18, 2), productData.suggestedSalePriceElite || 0)// ✅
+     .input('pricingType', sql.NVarChar(50), productData.pricingType)
+     .input('qty', sql.Int, productData.qty || 1)
+-    .input('period', sql.Int, productData.period || 0)
+-    .query(`
++    .input('period', sql.Int, productData.period || 0);
++
++  const setClauses = [
++    'ProductName = @productName',
++    'ProductDescription = @productDescription',
++    'ManufacturingDescription = @manufacturingDescription',
++    'ProductGroupID = @productGroupId',
++    'Customer = @customerId',
++    'PricingType = @pricingType',
++    'QTY = @qty',
++    'Period = @period',
++  ];
++
++  for (const [key, column] of PRICE_FIELD_MAP) {
++    if (Object.prototype.hasOwnProperty.call(productData, key)) {
++      request.input(key, sql.Decimal(18, 2), productData[key] || 0);
++      setClauses.push(`${column} = @${key}`);
++    }
++  }
++
++  if (withWebsite &&
++      Object.prototype.hasOwnProperty.call(productData, 'isWebsite')) {
++    request.input('isWebsite', sql.Bit, productData.isWebsite ? 1 : 0);
++    setClauses.push('IsWebsite = @isWebsite');
++  }
++
++  await request.query(`
+       UPDATE Products SET
+-        ProductName = @productName, ProductDescription = @productDescription,
+-        ManufacturingDescription = @manufacturingDescription,
+-        ProductGroupID = @productGroupId, Customer = @customerId,
+-        PurchasePrice = @purchasePrice, SuggestedSalePrice = @suggestedSalePrice,
+-        PurchasePriceCClass = @purchasePriceCClass, SuggestedSalePriceCClass = @suggestedSalePriceCClass,
+-         PurchasePriceElite = @purchasePriceElite,                      -- ✅
+-        SuggestedSalePriceElite = @suggestedSalePriceElite,            -- ✅
+-        PricingType = @pricingType, QTY = @qty, Period = @period
++        ${setClauses.join(',\n        ')}
+       WHERE ProductID = @id
+     `);
+   return true;
+@@ -375,6 +440,147 @@ async function getPricingStatuses() {
+   return result.recordset;
+ }
+ 
++// ===================================
++// ورقة تكلفة المصنع (مرآة بلازور FactoryCostSheetStore + ProductForm)
++// ===================================
++
++// أسماء بنود التكلفة المشتركة — بلازور FactoryCostCatalog.ListAsync:
++// من dbo.FactoryCostItems إن وُجد الجدول وفيه صفوف مفعّلة، وإلا الافتراضية
++async function getFactoryCostItemNames() {
++  try {
++    const pool = await connectDB();
++    const tableResult = await pool.request().query(
++      "SELECT CASE WHEN OBJECT_ID('dbo.FactoryCostItems', 'U') IS NOT NULL THEN 1 ELSE 0 END AS HasTable"
++    );
++    if (tableResult.recordset[0]?.HasTable === 1) {
++      const result = await pool.request().query(
++        'SELECT ItemName FROM dbo.FactoryCostItems WHERE IsActive = 1 ORDER BY SortOrder, FactoryCostItemId'
++      );
++      const names = result.recordset
++        .map((row) => String(row.ItemName || '').trim())
++        .filter((name) => name.length > 0);
++      if (names.length > 0) return names;
++    }
++  } catch (_) {
++    // أي فشل في قراءة الكتالوج لا يكسر الورقة — نرجع للافتراضية كبلازور
++  }
++  return [...factoryCost.DEFAULT_ITEM_NAMES];
++}
++
++// قراءة ورقة المنتج الحالية (أحدث دفعة CostSheet) + أسماء البنود.
++// يرجع null إذا لم يوجد المنتج.
++async function getProductCostSheet(productId) {
++  const pool = await connectDB();
++  const productResult = await pool.request()
++    .input('id', sql.Int, productId)
++    .query('SELECT ProductID FROM Products WHERE ProductID = @id');
++  if (productResult.recordset.length === 0) return null;
++
++  const rowsResult = await pool.request()
++    .input('id', sql.Int, productId)
++    .query(`
++      SELECT PriceType, OldPrice, NewPrice, ChangeReason
++      FROM PriceHistory
++      WHERE ProductID = @id AND PriceType = 'CostSheet'
++    `);
++  const { sheets } = factoryCost.parseSheets(rowsResult.recordset);
++  const itemNames = await getFactoryCostItemNames();
++  return { sheets, itemNames };
++}
++
++// حفظ ورقة المنتج — مرآة ProductForm.WriteCostSheetsAsync في حدود ما
++// يحرّره الموبايل: تُستبدل صفوف 'CostSheet' وحدها (صفوف 'CostPart'
++// الخاصة بالمكونات لا تُمسّ)، ورقم الدفعة = أعلى OldPrice فوق النوعين + 1
++// كما يحسبه بلازور. ثم تُكتب أسعار التكلفة الناتجة في Products بقاعدة
++// ApplyCostSheetsToModel: تُحدَّث باقةٌ إذا كان فيها مبالغ الآن أو كانت
++// محمّلة ببيانات من قبل (حتى ينعكس مسح الورقة على التكلفة بصفر).
++async function saveProductCostSheet(productId, sheets, user) {
++  const pool = await connectDB();
++  const transaction = new sql.Transaction(pool);
++  await transaction.begin();
++
++  try {
++    const productResult = await transaction.request()
++      .input('id', sql.Int, productId)
++      .query('SELECT Customer FROM Products WITH (UPDLOCK, ROWLOCK) WHERE ProductID = @id');
++    if (productResult.recordset.length === 0) {
++      await transaction.rollback();
++      return null;
++    }
++    const customerId = productResult.recordset[0].Customer ?? null;
++
++    // الحالة السابقة: أي الباقات كانت محمّلة ببيانات؟
++    const previousResult = await transaction.request()
++      .input('id', sql.Int, productId)
++      .query(`
++        SELECT PriceType, OldPrice, NewPrice, ChangeReason
++        FROM PriceHistory
++        WHERE ProductID = @id AND PriceType = 'CostSheet'
++      `);
++    const { sheets: previousSheets } = factoryCost.parseSheets(previousResult.recordset);
++
++    // رقم الدفعة فوق النوعين معًا — نفس حساب بلازور
++    const batchResult = await transaction.request()
++      .input('id', sql.Int, productId)
++      .query(`
++        SELECT ISNULL(MAX(OldPrice), 0) AS MaxBatch
++        FROM PriceHistory
++        WHERE ProductID = @id AND PriceType IN ('CostSheet', 'CostPart')
++      `);
++    const batch = (batchResult.recordset[0]?.MaxBatch || 0) + 1;
++
++    await transaction.request()
++      .input('id', sql.Int, productId)
++      .query("DELETE FROM PriceHistory WHERE ProductID = @id AND PriceType = 'CostSheet'");
++
++    const rows = factoryCost.buildRows(productId, user, customerId, sheets, batch);
++    for (const row of rows) {
++      await transaction.request()
++        .input('productId', sql.Int, row.productId)
++        .input('priceType', sql.NVarChar(50), row.priceType)
++        .input('oldPrice', sql.Decimal(18, 2), row.oldPrice)
++        .input('newPrice', sql.Decimal(18, 2), row.newPrice)
++        .input('changedBy', sql.NVarChar(100), row.changedBy)
++        .input('changedAt', sql.DateTime, row.changedAt)
++        .input('changeReason', sql.NVarChar(255), row.changeReason)
++        .input('customerId', sql.Int, row.customerId)
++        .query(`
++          INSERT INTO PriceHistory (
++            ProductId, PriceType, OldPrice, NewPrice,
++            ChangedBy, ChangedAt, ChangeReason, CustomerId
++          ) VALUES (
++            @productId, @priceType, @oldPrice, @newPrice,
++            @changedBy, @changedAt, @changeReason, @customerId
++          )
++        `);
++    }
++
++    // كتابة أسعار التكلفة الناتجة (ApplyCostSheetsToModel)
++    const totals = {};
++    for (const tier of factoryCost.TIERS) {
++      const tierTotals = factoryCost.computeTotals(sheets[tier]);
++      totals[tier] = tierTotals;
++      if (factoryCost.sheetHasAmounts(sheets[tier]) || previousSheets[tier].loadedWithData) {
++        const column = factoryCost.TIER_COST_COLUMN[tier];
++        await transaction.request()
++          .input('id', sql.Int, productId)
++          .input('cost', sql.Decimal(18, 2), tierTotals.total)
++          .query(`UPDATE Products SET ${column} = @cost WHERE ProductID = @id`);
++      }
++    }
++
++    await transaction.commit();
++    return { batch, totals };
++  } catch (error) {
++    try {
++      await transaction.rollback();
++    } catch (_) {
++      // قد يكون المحرك أغلق المعاملة أصلًا
++    }
++    throw error;
++  }
++}
++
+ // تصدير الدوال
+ module.exports = {
+   getProductGroups,
+@@ -388,5 +594,8 @@ module.exports = {
+   deleteProduct,
+   saveProductComponents,
+   getProductStats,
+-  getPricingStatuses
++  getPricingStatuses,
++  getFactoryCostItemNames,
++  getProductCostSheet,
++  saveProductCostSheet
+ };
+\ No newline at end of file
+diff --git a/modules/products/products.routes.js b/modules/products/products.routes.js
+index 765ebaa..a6c72e3 100644
+--- a/modules/products/products.routes.js
++++ b/modules/products/products.routes.js
+@@ -34,6 +34,24 @@ router.get('/', productsController.getAll);
+ // GET /api/products/:id
+ router.get('/:id', productsController.getById);
+ 
++// ورقة تكلفة المصنع — قراءة لأدوار ShowCost وحفظ لأدوار CanEditCost
++// (بلازور ProductForm: المجموعتان متطابقتان Admin|AccountManager|Account|factory)
++// والحفظ يشترط أيضًا صلاحية تعديل المنتج العامة كمسار التعديل.
++// GET /api/products/:id/cost-sheet
++router.get(
++  '/:id/cost-sheet',
++  requirePolicy(productPolicy.canSeeCostSheet, 'ورقة التكلفة غير متاحة لهذا المستخدم'),
++  productsController.getCostSheet
++);
++
++// PUT /api/products/:id/cost-sheet
++router.put(
++  '/:id/cost-sheet',
++  canEdit,
++  requirePolicy(productPolicy.canEditCostSheet, 'حفظ ورقة التكلفة غير متاح لهذا المستخدم'),
++  productsController.saveCostSheet
++);
++
+ // إضافة منتج جديد
+ // POST /api/products
+ router.post('/', canCreate, productsController.create);
+diff --git a/shared/authorization.policy.js b/shared/authorization.policy.js
+index 5bc1fbb..2abfedd 100644
+--- a/shared/authorization.policy.js
++++ b/shared/authorization.policy.js
+@@ -129,6 +129,10 @@ const products = {
+   canCreate: (a) => roles.admin(a) || hasClaim(a, 'frm_Products:Add'),
+   canEdit: (a) => roles.admin(a) || roles.factory(a) || hasClaim(a, 'frm_Products:Edit'),
+   canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_Products:Delete'),
++  // ورقة تكلفة المصنع — بلازور ProductForm: ShowCost == CanEditCost ==
++  // Admin | AccountManager | Account | factory (نفس المجموعة رؤيةً وتحريرًا)
++  canSeeCostSheet: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a) || roles.factory(a),
++  canEditCostSheet: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a) || roles.factory(a),
+ };
+ 
+ const priceList = {

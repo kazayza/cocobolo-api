@@ -34,6 +34,24 @@ router.get('/', productsController.getAll);
 // GET /api/products/:id
 router.get('/:id', productsController.getById);
 
+// ورقة تكلفة المصنع — قراءة لأدوار ShowCost وحفظ لأدوار CanEditCost
+// (بلازور ProductForm: المجموعتان متطابقتان Admin|AccountManager|Account|factory)
+// والحفظ يشترط أيضًا صلاحية تعديل المنتج العامة كمسار التعديل.
+// GET /api/products/:id/cost-sheet
+router.get(
+  '/:id/cost-sheet',
+  requirePolicy(productPolicy.canSeeCostSheet, 'ورقة التكلفة غير متاحة لهذا المستخدم'),
+  productsController.getCostSheet
+);
+
+// PUT /api/products/:id/cost-sheet
+router.put(
+  '/:id/cost-sheet',
+  canEdit,
+  requirePolicy(productPolicy.canEditCostSheet, 'حفظ ورقة التكلفة غير متاح لهذا المستخدم'),
+  productsController.saveCostSheet
+);
+
 // إضافة منتج جديد
 // POST /api/products
 router.post('/', canCreate, productsController.create);
@@ -53,6 +71,79 @@ router.delete('/images/:id', canEdit, productsController.deleteImage);
 // حفظ مكونات المنتج
 // POST /api/products/:id/components
 router.post('/:id/components', canEdit, productsController.saveComponents);
+
+// صور المكونات بأنواع بلازور (رسم 2D / تصميم تصنيع / صورة نهائية)
+// POST /api/products/:id/components/:componentId/images (multipart, kind)
+router.post(
+  '/:id/components/:componentId/images',
+  canEdit,
+  productsController.uploadComponentImage,
+  productsController.addComponentImage
+);
+
+// DELETE /api/products/:id/components/:componentId/images/:imageId
+router.delete(
+  '/:id/components/:componentId/images/:imageId',
+  canEdit,
+  productsController.deleteComponentImage
+);
+
+// تعليم صورة المنتج «رئيسية» (بلازور: SetAsPrimary — واحدة فقط)
+// PUT /api/products/:id/images/:imageId/primary
+router.put('/:id/images/:imageId/primary', canEdit, productsController.setPrimaryImage);
+
+// سجل تغييرات التسعير (حوار بلازور) + سجل أحداث المنتج (تبويب بلازور ٦)
+// GET /api/products/:id/price-change-log · /api/products/:id/audit-log
+router.get('/:id/price-change-log', productsController.getPriceChangeLog);
+router.get('/:id/audit-log', productsController.getAuditLog);
+
+// إجراءات عمل التسعير (تبويب بلازور ٥) — العرض مرشّح بالحالة والدور
+// من بيانات ProductPricingTransitions نفسها، والتنفيذ يعيد التحقق
+// داخل معاملة؛ بوابة مسارات الخدمة الخاصة (EnsureProductWorkflow)
+// في سياسات المنتجات وتُفرض داخل التنفيذ لا على المسار، لأن
+// الانتقالات المباشرة لا تمر بها في بلازور.
+// GET /api/products/:id/pricing-transitions
+router.get('/:id/pricing-transitions', productsController.getPricingTransitions);
+
+// POST /api/products/:id/pricing-transitions  { transitionId }
+router.post('/:id/pricing-transitions', productsController.executePricingTransition);
+
+// ═══════════════════════════════════════════════════════════════
+// بدائل المصنع — صلاحيات بلازور: عرض ShowCost، إدارة factory|Account
+// (+ Admin)، اعتماد/رفض AccountManager|SalesManager (+ Admin)
+// ═══════════════════════════════════════════════════════════════
+const canSeeAlternatives = requirePolicy(productPolicy.canSeeAlternatives, 'بدائل المصنع غير متاحة لهذا المستخدم');
+const canManageAlternatives = requirePolicy(productPolicy.canManageAlternatives, 'غير مصرح لك بإدارة بدائل المصنع');
+const canApproveAlternatives = requirePolicy(productPolicy.canApproveAlternatives, 'غير مصرح لك باعتماد بدائل المصنع');
+
+// GET /api/products/:id/alternatives
+router.get('/:id/alternatives', canSeeAlternatives, productsController.getAlternatives);
+
+// POST /api/products/:id/alternatives
+router.post('/:id/alternatives', canManageAlternatives, productsController.createAlternative);
+
+// PUT /api/products/:id/alternatives/:altId
+router.put('/:id/alternatives/:altId', canManageAlternatives, productsController.updateAlternative);
+
+// DELETE /api/products/:id/alternatives/:altId
+router.delete('/:id/alternatives/:altId', canManageAlternatives, productsController.deleteAlternative);
+
+// POST /api/products/:id/alternatives/:altId/approve
+router.post('/:id/alternatives/:altId/approve', canApproveAlternatives, productsController.approveAlternative);
+
+// POST /api/products/:id/alternatives/:altId/reject
+router.post('/:id/alternatives/:altId/reject', canApproveAlternatives, productsController.rejectAlternative);
+
+// POST /api/products/:id/alternatives/:altId/images (multipart)
+router.post(
+  '/:id/alternatives/:altId/images',
+  canManageAlternatives,
+  productsController.uploadAlternativeImage,
+  productsController.addAlternativeImage
+);
+
+// DELETE /api/products/:id/alternatives/:altId/images/:imageId
+router.delete('/:id/alternatives/:altId/images/:imageId', canManageAlternatives, productsController.deleteAlternativeImage);
 
 // GET /api/products/:id/pdf
 router.get('/:id/pdf', productsController.getProductPdf);

@@ -1,0 +1,3182 @@
+diff --git a/modules/products/factory-alternatives.js b/modules/products/factory-alternatives.js
+new file mode 100644
+index 0000000..b9632ed
+--- /dev/null
++++ b/modules/products/factory-alternatives.js
+@@ -0,0 +1,258 @@
++// ===================================
++// بدائل المصنع — مرآة منطق بلازور:
++//   Models/ProductFactoryAlternative.cs + ProductFactoryAlternativeImage.cs
++//   DTOS/ProductFactoryAlternativeDtos.cs (الحالات الثلاث)
++//   Services/ProductService.cs: GetFactoryAlternativesAsync (913),
++//   SaveFactoryAlternativeAsync (956), ApproveFactoryAlternativeAsync
++//   (1092), RejectFactoryAlternativeAsync (1190),
++//   DeleteFactoryAlternativeAsync (1224), CalculateSuggestedSale (1247)
++// التخزين: dbo.ProductFactoryAlternatives + dbo.ProductFactoryAlternativeImages
++// (جدولان قائمان في قاعدة بلازور — لا SQL جديدًا هنا؛ عند غيابهما في بيئة
++// ما تتصرف الاستعلامات بتدرج آمن كما تفعل شاشة بلازور مع سكربتاتها).
++// ===================================
++
++const STATUSES = {
++  Proposed: 'Proposed',
++  Approved: 'Approved',
++  Rejected: 'Rejected',
++};
++
++const STATUS_VALUES = Object.values(STATUSES);
++
++const TIERS = ['CClass', 'Premium', 'Elite'];
++
++// أعمدة تكلفة/بيع البديل لكل باقة (Premium تُكتب عند الاعتماد في
++// PurchasePrice/SuggestedSalePrice للمنتج كما في بلازور)
++const TIER_COST_FIELD = {
++  CClass: 'purchasePriceCClass',
++  Premium: 'purchasePricePremium',
++  Elite: 'purchasePriceElite',
++};
++const TIER_SALE_FIELD = {
++  CClass: 'suggestedSalePriceCClass',
++  Premium: 'suggestedSalePricePremium',
++  Elite: 'suggestedSalePriceElite',
++};
++const TIER_MARGIN_FIELD = {
++  CClass: 'CClassMargin',
++  Premium: 'PremiumMargin',
++  Elite: 'EliteMargin',
++};
++
++const MAX_IMAGES = 6; // بلازور: حتى 6 صور للبديل
++const MAX_IMAGE_SIZE = 5 * 1024 * 1024; // بلازور: 5MB للصورة
++
++function normalizeRole(value) {
++  return String(value || '').toLowerCase().replace(/[\s_-]+/g, '');
++}
++
++// بلازور ProductForm.razor:3961-3974 + ProductService.cs:52-58:
++// الإدارة (إضافة/تعديل/حذف): factory | Account (+ Admin دائمًا)
++// الاعتماد/الرفض: AccountManager | SalesManager (+ Admin دائمًا)
++function canManageByRole(role) {
++  const r = normalizeRole(role);
++  return r === 'admin' || r === 'account' || r === 'accountant' || r === 'factory';
++}
++
++function canApproveByRole(role) {
++  const r = normalizeRole(role);
++  return r === 'admin' || r === 'accountmanager' || r === 'salesmanager';
++}
++
++// عرض البدائل في هذه الجولة لأدوار ShowCost بتعريف بلازور
++// (Admin | AccountManager | Account | factory) — نفس مجموعة ورقة التكلفة
++function canSeeByRole(role) {
++  const r = normalizeRole(role);
++  return (
++    r === 'admin' ||
++    r === 'accountmanager' ||
++    r === 'account' ||
++    r === 'accountant' ||
++    r === 'factory'
++  );
++}
++
++// مرآة NormalizePrice في بلازور: القيمة الموجبة فقط تبقى، غيرها null
++function normalizePrice(value) {
++  if (value === null || value === undefined || value === '') return null;
++  const n = Number(value);
++  if (!Number.isFinite(n)) return null;
++  return n > 0 ? n : null;
++}
++
++// مرآة CalculateSuggestedSale: البيع = التكلفة × (1 + النسبة/100)
++// مقربًا لأعلى لأقرب 100؛ وبلا بيع إن لم توجد تكلفة موجبة
++function computeSuggestedSale(cost, marginPercent) {
++  const c = normalizePrice(cost);
++  if (c === null) return null;
++  if (marginPercent === null || marginPercent === undefined || marginPercent === '') return null;
++  const margin = Number(marginPercent);
++  if (!Number.isFinite(margin)) return null;
++  const raw = c * (1 + margin / 100);
++  return Math.ceil(raw / 100) * 100;
++}
++
++// أسعار البيع المقترحة للباقات الثلاث من التكاليف ونسب الربح الفعالة
++function buildSuggestedSales(costs, margins) {
++  const sales = {};
++  for (const tier of TIERS) {
++    sales[tier] = computeSuggestedSale(
++      costs?.[tier],
++      margins?.[TIER_MARGIN_FIELD[tier]]
++    );
++  }
++  return sales;
++}
++
++function clipText(value, max) {
++  const text = String(value ?? '').trim();
++  return text.length <= max ? text : text.slice(0, max);
++}
++
++function toPositiveInt(value) {
++  const n = parseInt(value, 10);
++  return Number.isInteger(n) && n > 0 ? n : null;
++}
++
++// تطبيع جسم بديل وارد من العميل إلى الشكل الداخلي الآمن
++function sanitizeAlternative(body) {
++  const src = body && typeof body === 'object' ? body : {};
++  return {
++    alternativeName: clipText(src.alternativeName ?? src.AlternativeName, 150),
++    specificationSummary: clipText(
++      src.specificationSummary ?? src.SpecificationSummary,
++      1000
++    ),
++    manufacturingDescription: clipText(
++      src.manufacturingDescription ?? src.ManufacturingDescription,
++      2000
++    ),
++    period: toPositiveInt(src.period ?? src.Period),
++    costs: {
++      CClass: normalizePrice(
++        src.purchasePriceCClass ?? src.PurchasePriceCClass
++      ),
++      Premium: normalizePrice(
++        src.purchasePricePremium ?? src.PurchasePricePremium ?? src.purchasePrice
++      ),
++      Elite: normalizePrice(src.purchasePriceElite ?? src.PurchasePriceElite),
++    },
++  };
++}
++
++// تحقق بلازور عند الحفظ (ProductService.cs:963-984): الاسم مطلوب،
++// المدة أكبر من صفر، وتكلفة واحدة على الأقل، ونسب ربح مفعّلة موجودة.
++// يرجع رسالة الخطأ أو null.
++function validateAlternative(data, margins) {
++  if (!data || !data.alternativeName) return 'اسم البديل مطلوب';
++  if (!data.period || data.period <= 0) return 'مدة التصنيع مطلوبة وتزيد عن صفر';
++  const hasCost = TIERS.some((tier) => normalizePrice(data.costs?.[tier]) !== null);
++  if (!hasCost) return 'أدخل تكلفة واحدة على الأقل للبديل';
++  if (!margins) return 'لا توجد نسب ربح مفعّلة — فعّل النسب أولًا قبل حفظ البدائل';
++  return null;
++}
++
++// هل يمكن تعديل هذا البديل؟ بلازور يمنع تعديل المعتمد، ويعيد
++// المرفوض عند تعديله إلى «مقترح» تلقائيًا.
++function statusAfterSave(currentStatus) {
++  return currentStatus === STATUSES.Rejected ? STATUSES.Proposed : currentStatus;
++}
++
++function altStatus(alt) {
++  return alt?.Status ?? alt?.status ?? null;
++}
++
++function altIsPrimary(alt) {
++  return Boolean(alt?.IsPrimary ?? alt?.isPrimary);
++}
++
++function canModifyAlternative(alt) {
++  return Boolean(alt) && altStatus(alt) !== STATUSES.Approved;
++}
++
++// بلازور يمنع حذف المعتمد أو الأساسي: «قم برفضه أولًا أو اعتمد بديلًا آخر»
++function canDeleteAlternative(alt) {
++  return Boolean(alt) && altStatus(alt) !== STATUSES.Approved && !altIsPrimary(alt);
++}
++
++// بناء سجل تاريخ الاعتماد (TrackAlternativeApprovalHistory): صفوف
++// PriceHistory بأنواع Alternative_* للقيم المتغيرة فقط + صف المدة.
++const APPROVAL_HISTORY_TYPES = [
++  ['CClass', 'cost', 'Alternative_CClass_Cost'],
++  ['Premium', 'cost', 'Alternative_Premium_Cost'],
++  ['Elite', 'cost', 'Alternative_Elite_Cost'],
++  ['CClass', 'sale', 'Alternative_CClass_Sale'],
++  ['Premium', 'sale', 'Alternative_Premium_Sale'],
++  ['Elite', 'sale', 'Alternative_Elite_Sale'],
++];
++
++function buildApprovalHistoryRows(oldProduct, newValues, alternativeName) {
++  const rows = [];
++  const reason = `اعتماد بديل مصنع: ${alternativeName}`;
++  const oldMap = {
++    CClass: { cost: oldProduct?.PurchasePriceCClass, sale: oldProduct?.SuggestedSalePriceCClass },
++    Premium: { cost: oldProduct?.PurchasePrice, sale: oldProduct?.SuggestedSalePrice },
++    Elite: { cost: oldProduct?.PurchasePriceElite, sale: oldProduct?.SuggestedSalePriceElite },
++  };
++  for (const [tier, kind, priceType] of APPROVAL_HISTORY_TYPES) {
++    const oldValue = oldMap[tier][kind] ?? 0;
++    const newValue = newValues[tier][kind] ?? 0;
++    if (Number(oldValue) !== Number(newValue)) {
++      rows.push({
++        priceType,
++        oldPrice: Number(oldValue) || 0,
++        newPrice: Number(newValue) || 0,
++        changeReason: reason,
++      });
++    }
++  }
++  const oldPeriod = oldProduct?.Period ?? 0;
++  const newPeriod = newValues.period ?? 0;
++  if (Number(oldPeriod) !== Number(newPeriod)) {
++    rows.push({
++      priceType: 'Alternative_Manufacturing_Period',
++      oldPrice: Number(oldPeriod) || 0,
++      newPrice: Number(newPeriod) || 0,
++      changeReason: reason,
++    });
++  }
++  return rows;
++}
++
++// مرآة BuildApprovedManufacturingNotes: وصف تصنيع المنتج بعد الاعتماد
++// يُبنى من مواصفات البديل ووصفه، أو null إن خلا الاثنان
++function buildApprovedManufacturingNotes(alt) {
++  const parts = [];
++  const spec = String(alt?.SpecificationSummary ?? '').trim();
++  const mfg = String(alt?.ManufacturingDescription ?? '').trim();
++  if (spec) parts.push(`المواصفة المعتمدة: ${spec}`);
++  if (mfg) parts.push(`ملاحظات التصنيع: ${mfg}`);
++  return parts.length === 0 ? null : parts.join('\n');
++}
++
++module.exports = {
++  STATUSES,
++  STATUS_VALUES,
++  TIERS,
++  TIER_COST_FIELD,
++  TIER_SALE_FIELD,
++  TIER_MARGIN_FIELD,
++  MAX_IMAGES,
++  MAX_IMAGE_SIZE,
++  normalizeRole,
++  canManageByRole,
++  canApproveByRole,
++  canSeeByRole,
++  normalizePrice,
++  computeSuggestedSale,
++  buildSuggestedSales,
++  sanitizeAlternative,
++  validateAlternative,
++  statusAfterSave,
++  altStatus,
++  altIsPrimary,
++  canModifyAlternative,
++  canDeleteAlternative,
++  buildApprovalHistoryRows,
++  buildApprovedManufacturingNotes,
++};
+diff --git a/modules/products/pricing-workflow.js b/modules/products/pricing-workflow.js
+new file mode 100644
+index 0000000..004c139
+--- /dev/null
++++ b/modules/products/pricing-workflow.js
+@@ -0,0 +1,432 @@
++// ===================================
++// سير عمل التسعير — مرآة نصوص وتسميات بلازور في ProductForm.razor:
++//   StatusIds (3716) · GetStatusText (4878) · ActionHint (4903)
++//   FormatPriceType (4974) · GetAuditActionText (4993)
++//   GetAuditSummary (5115) · VisiblePriceHistory (4371)
++// ===================================
++
++// حالات التسعير الثماني بأرقامها وأسمائها ونصوصها العربية
++const STATUSES = {
++  1: { name: 'Draft', label: 'مسودة' },
++  2: { name: 'WaitingForPricing', label: 'بانتظار التسعير' },
++  3: { name: 'Priced', label: 'تم التسعير' },
++  4: { name: 'PriceChangeRequested', label: 'طلب تعديل السعر' },
++  5: { name: 'PriceApproved', label: 'السعر معتمد' },
++  6: { name: 'PriceRejected', label: 'لا يمكن التسعير' },
++  7: { name: 'SalePriceChangeRequested', label: 'طلب تعديل سعر البيع' },
++  8: { name: 'CostChangeRequested', label: 'طلب تعديل التكلفة' },
++};
++
++function statusLabel(statusId) {
++  return STATUSES[statusId]?.label ?? 'غير محدد';
++}
++
++function statusName(statusId) {
++  return STATUSES[statusId]?.name ?? null;
++}
++
++// تلميح الإجراء (ActionHint) — يظهر في حوار تأكيد الانتقال
++const STATUS_HINTS = {
++  1: 'المنتج ما زال مسودة ولم يُرسل للتسعير.',
++  2: 'بانتظار تكلفة المصنع ومدته.',
++  3: 'التسعير مكتمل ويمكن استخدام المنتج.',
++  4: 'طُلب تعديل السعر قبل الاعتماد.',
++  5: 'السعر معتمد.',
++  6: 'المصنع امتنع عن التسعير. السبب على الجوب أوردر، والسعر السابق لا يسري.',
++  7: 'طُلب تعديل سعر البيع بعد التسعير.',
++  8: 'طُلب تعديل التكلفة.',
++};
++
++function statusHint(statusId) {
++  return STATUS_HINTS[statusId] ?? '';
++}
++
++// أنواع PriceHistory المخفية من سجل تغييرات التسعير (أوراق التكلفة
++// وبنود مكوناتها تُقرأ من وحدة الورقة لا من السجل)
++const HIDDEN_HISTORY_TYPES = ['CostSheet', 'CostPart'];
++
++// تسميات أنواع الأسعار — FormatPriceType في بلازور + الأنواع التي
++// يكتبها الـ API نفسه (pricing._logPriceHistory) وأنواع اعتماد
++// البدائل بصيغتيها (Alt_* في تسميات بلازور وAlternative_* في الكتابة)
++const PRICE_TYPE_LABELS = {
++  CClass_Cost: 'تكلفة ستاندرد',
++  CClass_Sale: 'بيع ستاندرد',
++  Premium_Cost: 'تكلفة بريميوم',
++  Premium_Sale: 'بيع بريميوم',
++  Elite_Cost: 'تكلفة إيليت',
++  Elite_Sale: 'بيع إيليت',
++  RequestChange: 'طلب تعديل',
++  Alt_CClass_Cost: 'تكلفة بديل ستاندرد',
++  Alt_CClass_Sale: 'بيع بديل ستاندرد',
++  Alt_Premium_Cost: 'تكلفة بديل بريميوم',
++  Alt_Premium_Sale: 'بيع بديل بريميوم',
++  Alt_Elite_Cost: 'تكلفة بديل إيليت',
++  Alt_Elite_Sale: 'بيع بديل إيليت',
++  Alternative_CClass_Cost: 'تكلفة بديل ستاندرد',
++  Alternative_CClass_Sale: 'بيع بديل ستاندرد',
++  Alternative_Premium_Cost: 'تكلفة بديل بريميوم',
++  Alternative_Premium_Sale: 'بيع بديل بريميوم',
++  Alternative_Elite_Cost: 'تكلفة بديل إيليت',
++  Alternative_Elite_Sale: 'بيع بديل إيليت',
++  Alternative_Manufacturing_Period: 'مدة تصنيع بديل',
++  PurchasePrice: 'تكلفة بريميوم',
++  SalePrice: 'بيع بريميوم',
++  PurchasePriceCClass: 'تكلفة ستاندرد',
++  SalePriceCClass: 'بيع ستاندرد',
++  SuggestedSalePriceCClass: 'بيع ستاندرد',
++  PurchasePriceElite: 'تكلفة إيليت',
++  SalePriceElite: 'بيع إيليت',
++  SuggestedSalePriceElite: 'بيع إيليت',
++  SuggestedSalePrice: 'بيع بريميوم',
++  Manufacturing_Period: 'مدة التصنيع',
++};
++
++function priceTypeLabel(priceType) {
++  if (!priceType) return 'غير محدد';
++  if (PRICE_TYPE_LABELS[priceType]) return PRICE_TYPE_LABELS[priceType];
++  // صفوف انتقالات الحالة يكتبها بلازور بصيغة "Status: من -> إلى"
++  if (priceType.startsWith('Status:')) return 'تغيير حالة التسعير';
++  return priceType;
++}
++
++// نص إجراء التدقيق — GetAuditActionText: الأنواع الإنجليزية تُترجم
++// والإجراءات العربية المكتوبة من سير العمل تمر كما هي
++function auditActionLabel(actionType) {
++  if (!actionType) return 'إجراء';
++  switch (String(actionType).toUpperCase()) {
++    case 'INSERT':
++      return 'إنشاء المنتج';
++    case 'UPDATE':
++      return 'تعديل المنتج';
++    case 'DELETE':
++      return 'حذف المنتج';
++    default:
++      return actionType;
++  }
++}
++
++// تسميات حقول المنتج في ملخص التدقيق (TranslateField في بلازور)
++const FIELD_LABELS = {
++  ProductName: 'اسم المنتج',
++  ProductDescription: 'الوصف',
++  ManufacturingDescription: 'وصف التصنيع',
++  ProductGroupId: 'المجموعة',
++  ProductGroupID: 'المجموعة',
++  Customer: 'العميل',
++  PurchasePrice: 'تكلفة بريميوم',
++  PurchasePriceCClass: 'تكلفة ستاندرد',
++  PurchasePriceElite: 'تكلفة إيليت',
++  SuggestedSalePrice: 'بيع بريميوم',
++  SuggestedSalePriceCClass: 'بيع ستاندرد',
++  SuggestedSalePriceElite: 'بيع إيليت',
++  PricingStatusId: 'حالة التسعير',
++  PricingStatusID: 'حالة التسعير',
++  PricingType: 'نوع التسعير',
++  Period: 'مدة التصنيع',
++  QTY: 'الكمية',
++  IsWebsite: 'التواجد الإلكتروني',
++};
++
++function parseAuditJson(text) {
++  if (!text || text === 'null') return null;
++  try {
++    const parsed = JSON.parse(text);
++    return parsed && typeof parsed === 'object' ? parsed : null;
++  } catch (_) {
++    return null;
++  }
++}
++
++function auditFieldLabel(key) {
++  return FIELD_LABELS[key] ?? key;
++}
++
++// ملخص التغيير السريع — مرآة GetAuditSummary: «تغيير في: أول ٣ حقول
++// +N أخرى» عند وجود قديم وجديد، و«إدخال: ...» عند الإنشاء فقط
++function auditSummary(oldData, newData) {
++  const oldObj = parseAuditJson(oldData);
++  const newObj = parseAuditJson(newData);
++  const skip = new Set(['ProductImages', 'ProductComponents', 'ProductFactoryAlternatives']);
++  if (oldObj && newObj) {
++    const keys = new Set([...Object.keys(oldObj), ...Object.keys(newObj)]);
++    const changed = [...keys].filter(
++      (key) =>
++        !skip.has(key) &&
++        JSON.stringify(oldObj[key] ?? null) !== JSON.stringify(newObj[key] ?? null)
++    );
++    if (changed.length === 0) return '';
++    const top = changed.slice(0, 3).map(auditFieldLabel);
++    const more = changed.length > 3 ? ` +${changed.length - 3} أخرى` : '';
++    return `تغيير في: ${top.join('، ')}${more}`;
++  }
++  if (newObj) {
++    const fields = Object.keys(newObj).filter((key) => !skip.has(key));
++    if (fields.length === 0) return '';
++    const top = fields.slice(0, 3).map(auditFieldLabel);
++    const more = fields.length > 3 ? ` +${fields.length - 3} أخرى` : '';
++    return `إدخال: ${top.join('، ')}${more}`;
++  }
++  return '';
++}
++
++// ═══════════════════════════════════════════════════════════════
++// تصنيف تنفيذ الانتقال — مرآة ProductForm.ChangeStatus حرفيًا:
++// الانتقال ليس قلبًا عامًا للحالة؛ له مسارات خاصة بحسب (من، إلى):
++//  • إلى 7: طلب تعديل سعر البيع (RequestSalePriceChangeAsync)
++//  • إلى 8: طلب تعديل التكلفة (RequestCostChangeAsync)
++//  • من 7 إلى 3: قرار (موافقة/رفض + ملاحظات) لا تنفيذ مباشر
++//  • من 8 إلى 3: اعتماد التكلفة بقيم النموذج (ApproveCostChangeAsync)
++//  • غير ذلك: تعيين الحالة مباشرة ثم الحفظ
++// ═══════════════════════════════════════════════════════════════
++function classifyTransition(fromStatusId, toStatusId) {
++  const from = parseInt(fromStatusId, 10);
++  const to = parseInt(toStatusId, 10);
++  if (to === 7) return 'requestSalePriceChange';
++  if (to === 8) return 'requestCostChange';
++  if (from === 7 && to === 3) return 'salePriceDecision';
++  if (from === 8 && to === 3) return 'approveCostChange';
++  return 'directStatusChange';
++}
++
++// اسم إجراء التدقيق لكل مسار — نصوص بلازور حرفيًا من ChangeStatus
++// (الافتراضي في النموذج هو "UPDATE" كما في توقيع LogAsync).
++function auditActionForTransition(kind, { approved = true, isFirstCostEntry = false } = {}) {
++  switch (kind) {
++    case 'requestSalePriceChange':
++      return 'طلب تعديل سعر البيع';
++    case 'requestCostChange':
++      return 'طلب تعديل التكلفة';
++    case 'salePriceDecision':
++      return approved ? 'موافقة على تعديل سعر البيع' : 'رفض تعديل سعر البيع';
++    case 'approveCostChange':
++      return isFirstCostEntry ? 'إدخال سعر التكلفة لأول مرة' : 'تعديل سعر التكلفة';
++    default:
++      return 'UPDATE';
++  }
++}
++
++// ═══════════════════════════════════════════════════════════════
++// انتقالات إجراءات العمل — مرآة ProductForm.razor:
++//   العرض (:1258): FromStatusId == الحالة الحالية وAllowedRole
++//   يساوي دور المستخدم (OrdinalIgnoreCase)
++//   ActionTitle (:4895): اسم لاتيني في القاعدة → النص العربي،
++//   واسم غير لاتيني → كما هو، وفراغ → العربي
++//   وبوابة ProductService.EnsureProductWorkflow للمسارات الخاصة
++// ═══════════════════════════════════════════════════════════════
++
++function normalizeWorkflowRole(value) {
++  return String(value || '').toLowerCase().replace(/[\s_-]+/g, '');
++}
++
++// مطابقة دور الانتقال لدور المستخدم — بلازور يقارن بلا حساسية لحالة
++// الأحرف؛ وتطبيع الـ API المعتاد يزيل الفراغات والشرطات أيضًا
++function roleMatchesTransition(allowedRole, userRole) {
++  if (!allowedRole || !userRole) return false;
++  return normalizeWorkflowRole(allowedRole) === normalizeWorkflowRole(userRole);
++}
++
++function hasLatin(value) {
++  return typeof value === 'string' && /[A-Za-z]/.test(value);
++}
++
++// عنوان زر الإجراء — مرآة ActionTitle في بلازور
++function actionTitle(statusId, statusNameValue) {
++  const arabic = statusLabel(statusId);
++  if (hasLatin(statusNameValue)) return arabic;
++  if (typeof statusNameValue === 'string' && statusNameValue.trim() !== '') {
++    return statusNameValue;
++  }
++  return arabic;
++}
++
++// تشكيل صف انتقال خام من القاعدة إلى عقد التطبيق
++// (ProductExtrasService.PricingTransition في app-rebuild)
++function shapeTransition(row) {
++  const toStatusId = row.ToStatusID ?? row.toStatusId;
++  const toStatusName = row.ToStatusName ?? row.toStatusName ?? statusName(toStatusId);
++  return {
++    transitionId: row.TransitionID ?? row.transitionId,
++    fromStatusId: row.FromStatusID ?? row.fromStatusId,
++    toStatusId,
++    toStatusName: toStatusName ?? null,
++    toStatusLabel: statusLabel(toStatusId),
++    actionLabel: actionTitle(toStatusId, toStatusName),
++    requiresApproval: Boolean(row.RequiresApproval ?? row.requiresApproval),
++  };
++}
++
++// الانتقالات المعروضة للمستخدم — مرآة ترشيح بلازور في النموذج:
++// من الحالة الحالية فقط، وللدور المطابق فقط
++function filterTransitionsForRole(rows, currentStatusId, userRole) {
++  const current = parseInt(currentStatusId, 10);
++  return (rows || [])
++    .filter((row) => parseInt(row.FromStatusID ?? row.fromStatusId, 10) === current)
++    .filter((row) => roleMatchesTransition(row.AllowedRole ?? row.allowedRole, userRole))
++    .map(shapeTransition);
++}
++
++// الحالة التي تشترطها خدمة بلازور قبل كل مسار خاص (نصوص أخطائها
++// حرفيًا من ProductService)؛ الانتقال المباشر بلا شرط إضافي
++const SERVICE_STATE_GUARDS = {
++  requestSalePriceChange: { expected: 3, message: 'لا يمكن طلب تعديل في هذه الحالة' },
++  requestCostChange: { expected: 3, message: 'لا يمكن طلب تعديل تكلفة في هذه الحالة' },
++  salePriceDecision: { expected: 7, message: 'لا يوجد طلب تعديل معلق' },
++  approveCostChange: { expected: 8, message: 'لا يوجد طلب تعديل تكلفة' },
++};
++
++// التحقق من تنفيذ انتقال ضد لقطة المنتج والانتقال — يرجع
++// { ok: true, kind } أو { ok: false, code, message }:
++//   TRANSITION_STATE — الانتقال ليس من الحالة الحالية (أو تغيّرت)
++//   ROLE — الدور غير مسموح له بهذا الانتقال
++//   SERVICE_GATE — مسار خدمة بلا بوابة EnsureProductWorkflow
++//   SERVICE_STATE — شرط حالة الخدمة في بلازور غير متحقق
++function validateTransitionExecution({ productStatusId, transition, userRole, canUseWorkflowServices }) {
++  const from = parseInt(transition?.FromStatusID ?? transition?.fromStatusId, 10);
++  const to = parseInt(transition?.ToStatusID ?? transition?.toStatusId, 10);
++  const current = parseInt(productStatusId, 10);
++  if (!Number.isInteger(from) || !Number.isInteger(to) || from !== current) {
++    return {
++      ok: false,
++      code: 'TRANSITION_STATE',
++      message: `هذا الإجراء غير متاح من الحالة الحالية (${statusLabel(current)})`,
++    };
++  }
++  if (!roleMatchesTransition(transition?.AllowedRole ?? transition?.allowedRole, userRole)) {
++    return { ok: false, code: 'ROLE', message: 'هذا الإجراء غير متاح لدورك' };
++  }
++  const kind = classifyTransition(from, to);
++  if (kind !== 'directStatusChange' && !canUseWorkflowServices) {
++    return {
++      ok: false,
++      code: 'SERVICE_GATE',
++      message: 'غير مصرح لك بتنفيذ هذا الإجراء على المنتجات.',
++    };
++  }
++  const guard = SERVICE_STATE_GUARDS[kind];
++  if (guard && current !== guard.expected) {
++    return { ok: false, code: 'SERVICE_STATE', message: guard.message };
++  }
++  return { ok: true, kind, fromStatusId: from, toStatusId: to };
++}
++
++// حقول البيع لكل نوع طلب — مسار اعتماد تعديل سعر البيع في بلازور
++// يطبق الأنواع الثلاثة فقط (CClass/Premium/Elite) ويتجاهل غيرها
++const SALE_FIELD_BY_PRICE_TYPE = {
++  CClass: 'SuggestedSalePriceCClass',
++  Premium: 'SuggestedSalePrice',
++  Elite: 'SuggestedSalePriceElite',
++};
++
++// بناء خطة اعتماد طلبات تعديل البيع المعلّقة: تحديثات الحقول وصفوف
++// التاريخ (السبب بنص بلازور) وطلبات تُعتمد؛ الأنواع الأخرى تبقى معلّقة
++function buildSaleApprovalPlan(product, pendingRequests) {
++  const fieldUpdates = {};
++  const historyRows = [];
++  const approvedRequestIds = [];
++  for (const request of pendingRequests || []) {
++    const field = SALE_FIELD_BY_PRICE_TYPE[request.PriceType];
++    if (!field) continue;
++    historyRows.push({
++      priceType: request.PriceType,
++      oldPrice: product[field] ?? 0,
++      newPrice: request.RequestedPrice ?? 0,
++      changeReason: 'موافقة مدير المبيعات على تعديل السعر',
++    });
++    fieldUpdates[field] = request.RequestedPrice;
++    approvedRequestIds.push(request.RequestID ?? request.RequestId);
++  }
++  return { fieldUpdates, historyRows, approvedRequestIds };
++}
++
++const COST_TIERS = [
++  { priceType: 'CClass', costField: 'PurchasePriceCClass', saleField: 'SuggestedSalePriceCClass', marginField: 'CClassMargin' },
++  { priceType: 'Premium', costField: 'PurchasePrice', saleField: 'SuggestedSalePrice', marginField: 'PremiumMargin' },
++  { priceType: 'Elite', costField: 'PurchasePriceElite', saleField: 'SuggestedSalePriceElite', marginField: 'EliteMargin' },
++];
++
++// بناء خطة اعتماد تعديل التكلفة — مرآة ApproveCostChangeAsync:
++// القيم المعتمدة هي تكاليف المنتج الحالية (في الموبايل تُحفظ قبل
++// التنفيذ من شاشة التعديل/ورقة التكلفة — مقابل قيم نموذج بلازور)،
++// والبيع الجديد = التكلفة + التكلفة × النسبة ÷ 100 بلا تقريب،
++// وصف التاريخ يحمل سعر البيع القديم والجديد وسبب بلازور.
++function buildCostApprovalPlan(product, margins) {
++  const fieldUpdates = {};
++  const historyRows = [];
++  for (const tier of COST_TIERS) {
++    const cost = product?.[tier.costField];
++    if (cost === null || cost === undefined) continue;
++    const margin = Number(margins?.[tier.marginField]);
++    if (!Number.isFinite(margin)) continue;
++    const newSale = Number(cost) + (Number(cost) * margin) / 100;
++    fieldUpdates[tier.saleField] = newSale;
++    historyRows.push({
++      priceType: tier.priceType,
++      oldPrice: product[tier.saleField] ?? 0,
++      newPrice: newSale,
++      changeReason: 'تعديل تكلفة بواسطة المصنع',
++    });
++  }
++  return { fieldUpdates, historyRows };
++}
++
++// إشعار مسار الانتقال — نصوص ProductService حرفيًا؛ الانتقال
++// المباشر في بلازور بلا إشعار (null)
++function transitionNotification(kind, product) {
++  switch (kind) {
++    case 'requestSalePriceChange':
++      return {
++        target: 'SalesManager',
++        title: 'طلب تعديل سعر',
++        message: 'يوجد طلب تعديل سعر يحتاج موافقة.',
++      };
++    case 'requestCostChange':
++      return {
++        target: 'factory',
++        title: 'طلب تعديل تكلفة',
++        message: 'يوجد طلب لتعديل تكلفة المنتج.',
++      };
++    case 'salePriceDecision':
++      return {
++        target: product?.CreatedBy ?? null,
++        title: 'تمت الموافقة على تعديل السعر',
++        message: 'تم اعتماد السعر الجديد للمنتج.',
++      };
++    case 'approveCostChange':
++      return {
++        target: product?.CreatedBy ?? null,
++        title: 'تم تحديث التكلفة',
++        message: 'تم تعديل التكلفة وتحديث سعر البيع.',
++      };
++    default:
++      return null;
++  }
++}
++
++module.exports = {
++  STATUSES,
++  statusLabel,
++  statusName,
++  statusHint,
++  HIDDEN_HISTORY_TYPES,
++  PRICE_TYPE_LABELS,
++  priceTypeLabel,
++  auditActionLabel,
++  FIELD_LABELS,
++  auditFieldLabel,
++  auditSummary,
++  parseAuditJson,
++  classifyTransition,
++  auditActionForTransition,
++  normalizeWorkflowRole,
++  roleMatchesTransition,
++  actionTitle,
++  shapeTransition,
++  filterTransitionsForRole,
++  SERVICE_STATE_GUARDS,
++  validateTransitionExecution,
++  SALE_FIELD_BY_PRICE_TYPE,
++  buildSaleApprovalPlan,
++  COST_TIERS,
++  buildCostApprovalPlan,
++  transitionNotification,
++};
+diff --git a/modules/products/products-alternatives.test.js b/modules/products/products-alternatives.test.js
+new file mode 100644
+index 0000000..22046c3
+--- /dev/null
++++ b/modules/products/products-alternatives.test.js
+@@ -0,0 +1,151 @@
++// اختبارات بدائل المصنع — بلا قاعدة بيانات حية:
++// ١) حساب سعر البيع المقترح (مرآة CalculateSuggestedSale في بلازور)
++// ٢) التحقق عند الحفظ (اسم/مدة/تكلفة/نسب)
++// ٣) أدوار الإدارة والاعتماد والعرض (بلازور ProductForm + ProductService)
++// ٤) قواعد الاعتماد الواحد: منع تعديل/حذف المعتمد، عودة المرفوض لمقترح
++// ٥) صفوف تاريخ الاعتماد Alternative_* ووصف التصنيع المبني
++// التشغيل: node --test modules/products/products-alternatives.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++const alt = require('./factory-alternatives');
++const { products: productPolicy } = require('../../shared/authorization.policy');
++
++const MARGINS = { CClassMargin: 40, PremiumMargin: 50, EliteMargin: 60 };
++const authAs = (role) => ({ userId: 1, username: 'tester', role, claims: [] });
++
++// ═══════════════ ١) حساب البيع المقترح ═══════════════
++
++test('البيع المقترح: تكلفة × (1 + النسبة) مقربًا لأعلى لأقرب 100', () => {
++  assert.equal(alt.computeSuggestedSale(1000, 50), 1500);
++  assert.equal(alt.computeSuggestedSale(1010, 50), 1600); // 1515 → 1600
++  assert.equal(alt.computeSuggestedSale(999, 40), 1400); // 1398.6 → 1400
++  assert.equal(alt.computeSuggestedSale(2000, 0), 2000);
++});
++
++test('البيع المقترح: بلا تكلفة موجبة لا يوجد بيع', () => {
++  assert.equal(alt.computeSuggestedSale(0, 50), null);
++  assert.equal(alt.computeSuggestedSale(null, 50), null);
++  assert.equal(alt.computeSuggestedSale(-5, 50), null);
++  assert.equal(alt.computeSuggestedSale(100, null), null);
++});
++
++test('أسعار البيع للباقات الثلاث من النسب الفعالة', () => {
++  const sales = alt.buildSuggestedSales({ CClass: 1000, Premium: 2000, Elite: null }, MARGINS);
++  assert.equal(sales.CClass, 1400);
++  assert.equal(sales.Premium, 3000);
++  assert.equal(sales.Elite, null);
++});
++
++// ═══════════════ ٢) التطبيع والتحقق ═══════════════
++
++test('تطبيع البديل: قص النصوص وتصفير الأسعار غير الموجبة', () => {
++  const data = alt.sanitizeAlternative({
++    alternativeName: '  بديل خشب زان  ',
++    period: '45',
++    purchasePriceCClass: 0,
++    purchasePricePremium: '3000',
++    purchasePriceElite: -1,
++  });
++  assert.equal(data.alternativeName, 'بديل خشب زان');
++  assert.equal(data.period, 45);
++  assert.equal(data.costs.CClass, null);
++  assert.equal(data.costs.Premium, 3000);
++  assert.equal(data.costs.Elite, null);
++});
++
++test('التحقق: الاسم والمدة وتكلفة واحدة والنسب كلها مطلوبة', () => {
++  const base = alt.sanitizeAlternative({ alternativeName: 'ب', period: 10, purchasePricePremium: 100 });
++  assert.equal(alt.validateAlternative(base, MARGINS), null);
++  assert.match(alt.validateAlternative({ ...base, alternativeName: '' }, MARGINS), /اسم البديل/);
++  assert.match(alt.validateAlternative({ ...base, period: null }, MARGINS), /مدة التصنيع/);
++  assert.match(
++    alt.validateAlternative({ ...base, costs: { CClass: null, Premium: null, Elite: null } }, MARGINS),
++    /تكلفة واحدة/
++  );
++  assert.match(alt.validateAlternative(base, null), /نسب ربح/);
++});
++
++// ═══════════════ ٣) الأدوار ═══════════════
++
++test('أدوار الإدارة: المصنع والمحاسب والأدمن فقط', () => {
++  assert.equal(alt.canManageByRole('factory'), true);
++  assert.equal(alt.canManageByRole('Account'), true);
++  assert.equal(alt.canManageByRole('Accountant'), true);
++  assert.equal(alt.canManageByRole('Admin'), true);
++  assert.equal(alt.canManageByRole('AccountManager'), false);
++  assert.equal(alt.canManageByRole('SalesManager'), false);
++  assert.equal(alt.canManageByRole('Sales'), false);
++});
++
++test('أدوار الاعتماد: مدير الحسابات ومدير المبيعات والأدمن فقط', () => {
++  assert.equal(alt.canApproveByRole('AccountManager'), true);
++  assert.equal(alt.canApproveByRole('SalesManager'), true);
++  assert.equal(alt.canApproveByRole('Admin'), true);
++  assert.equal(alt.canApproveByRole('factory'), false);
++  assert.equal(alt.canApproveByRole('Account'), false);
++});
++
++test('سياسات المسارات تطابق دوال الأدوار النقية', () => {
++  for (const role of ['Admin', 'AccountManager', 'Account', 'factory', 'SalesManager', 'Sales']) {
++    assert.equal(productPolicy.canManageAlternatives(authAs(role)), alt.canManageByRole(role), role);
++    assert.equal(productPolicy.canApproveAlternatives(authAs(role)), alt.canApproveByRole(role), role);
++    assert.equal(productPolicy.canSeeAlternatives(authAs(role)), alt.canSeeByRole(role), role);
++  }
++});
++
++// ═══════════════ ٤) قواعد الحالة ═══════════════
++
++test('المعتمد لا يُعدَّل ولا يُحذف، والأساسي لا يُحذف', () => {
++  assert.equal(alt.canModifyAlternative({ status: 'Approved', isPrimary: true }), false);
++  assert.equal(alt.canModifyAlternative({ status: 'Proposed', isPrimary: false }), true);
++  assert.equal(alt.canModifyAlternative({ Status: 'Rejected' }), true);
++  assert.equal(alt.canDeleteAlternative({ status: 'Approved', isPrimary: true }), false);
++  assert.equal(alt.canDeleteAlternative({ status: 'Proposed', isPrimary: true }), false);
++  assert.equal(alt.canDeleteAlternative({ status: 'Proposed', isPrimary: false }), true);
++  assert.equal(alt.canDeleteAlternative({ status: 'Rejected', isPrimary: false }), true);
++});
++
++test('تعديل المرفوض يعيده مقترحًا وغيره يبقى على حاله', () => {
++  assert.equal(alt.statusAfterSave('Rejected'), 'Proposed');
++  assert.equal(alt.statusAfterSave('Proposed'), 'Proposed');
++});
++
++// ═══════════════ ٥) آثار الاعتماد ═══════════════
++
++test('صفوف تاريخ الاعتماد: المتغير فقط بأنواع Alternative_*', () => {
++  const oldProduct = {
++    PurchasePriceCClass: 100, PurchasePrice: 200, PurchasePriceElite: 300,
++    SuggestedSalePriceCClass: 150, SuggestedSalePrice: 300, SuggestedSalePriceElite: 450,
++    Period: 30,
++  };
++  const rows = alt.buildApprovalHistoryRows(oldProduct, {
++    CClass: { cost: 100, sale: 150 },
++    Premium: { cost: 250, sale: 400 },
++    Elite: { cost: 300, sale: 450 },
++    period: 45,
++  }, 'بديل زان');
++  const types = rows.map((r) => r.priceType).sort();
++  assert.deepEqual(types, [
++    'Alternative_Manufacturing_Period',
++    'Alternative_Premium_Cost',
++    'Alternative_Premium_Sale',
++  ]);
++  const periodRow = rows.find((r) => r.priceType === 'Alternative_Manufacturing_Period');
++  assert.equal(periodRow.oldPrice, 30);
++  assert.equal(periodRow.newPrice, 45);
++  assert.match(periodRow.changeReason, /بديل زان/);
++});
++
++test('وصف تصنيع الاعتماد يُبنى من المواصفات والملاحظات', () => {
++  assert.equal(
++    alt.buildApprovedManufacturingNotes({ SpecificationSummary: 'خشب زان', ManufacturingDescription: 'دهان مطفي' }),
++    'المواصفة المعتمدة: خشب زان\nملاحظات التصنيع: دهان مطفي'
++  );
++  assert.equal(alt.buildApprovedManufacturingNotes({ SpecificationSummary: '', ManufacturingDescription: '' }), null);
++  assert.equal(
++    alt.buildApprovedManufacturingNotes({ SpecificationSummary: 'زان', ManufacturingDescription: null }),
++    'المواصفة المعتمدة: زان'
++  );
++});
+diff --git a/modules/products/products-transitions.test.js b/modules/products/products-transitions.test.js
+new file mode 100644
+index 0000000..ae31dcc
+--- /dev/null
++++ b/modules/products/products-transitions.test.js
+@@ -0,0 +1,479 @@
++// اختبارات إجراءات عمل التسعير (انتقالات ProductPricingTransitions):
++// ١) تصفية العرض بالحالة والدور + عنوان الإجراء (مرآة ProductForm)
++// ٢) التحقق من التنفيذ: حالة خاطئة / دور غير مسموح / بوابة الخدمة /
++//    شرط حالة الخدمة (نصوص ProductService في بلازور)
++// ٣) بوابة EnsureProductWorkflow في سياسات المنتجات
++// ٤) التنفيذ الفعلي ضد قاعدة وهمية عاملة: انتقال مباشر يغيّر الحالة
++//    ويكتب التدقيق، طلب تعديل تكلفة، اعتماد تكلفة يعيد حساب البيع
++//    بالنسب، واعتماد تعديل بيع يطبّق الطلبات المعلّقة
++// التشغيل: node --test modules/products/products-transitions.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++// ── قاعدة بيانات وهمية عاملة قبل تحميل الاستعلامات ──────────────
++function makeType(name) {
++  const fn = (...args) => ({ __type: name, args });
++  fn.MAX = 'MAX';
++  return fn;
++}
++
++const DB = {
++  product: null,
++  transitions: [],
++  requests: [],
++  margins: null,
++  priceHistory: [],
++  audit: [],
++};
++
++function resetDB() {
++  DB.product = null;
++  DB.transitions = [];
++  DB.requests = [];
++  DB.margins = null;
++  DB.priceHistory = [];
++  DB.audit = [];
++}
++
++function dispatch(text, params) {
++  const sqlText = String(text).replace(/\s+/g, ' ');
++  if (sqlText.includes("OBJECT_ID('dbo.ProductPricingTransitions')")) {
++    return { recordset: [{ ObjId: 101 }] };
++  }
++  if (sqlText.includes("OBJECT_ID('dbo.AuditLogs')")) {
++    return { recordset: [{ ObjId: 202 }] };
++  }
++  if (sqlText.includes('FROM ProductPricingTransitions WHERE TransitionID')) {
++    const row = DB.transitions.find((t) => t.TransitionID === params.transitionId);
++    return { recordset: row ? [{ ...row }] : [] };
++  }
++  if (sqlText.includes('FROM ProductPricingTransitions t')) {
++    return { recordset: DB.transitions.map((t) => ({ ...t })) };
++  }
++  if (sqlText.includes('SELECT ProductID, PricingStatusID FROM Products')) {
++    if (!DB.product) return { recordset: [] };
++    return {
++      recordset: [{ ProductID: DB.product.ProductID, PricingStatusID: DB.product.PricingStatusID }],
++    };
++  }
++  if (sqlText.includes('FROM Products WITH (UPDLOCK, ROWLOCK)') || sqlText.includes('SELECT * FROM Products WHERE')) {
++    return { recordset: DB.product ? [{ ...DB.product }] : [] };
++  }
++  if (sqlText.includes('FROM PriceChangeRequests WITH (UPDLOCK, ROWLOCK)')) {
++    return {
++      recordset: DB.requests
++        .filter((r) => r.ProductID === params.productId && r.Status === 'Pending')
++        .map((r) => ({ ...r })),
++    };
++  }
++  if (sqlText.includes('FROM PricingMargins')) {
++    return { recordset: DB.margins ? [{ ...DB.margins }] : [] };
++  }
++  if (sqlText.includes('UPDATE Products SET')) {
++    if (!DB.product || DB.product.PricingStatusID !== params.fromStatus) {
++      return { recordset: [], rowsAffected: [0] };
++    }
++    for (const [key, value] of Object.entries(params)) {
++      if (key.startsWith('sale_')) DB.product[key.slice(5)] = value;
++    }
++    DB.product.PricingStatusID = params.toStatus;
++    return { recordset: [], rowsAffected: [1] };
++  }
++  if (sqlText.includes('UPDATE PriceChangeRequests')) {
++    const row = DB.requests.find((r) => r.RequestID === params.requestId);
++    if (row) {
++      row.Status = 'Approved';
++      row.ReviewedBy = params.username;
++      row.ReviewedAt = new Date();
++    }
++    return { recordset: [], rowsAffected: [row ? 1 : 0] };
++  }
++  if (sqlText.includes('INSERT INTO PriceHistory')) {
++    DB.priceHistory.push({
++      ProductID: params.productId,
++      PriceType: params.priceType,
++      OldPrice: params.oldPrice,
++      NewPrice: params.newPrice,
++      ChangedBy: params.changedBy,
++      ChangeReason: params.reason,
++    });
++    return { recordset: [], rowsAffected: [1] };
++  }
++  if (sqlText.includes('INSERT INTO AuditLogs')) {
++    DB.audit.push({
++      ActionType: params.action,
++      PrimaryKeyValue: params.key,
++      OldData: params.oldData,
++      NewData: params.newData,
++      AccessUserName: params.username,
++    });
++    return { recordset: [], rowsAffected: [1] };
++  }
++  throw new Error(`استعلام غير متوقع في الاختبارات: ${sqlText.slice(0, 120)}`);
++}
++
++class FakeRequest {
++  constructor() {
++    this.params = {};
++  }
++  input(name, type, value) {
++    this.params[name] = value !== undefined ? value : type;
++    return this;
++  }
++  async query(text) {
++    return dispatch(text, this.params);
++  }
++}
++
++class FakeTransaction {
++  async begin() {}
++  async commit() {}
++  async rollback() {}
++  request() {
++    return new FakeRequest();
++  }
++}
++
++const fakePool = { request: () => new FakeRequest() };
++const fakeSql = {
++  Int: makeType('Int'),
++  BigInt: makeType('BigInt'),
++  NVarChar: makeType('NVarChar'),
++  VarChar: makeType('VarChar'),
++  Decimal: makeType('Decimal'),
++  Float: makeType('Float'),
++  Bit: makeType('Bit'),
++  DateTime: makeType('DateTime'),
++  MAX: 'MAX',
++  Transaction: FakeTransaction,
++};
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = {
++  id: dbPath,
++  filename: dbPath,
++  loaded: true,
++  exports: { sql: fakeSql, connectDB: async () => fakePool },
++};
++const firebasePath = require.resolve('../../core/firebase');
++require.cache[firebasePath] = {
++  id: firebasePath,
++  filename: firebasePath,
++  loaded: true,
++  exports: { sendPushNotification: async () => {}, isFirebaseReady: () => false },
++};
++
++const wf = require('./pricing-workflow');
++const queries = require('./products.queries');
++const { products: productPolicy } = require('../../shared/authorization.policy');
++
++function baseProduct(overrides = {}) {
++  return {
++    ProductID: 42,
++    ProductName: 'طاولة أندلس',
++    PricingStatusID: 1,
++    PurchasePriceCClass: null,
++    PurchasePrice: null,
++    PurchasePriceElite: null,
++    SuggestedSalePriceCClass: null,
++    SuggestedSalePrice: null,
++    SuggestedSalePriceElite: null,
++    CreatedBy: 'seller1',
++    ...overrides,
++  };
++}
++
++// ═══════════════ ١) تصفية العرض وعنوان الإجراء ═══════════════
++
++const SAMPLE_ROWS = [
++  { TransitionID: 1, FromStatusID: 1, ToStatusID: 2, AllowedRole: 'factory', RequiresApproval: false, ToStatusName: 'WaitingForPricing' },
++  { TransitionID: 2, FromStatusID: 1, ToStatusID: 3, AllowedRole: 'Admin', RequiresApproval: false, ToStatusName: 'Priced' },
++  { TransitionID: 3, FromStatusID: 3, ToStatusID: 7, AllowedRole: 'Sales', RequiresApproval: true, ToStatusName: 'SalePriceChangeRequested' },
++];
++
++test('تصفية العرض: من الحالة الحالية وللدور المطابق فقط (بلا حساسية لحالة الأحرف)', () => {
++  const forFactory = wf.filterTransitionsForRole(SAMPLE_ROWS, 1, 'Factory');
++  assert.equal(forFactory.length, 1);
++  assert.equal(forFactory[0].transitionId, 1);
++  assert.equal(forFactory[0].toStatusName, 'WaitingForPricing');
++  assert.equal(forFactory[0].toStatusLabel, 'بانتظار التسعير');
++  assert.equal(forFactory[0].actionLabel, 'بانتظار التسعير'); // اسم لاتيني → العربي
++  assert.equal(forFactory[0].requiresApproval, false);
++
++  const forSales = wf.filterTransitionsForRole(SAMPLE_ROWS, 3, 'sales');
++  assert.equal(forSales.length, 1);
++  assert.equal(forSales[0].transitionId, 3);
++  assert.equal(forSales[0].requiresApproval, true);
++  assert.equal(forSales[0].toStatusLabel, 'طلب تعديل سعر البيع');
++
++  assert.deepEqual(wf.filterTransitionsForRole(SAMPLE_ROWS, 1, 'Sales'), []);
++  assert.deepEqual(wf.filterTransitionsForRole(SAMPLE_ROWS, 5, 'Admin'), []);
++});
++
++test('عنوان الإجراء: لاتيني → عربي، وغير اللاتيني كما هو، والفارغ عربي', () => {
++  assert.equal(wf.actionTitle(2, 'WaitingForPricing'), 'بانتظار التسعير');
++  assert.equal(wf.actionTitle(2, 'اسم عربي مخصص'), 'اسم عربي مخصص');
++  assert.equal(wf.actionTitle(2, null), 'بانتظار التسعير');
++  assert.equal(wf.actionTitle(2, '  '), 'بانتظار التسعير');
++});
++
++// ═══════════════ ٢) التحقق من التنفيذ ═══════════════
++
++test('التحقق: انتقال من حالة خاطئة يُرفض بحالة صريحة', () => {
++  const result = wf.validateTransitionExecution({
++    productStatusId: 3,
++    transition: SAMPLE_ROWS[0], // من 1
++    userRole: 'factory',
++    canUseWorkflowServices: false,
++  });
++  assert.equal(result.ok, false);
++  assert.equal(result.code, 'TRANSITION_STATE');
++});
++
++test('التحقق: دور غير مسموح يُرفض', () => {
++  const result = wf.validateTransitionExecution({
++    productStatusId: 1,
++    transition: SAMPLE_ROWS[0],
++    userRole: 'Sales',
++    canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, false);
++  assert.equal(result.code, 'ROLE');
++});
++
++test('التحقق: مسار خدمة بلا بوابة يُرفض، وبالبوابة يمر', () => {
++  const transition = { TransitionID: 9, FromStatusID: 3, ToStatusID: 8, AllowedRole: 'AccountManager' };
++  const blocked = wf.validateTransitionExecution({
++    productStatusId: 3, transition, userRole: 'AccountManager', canUseWorkflowServices: false,
++  });
++  assert.equal(blocked.ok, false);
++  assert.equal(blocked.code, 'SERVICE_GATE');
++  assert.equal(blocked.message, 'غير مصرح لك بتنفيذ هذا الإجراء على المنتجات.');
++
++  const allowed = wf.validateTransitionExecution({
++    productStatusId: 3, transition, userRole: 'accountmanager', canUseWorkflowServices: true,
++  });
++  assert.equal(allowed.ok, true);
++  assert.equal(allowed.kind, 'requestCostChange');
++});
++
++test('التحقق: شرط حالة الخدمة بنص بلازور (طلب بيع من غير «تم التسعير»)', () => {
++  const transition = { TransitionID: 10, FromStatusID: 5, ToStatusID: 7, AllowedRole: 'SalesManager' };
++  const result = wf.validateTransitionExecution({
++    productStatusId: 5, transition, userRole: 'SalesManager', canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, false);
++  assert.equal(result.code, 'SERVICE_STATE');
++  assert.equal(result.message, 'لا يمكن طلب تعديل في هذه الحالة');
++});
++
++test('التحقق: الانتقال المباشر لا يحتاج بوابة الخدمة', () => {
++  const result = wf.validateTransitionExecution({
++    productStatusId: 1,
++    transition: SAMPLE_ROWS[0],
++    userRole: 'factory',
++    canUseWorkflowServices: false,
++  });
++  assert.equal(result.ok, true);
++  assert.equal(result.kind, 'directStatusChange');
++});
++
++// ═══════════════ ٣) بوابة السياسات ═══════════════
++
++test('بوابة EnsureProductWorkflow: أدوار بلازور وClaim التحرير فقط', () => {
++  const authAs = (role, claims = new Set()) => ({ userId: 1, username: 't', role, claims });
++  assert.equal(productPolicy.canUsePricingWorkflow(authAs('Admin')), true);
++  assert.equal(productPolicy.canUsePricingWorkflow(authAs('AccountManager')), true);
++  assert.equal(productPolicy.canUsePricingWorkflow(authAs('SalesManager')), true);
++  assert.equal(productPolicy.canUsePricingWorkflow(authAs('Sales', new Set(['frm_ProductList:Edit']))), true);
++  assert.equal(productPolicy.canUsePricingWorkflow(authAs('Sales')), false);
++  assert.equal(productPolicy.canUsePricingWorkflow(authAs('factory')), false);
++  assert.equal(productPolicy.canUsePricingWorkflow(authAs('Account')), false);
++});
++
++// ═══════════════ ٤) التنفيذ ضد القاعدة الوهمية ═══════════════
++
++test('تنفيذ مباشر: يغيّر الحالة ويكتب تدقيق UPDATE بلقطتين قبل/بعد', async () => {
++  resetDB();
++  DB.product = baseProduct();
++  DB.transitions = SAMPLE_ROWS;
++  const result = await queries.executeProductPricingTransition(42, 1, {
++    username: 'factoryUser', userRole: 'factory', canUseWorkflowServices: false,
++  });
++  assert.equal(result.ok, true);
++  assert.equal(result.kind, 'directStatusChange');
++  assert.equal(result.newStatusId, 2);
++  assert.equal(result.notification, null);
++  assert.equal(DB.product.PricingStatusID, 2);
++  assert.equal(DB.audit.length, 1);
++  assert.equal(DB.audit[0].ActionType, 'UPDATE');
++  assert.equal(DB.audit[0].PrimaryKeyValue, '42');
++  assert.match(DB.audit[0].OldData, /"PricingStatusID":1/);
++  assert.match(DB.audit[0].NewData, /"PricingStatusID":2/);
++});
++
++test('تنفيذ بدور غير مسموح: رفض صريح ولا تغيير ولا تدقيق', async () => {
++  resetDB();
++  DB.product = baseProduct();
++  DB.transitions = SAMPLE_ROWS;
++  const result = await queries.executeProductPricingTransition(42, 1, {
++    username: 'salesUser', userRole: 'Sales', canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, false);
++  assert.equal(result.code, 'ROLE');
++  assert.equal(DB.product.PricingStatusID, 1);
++  assert.equal(DB.audit.length, 0);
++});
++
++test('تنفيذ من حالة خاطئة (سباق): رفض صريح ولا تغيير', async () => {
++  resetDB();
++  DB.product = baseProduct({ PricingStatusID: 3 });
++  DB.transitions = SAMPLE_ROWS;
++  const result = await queries.executeProductPricingTransition(42, 1, {
++    username: 'factoryUser', userRole: 'factory', canUseWorkflowServices: false,
++  });
++  assert.equal(result.ok, false);
++  assert.equal(result.code, 'TRANSITION_STATE');
++  assert.equal(DB.product.PricingStatusID, 3);
++  assert.equal(DB.audit.length, 0);
++});
++
++test('تنفيذ: منتج غير موجود وانتقال غير موجود بأكواد صريحة', async () => {
++  resetDB();
++  DB.transitions = SAMPLE_ROWS;
++  const noProduct = await queries.executeProductPricingTransition(42, 1, {
++    username: 'x', userRole: 'factory', canUseWorkflowServices: false,
++  });
++  assert.equal(noProduct.code, 'NOT_FOUND');
++
++  DB.product = baseProduct();
++  const noTransition = await queries.executeProductPricingTransition(42, 999, {
++    username: 'x', userRole: 'factory', canUseWorkflowServices: false,
++  });
++  assert.equal(noTransition.code, 'TRANSITION_NOT_FOUND');
++});
++
++test('طلب تعديل تكلفة: حالة 8 + تدقيق بلازور + إشعار المصنع، وبلا بوابة يُرفض', async () => {
++  resetDB();
++  DB.product = baseProduct({ PricingStatusID: 3 });
++  DB.transitions = [
++    { TransitionID: 20, FromStatusID: 3, ToStatusID: 8, AllowedRole: 'SalesManager', RequiresApproval: false },
++  ];
++  const blocked = await queries.executeProductPricingTransition(42, 20, {
++    username: 'sm', userRole: 'SalesManager', canUseWorkflowServices: false,
++  });
++  assert.equal(blocked.ok, false);
++  assert.equal(blocked.code, 'SERVICE_GATE');
++  assert.equal(DB.product.PricingStatusID, 3);
++
++  const result = await queries.executeProductPricingTransition(42, 20, {
++    username: 'sm', userRole: 'SalesManager', canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, true);
++  assert.equal(DB.product.PricingStatusID, 8);
++  assert.equal(DB.audit.length, 1);
++  assert.equal(DB.audit[0].ActionType, 'طلب تعديل التكلفة');
++  assert.equal(result.notification.target, 'factory');
++  assert.equal(result.notification.title, 'طلب تعديل تكلفة');
++});
++
++test('طلب تعديل سعر بيع: حالة 7 وإشعار مدير المبيعات وبلا صفوف طلبات مُختلقة', async () => {
++  resetDB();
++  DB.product = baseProduct({ PricingStatusID: 3, SuggestedSalePrice: 1500 });
++  DB.transitions = [
++    { TransitionID: 21, FromStatusID: 3, ToStatusID: 7, AllowedRole: 'SalesManager', RequiresApproval: true },
++  ];
++  const result = await queries.executeProductPricingTransition(42, 21, {
++    username: 'sm', userRole: 'SalesManager', canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, true);
++  assert.equal(DB.product.PricingStatusID, 7);
++  assert.equal(DB.requests.length, 0); // الطلبات تُنشأ من تدفق قائمة الأسعار
++  assert.equal(DB.audit[0].ActionType, 'طلب تعديل سعر البيع');
++  assert.equal(result.notification.target, 'SalesManager');
++});
++
++test('اعتماد تعديل التكلفة: إعادة حساب البيع بالنسب وصفوف تاريخ بسبب بلازور', async () => {
++  resetDB();
++  DB.product = baseProduct({
++    PricingStatusID: 8,
++    PurchasePrice: 1000, SuggestedSalePrice: 1400,
++    PurchasePriceElite: 2000, SuggestedSalePriceElite: 3000,
++  });
++  DB.margins = { MarginID: 5, CClassMargin: 40, PremiumMargin: 50, EliteMargin: 25 };
++  DB.transitions = [
++    { TransitionID: 22, FromStatusID: 8, ToStatusID: 3, AllowedRole: 'factory', RequiresApproval: false },
++  ];
++  const result = await queries.executeProductPricingTransition(42, 22, {
++    username: 'factoryUser', userRole: 'factory', canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, true);
++  assert.equal(DB.product.PricingStatusID, 3);
++  assert.equal(DB.product.SuggestedSalePrice, 1500); // 1000 + 50%
++  assert.equal(DB.product.SuggestedSalePriceElite, 2500); // 2000 + 25%
++  assert.equal(DB.priceHistory.length, 2);
++  const premiumRow = DB.priceHistory.find((r) => r.PriceType === 'Premium');
++  assert.equal(premiumRow.OldPrice, 1400);
++  assert.equal(premiumRow.NewPrice, 1500);
++  assert.equal(premiumRow.ChangeReason, 'تعديل تكلفة بواسطة المصنع');
++  assert.equal(DB.audit[0].ActionType, 'تعديل سعر التكلفة');
++  assert.equal(result.notification.target, 'seller1');
++});
++
++test('اعتماد تعديل تكلفة بلا نسب مفعّلة: رفض بنص بلازور', async () => {
++  resetDB();
++  DB.product = baseProduct({ PricingStatusID: 8, PurchasePrice: 1000 });
++  DB.margins = null;
++  DB.transitions = [
++    { TransitionID: 22, FromStatusID: 8, ToStatusID: 3, AllowedRole: 'factory', RequiresApproval: false },
++  ];
++  const result = await queries.executeProductPricingTransition(42, 22, {
++    username: 'factoryUser', userRole: 'factory', canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, false);
++  assert.equal(result.code, 'NO_MARGINS');
++  assert.equal(result.message, 'لا توجد نسب ربح مفعلة');
++  assert.equal(DB.product.PricingStatusID, 8);
++});
++
++test('اعتماد تعديل سعر البيع: تطبيق الطلبات المعلّقة واعتمادها وتاريخها', async () => {
++  resetDB();
++  DB.product = baseProduct({ PricingStatusID: 7, SuggestedSalePrice: 1000 });
++  DB.requests = [
++    { RequestID: 55, ProductID: 42, PriceType: 'Premium', CurrentPrice: 1000, RequestedPrice: 1200, Status: 'Pending', RequestedBy: 'seller1' },
++    { RequestID: 56, ProductID: 42, PriceType: 'Manufacturing_Period', CurrentPrice: 10, RequestedPrice: 12, Status: 'Pending', RequestedBy: 'seller1' },
++  ];
++  DB.transitions = [
++    { TransitionID: 23, FromStatusID: 7, ToStatusID: 3, AllowedRole: 'SalesManager', RequiresApproval: false },
++  ];
++  const result = await queries.executeProductPricingTransition(42, 23, {
++    username: 'sm', userRole: 'SalesManager', canUseWorkflowServices: true,
++  });
++  assert.equal(result.ok, true);
++  assert.equal(DB.product.PricingStatusID, 3);
++  assert.equal(DB.product.SuggestedSalePrice, 1200);
++  const approved = DB.requests.find((r) => r.RequestID === 55);
++  assert.equal(approved.Status, 'Approved');
++  assert.equal(approved.ReviewedBy, 'sm');
++  // أنواع غير البيع لا يمسّها مسار بلازور — تبقى معلّقة كما هي
++  assert.equal(DB.requests.find((r) => r.RequestID === 56).Status, 'Pending');
++  assert.equal(DB.priceHistory.length, 1);
++  assert.equal(DB.priceHistory[0].ChangeReason, 'موافقة مدير المبيعات على تعديل السعر');
++  assert.equal(DB.audit[0].ActionType, 'موافقة على تعديل سعر البيع');
++  assert.equal(result.notification.target, 'seller1');
++});
++
++test('جلب الانتقالات: حالة المنتج الحالية وصفوف الجدول، ومنتج غائب يُعلَم', async () => {
++  resetDB();
++  DB.product = baseProduct({ PricingStatusID: 3 });
++  DB.transitions = SAMPLE_ROWS;
++  const data = await queries.getProductPricingTransitions(42);
++  assert.equal(data.productFound, true);
++  assert.equal(data.pricingStatusId, 3);
++  assert.equal(data.rows.length, 3);
++
++  resetDB();
++  const missing = await queries.getProductPricingTransitions(42);
++  assert.equal(missing.productFound, false);
++});
+diff --git a/modules/products/products-workflow.test.js b/modules/products/products-workflow.test.js
+new file mode 100644
+index 0000000..0114003
+--- /dev/null
++++ b/modules/products/products-workflow.test.js
+@@ -0,0 +1,106 @@
++// اختبارات سير التسعير — بلا قاعدة بيانات حية:
++// ١) نصوص الحالات الثماني وتلميحاتها (بلازور GetStatusText/ActionHint)
++// ٢) تسميات أنواع الأسعار في سجل التغييرات (FormatPriceType + أنواع
++//    الـ API واعتماد البدائل) والأنواع المخفية من السجل
++// ٣) ملخص التدقيق السريع (GetAuditSummary) ونص الإجراء
++// التشغيل: node --test modules/products/products-workflow.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++const wf = require('./pricing-workflow');
++
++// ═══════════════ ١) الحالات ═══════════════
++
++test('نصوص الحالات الثماني كما في بلازور حرفيًا', () => {
++  assert.equal(wf.statusLabel(1), 'مسودة');
++  assert.equal(wf.statusLabel(2), 'بانتظار التسعير');
++  assert.equal(wf.statusLabel(3), 'تم التسعير');
++  assert.equal(wf.statusLabel(4), 'طلب تعديل السعر');
++  assert.equal(wf.statusLabel(5), 'السعر معتمد');
++  assert.equal(wf.statusLabel(6), 'لا يمكن التسعير');
++  assert.equal(wf.statusLabel(7), 'طلب تعديل سعر البيع');
++  assert.equal(wf.statusLabel(8), 'طلب تعديل التكلفة');
++  assert.equal(wf.statusName(7), 'SalePriceChangeRequested');
++  assert.match(wf.statusHint(6), /المصنع امتنع/);
++});
++
++// ═══════════════ ٢) سجل تغييرات التسعير ═══════════════
++
++test('الأنواع المخفية من السجل هي أوراق التكلفة وبنودها فقط', () => {
++  assert.deepEqual(wf.HIDDEN_HISTORY_TYPES, ['CostSheet', 'CostPart']);
++});
++
++test('تسميات أنواع الأسعار: بلازور والـ API والبدائل', () => {
++  assert.equal(wf.priceTypeLabel('CClass_Cost'), 'تكلفة ستاندرد');
++  assert.equal(wf.priceTypeLabel('Premium_Sale'), 'بيع بريميوم');
++  assert.equal(wf.priceTypeLabel('Elite_Cost'), 'تكلفة إيليت');
++  assert.equal(wf.priceTypeLabel('RequestChange'), 'طلب تعديل');
++  assert.equal(wf.priceTypeLabel('Alt_Premium_Sale'), 'بيع بديل بريميوم');
++  assert.equal(wf.priceTypeLabel('Alternative_Premium_Cost'), 'تكلفة بديل بريميوم');
++  assert.equal(wf.priceTypeLabel('Alternative_Manufacturing_Period'), 'مدة تصنيع بديل');
++  assert.equal(wf.priceTypeLabel('PurchasePrice'), 'تكلفة بريميوم');
++  assert.equal(wf.priceTypeLabel('SalePriceElite'), 'بيع إيليت');
++  assert.equal(wf.priceTypeLabel('Status: مسودة -> تم التسعير'), 'تغيير حالة التسعير');
++  assert.equal(wf.priceTypeLabel('SomethingElse'), 'SomethingElse');
++  assert.equal(wf.priceTypeLabel(null), 'غير محدد');
++});
++
++// ═══════════════ ٣) تصنيف الانتقالات ═══════════════
++
++test('تصنيف الانتقالات يطابق مسارات ChangeStatus الخاصة', () => {
++  assert.equal(wf.classifyTransition(3, 7), 'requestSalePriceChange');
++  assert.equal(wf.classifyTransition(1, 7), 'requestSalePriceChange');
++  assert.equal(wf.classifyTransition(3, 8), 'requestCostChange');
++  assert.equal(wf.classifyTransition(7, 3), 'salePriceDecision');
++  assert.equal(wf.classifyTransition(8, 3), 'approveCostChange');
++  assert.equal(wf.classifyTransition(1, 2), 'directStatusChange');
++  assert.equal(wf.classifyTransition(2, 6), 'directStatusChange');
++  assert.equal(wf.classifyTransition(4, 5), 'directStatusChange');
++});
++
++test('أسماء إجراءات التدقيق للانتقالات بنصوص بلازور', () => {
++  assert.equal(wf.auditActionForTransition('requestSalePriceChange'), 'طلب تعديل سعر البيع');
++  assert.equal(wf.auditActionForTransition('requestCostChange'), 'طلب تعديل التكلفة');
++  assert.equal(wf.auditActionForTransition('salePriceDecision', { approved: true }), 'موافقة على تعديل سعر البيع');
++  assert.equal(wf.auditActionForTransition('salePriceDecision', { approved: false }), 'رفض تعديل سعر البيع');
++  assert.equal(wf.auditActionForTransition('approveCostChange', { isFirstCostEntry: true }), 'إدخال سعر التكلفة لأول مرة');
++  assert.equal(wf.auditActionForTransition('approveCostChange', { isFirstCostEntry: false }), 'تعديل سعر التكلفة');
++  assert.equal(wf.auditActionForTransition('directStatusChange'), 'UPDATE');
++});
++
++// ═══════════════ ٤) التدقيق ═══════════════
++
++test('نص إجراء التدقيق: الإنجليزي يُترجم والعربي يمر كما هو', () => {
++  assert.equal(wf.auditActionLabel('INSERT'), 'إنشاء المنتج');
++  assert.equal(wf.auditActionLabel('update'), 'تعديل المنتج');
++  assert.equal(wf.auditActionLabel('DELETE'), 'حذف المنتج');
++  assert.equal(wf.auditActionLabel('طلب تعديل سعر البيع'), 'طلب تعديل سعر البيع');
++  assert.equal(wf.auditActionLabel(null), 'إجراء');
++});
++
++test('ملخص التدقيق: الحقول المتغيرة بأسمائها العربية وأول ٣ فقط', () => {
++  const oldData = JSON.stringify({ ProductName: 'أ', PurchasePrice: 100, Period: 10, SuggestedSalePrice: 200 });
++  const newData = JSON.stringify({ ProductName: 'ب', PurchasePrice: 150, Period: 10, SuggestedSalePrice: 260 });
++  const summary = wf.auditSummary(oldData, newData);
++  assert.match(summary, /^تغيير في: /);
++  assert.match(summary, /اسم المنتج/);
++  assert.match(summary, /تكلفة بريميوم/);
++  assert.match(summary, /بيع بريميوم/);
++});
++
++test('ملخص التدقيق: أكثر من ٣ تغييرات تُختصر بعدّاد', () => {
++  const oldData = JSON.stringify({ ProductName: 'أ', PurchasePrice: 1, PurchasePriceElite: 1, SuggestedSalePrice: 1, Period: 1 });
++  const newData = JSON.stringify({ ProductName: 'ب', PurchasePrice: 2, PurchasePriceElite: 2, SuggestedSalePrice: 2, Period: 2 });
++  assert.match(wf.auditSummary(oldData, newData), /\+2 أخرى/);
++});
++
++test('ملخص التدقيق: إنشاء بلا قديم، وبيانات فاسدة تعني فراغًا', () => {
++  assert.match(wf.auditSummary(null, JSON.stringify({ ProductName: 'ب' })), /^إدخال: اسم المنتج/);
++  assert.equal(wf.auditSummary('not json', 'also not'), '');
++  assert.equal(wf.auditSummary(null, null), '');
++  assert.equal(
++    wf.auditSummary(JSON.stringify({ ProductName: 'أ' }), JSON.stringify({ ProductName: 'أ' })),
++    ''
++  );
++});
+diff --git a/modules/products/products.controller.js b/modules/products/products.controller.js
+index 45c56c6..b81eef2 100644
+--- a/modules/products/products.controller.js
++++ b/modules/products/products.controller.js
+@@ -1,6 +1,10 @@
+ const { sql, connectDB } = require('../../core/database');
+ const productsQueries = require('./products.queries');
+ const factoryCost = require('./factory-cost.sheet');
++const factoryAlternatives = require('./factory-alternatives');
++const pricingWorkflow = require('./pricing-workflow');
++const { products: productsPolicy } = require('../../shared/authorization.policy');
++const pricingQueries = require('../pricing/pricing.queries');
+ const notificationsQueries = require('../notifications/notifications.queries');
+ const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
+ const multer = require('multer');
+@@ -293,7 +297,8 @@ async function deleteImage(req, res) {
+   }
+ }
+ 
+-// حفظ مكونات المنتج
++// حفظ مكونات المنتج — بنوعي بلازور: قطعة تُسجَّل هنا بمتغيراتها،
++// أو قطعة مسجلة كمنتج (LinkedProductId)، مع الكمية والملحوظة
+ async function saveComponents(req, res) {
+   try {
+     const { id } = req.params;
+@@ -303,17 +308,481 @@ async function saveComponents(req, res) {
+       return errorResponse(res, 'المكونات مطلوبة', 400);
+     }
+ 
+-    await productsQueries.saveProductComponents(id, components, createdBy);
++    const normalized = components.map((comp) => ({
++      componentId: comp.componentId ?? comp.ComponentId ?? null,
++      componentName: comp.componentName ?? comp.ComponentName ?? '',
++      quantity: parseInt(comp.quantity ?? comp.Quantity, 10) || 1,
++      componentKind: comp.componentKind ?? comp.ComponentKind ?? null,
++      linkedProductId: comp.linkedProductId ?? comp.LinkedProductId ?? null,
++      specNote: comp.specNote ?? comp.SpecNote ?? null,
++    })).filter((comp) => String(comp.componentName).trim() !== '' || comp.linkedProductId);
++
++    const saved = await productsQueries.saveProductComponents(id, normalized, createdBy);
+ 
+     return res.json({
+       success: true,
+-      message: 'تم حفظ المكونات بنجاح'
++      message: 'تم حفظ المكونات بنجاح',
++      components: saved,
+     });
+   } catch (err) {
+     console.error('خطأ في حفظ المكونات:', err);
+     return errorResponse(res, 'فشل حفظ المكونات', 500, err.message);
+   }
+ }
++
++// ═══════════════════════════════════════════════════════════════
++// صور المكونات — مرآة بلازور: ملف في uploads/component-images وصف في
++// ComponentImages بنوع (Drawing/Manufacturing/Final)، حتى 5MB للصورة
++// ═══════════════════════════════════════════════════════════════
++
++const COMPONENT_IMG_FOLDER = 'uploads/component-images';
++const uploadComponentImage = multer({
++  storage: multer.memoryStorage(),
++  limits: { fileSize: 5 * 1024 * 1024 },
++  fileFilter: (req, file, cb) => {
++    const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
++    const ext = path.extname(file.originalname || '').toLowerCase();
++    if (!allowed.includes(ext)) {
++      return cb(new Error('صيغة الصورة غير مدعومة'));
++    }
++    cb(null, true);
++  }
++}).single('image');
++
++async function addComponentImage(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    const componentId = parseInt(req.params.componentId, 10);
++    if (!Number.isInteger(productId) || !Number.isInteger(componentId)) {
++      return errorResponse(res, 'معرّفات غير صالحة', 400);
++    }
++    const product = await productsQueries.getProductById(productId);
++    if (!product) return notFoundResponse(res, 'المنتج غير موجود');
++    const owns = (product.components || []).some((c) => c.ComponentID === componentId);
++    if (!owns) return notFoundResponse(res, 'المكون غير موجود في هذا المنتج');
++    if (!req.file) return errorResponse(res, 'لم يتم إرسال صورة', 400);
++
++    const dir = path.join(COMPONENT_IMG_FOLDER, String(componentId));
++    fs.mkdirSync(dir, { recursive: true });
++    const ext = path.extname(req.file.originalname || '').toLowerCase() || '.jpg';
++    const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
++    const relativePath = path.posix.join(COMPONENT_IMG_FOLDER, String(componentId), fileName);
++    fs.writeFileSync(path.join(dir, fileName), req.file.buffer);
++
++    const result = await productsQueries.addComponentImage(
++      componentId, relativePath, req.body?.kind || 'Final'
++    );
++    if (!result.supported) {
++      try { fs.unlinkSync(path.join(dir, fileName)); } catch (_) { /* ignore */ }
++      return errorResponse(res, 'صور المكونات غير مهيأة في قاعدة البيانات بعد (سكربت صور المكونات)', 400);
++    }
++    return res.json({ success: true, message: 'تمت إضافة صورة المكون', imageId: result.imageId, imagePath: relativePath });
++  } catch (err) {
++    console.error('خطأ في إضافة صورة المكون:', err);
++    return errorResponse(res, 'فشل إضافة صورة المكون', 500, err.message);
++  }
++}
++
++async function deleteComponentImage(req, res) {
++  try {
++    const componentId = parseInt(req.params.componentId, 10);
++    const imageId = parseInt(req.params.imageId, 10);
++    if (!Number.isInteger(componentId) || !Number.isInteger(imageId)) {
++      return errorResponse(res, 'معرّفات غير صالحة', 400);
++    }
++    const result = await productsQueries.deleteComponentImage(componentId, imageId);
++    if (!result.supported) {
++      return errorResponse(res, 'صور المكونات غير مهيأة في قاعدة البيانات بعد', 400);
++    }
++    if (!result.removed) return notFoundResponse(res, 'الصورة غير موجودة');
++    return res.json({ success: true, message: 'تم حذف صورة المكون' });
++  } catch (err) {
++    console.error('خطأ في حذف صورة المكون:', err);
++    return errorResponse(res, 'فشل حذف صورة المكون', 500, err.message);
++  }
++}
++
++// سجل تغييرات التسعير — محتوى حوار بلازور بالصلاحية نفسها (قارئ منتج)
++async function getPriceChangeLog(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++    const entries = await productsQueries.getProductPriceChangeLog(productId);
++    return res.json({ success: true, entries });
++  } catch (err) {
++    console.error('خطأ في جلب سجل تغييرات التسعير:', err);
++    return errorResponse(res, 'فشل تحميل سجل تغييرات التسعير', 500, err.message);
++  }
++}
++
++// سجل أحداث المنتج (Audit) — مصدر تبويب بلازور السادس
++async function getAuditLog(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++    const entries = await productsQueries.getProductAuditLog(productId);
++    return res.json({ success: true, entries });
++  } catch (err) {
++    console.error('خطأ في جلب سجل الأحداث:', err);
++    return errorResponse(res, 'فشل تحميل سجل الأحداث', 500, err.message);
++  }
++}
++
++// ═══════════════════════════════════════════════════════════════
++// إجراءات عمل التسعير — مرآة تبويب «إجراءات العمل» في نموذج بلازور:
++// العرض مرشّح بالحالة الحالية ودور المستخدم (AllowedRole)، والتنفيذ
++// يعيد التحقق داخل معاملة بقفل الصف في الاستعلام.
++// ═══════════════════════════════════════════════════════════════
++
++async function getPricingTransitions(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++    const data = await productsQueries.getProductPricingTransitions(productId);
++    if (!data.productFound) return notFoundResponse(res, 'المنتج غير موجود');
++    const transitions = pricingWorkflow.filterTransitionsForRole(
++      data.rows,
++      data.pricingStatusId,
++      req.auth?.role
++    );
++    return res.json({ success: true, transitions });
++  } catch (err) {
++    console.error('خطأ في جلب إجراءات العمل:', err);
++    return errorResponse(res, 'فشل تحميل إجراءات العمل', 500, err.message);
++  }
++}
++
++async function executePricingTransition(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    const transitionId = parseInt(req.body?.transitionId, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++    if (!Number.isInteger(transitionId) || transitionId <= 0) {
++      return errorResponse(res, 'رقم إجراء العمل غير صالح', 400);
++    }
++    const username = req.user?.username || req.auth?.username;
++    const result = await productsQueries.executeProductPricingTransition(
++      productId,
++      transitionId,
++      {
++        username,
++        userRole: req.auth?.role,
++        canUseWorkflowServices: productsPolicy.canUsePricingWorkflow(req.auth),
++      }
++    );
++    if (!result.ok) {
++      if (result.code === 'NOT_FOUND' || result.code === 'TRANSITION_NOT_FOUND') {
++        return notFoundResponse(res, result.message);
++      }
++      if (result.code === 'ROLE' || result.code === 'SERVICE_GATE') {
++        return errorResponse(res, result.message, 403);
++      }
++      return errorResponse(res, result.message, 400);
++    }
++    // إشعار المسار الخاص بنصوص بلازور — أفضل جهد كما في البدائل:
++    // فشل الإشعار لا يُفشل الإجراء المنفَّذ
++    if (result.notification?.target) {
++      try {
++        await notificationsQueries.createNotificationSmart(
++          {
++            title: result.notification.title,
++            message: result.notification.message,
++            relatedTable: 'Products',
++            relatedId: productId,
++            formName: 'products/form',
++            createdBy: username,
++          },
++          result.notification.target
++        );
++      } catch (_) { /* الإشعار أفضل جهد */ }
++    }
++    return res.json({
++      success: true,
++      message: 'تم تنفيذ الإجراء بنجاح',
++      pricingStatusId: result.newStatusId,
++      pricingStatusName: pricingWorkflow.statusName(result.newStatusId),
++      pricingStatusLabel: pricingWorkflow.statusLabel(result.newStatusId),
++    });
++  } catch (err) {
++    console.error('خطأ في تنفيذ إجراء العمل:', err);
++    return errorResponse(res, 'فشل تنفيذ إجراء العمل', 500, err.message);
++  }
++}
++
++// تعليم صورة المنتج «رئيسية» (مرآة SetAsPrimary في بلازور)
++async function setPrimaryImage(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    const imageId = parseInt(req.params.imageId, 10);
++    if (!Number.isInteger(productId) || !Number.isInteger(imageId)) {
++      return errorResponse(res, 'معرّفات غير صالحة', 400);
++    }
++    const result = await productsQueries.setPrimaryProductImage(productId, imageId);
++    if (!result.supported) {
++      return errorResponse(res, 'تعليم الصورة الرئيسية غير مهيأ في قاعدة البيانات بعد', 400);
++    }
++    if (!result.found) return notFoundResponse(res, 'الصورة غير موجودة');
++    return res.json({ success: true, message: 'تم تعيين الصورة الرئيسية' });
++  } catch (err) {
++    console.error('خطأ في تعيين الصورة الرئيسية:', err);
++    return errorResponse(res, 'فشل تعيين الصورة الرئيسية', 500, err.message);
++  }
++}
++
++// ═══════════════════════════════════════════════════════════════
++// بدائل المصنع — مرآة ProductService في بلازور
++// الصلاحيات تُفرض في المسارات (authorization.policy.products)
++// ═══════════════════════════════════════════════════════════════
++
++const ALT_IMG_FOLDER = 'uploads/product-alternative-images';
++const uploadAlternativeImage = multer({
++  storage: multer.memoryStorage(),
++  limits: { fileSize: factoryAlternatives.MAX_IMAGE_SIZE },
++  fileFilter: (req, file, cb) => {
++    const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
++    const ext = path.extname(file.originalname || '').toLowerCase();
++    if (!allowed.includes(ext)) {
++      return cb(new Error('صيغة الصورة غير مدعومة'));
++    }
++    cb(null, true);
++  }
++}).single('image');
++
++function parseAltIds(req) {
++  const productId = parseInt(req.params.id, 10);
++  const alternativeId = parseInt(req.params.altId, 10);
++  return {
++    productId: Number.isInteger(productId) && productId > 0 ? productId : null,
++    alternativeId: Number.isInteger(alternativeId) && alternativeId > 0 ? alternativeId : null,
++  };
++}
++
++// إشعار أدوار بلازور عند حفظ بديل (Admin/SalesManager/AccountManager/Sales)
++// — أفضل جهد: فشل الإشعار لا يُفشل الحفظ
++async function notifyAlternativeSaved(productId, productName, action, username) {
++  const targets = ['Admin', 'SalesManager', 'AccountManager', 'Sales'];
++  for (const target of targets) {
++    try {
++      await notificationsQueries.createNotificationSmart(
++        {
++          title: 'بدائل المصنع',
++          message: `${action} بديل مصنع للمنتج ${productName}`,
++          relatedTable: 'Products',
++          relatedId: productId,
++          formName: 'products/form',
++          createdBy: username,
++        },
++        target
++      );
++    } catch (_) { /* الإشعار أفضل جهد */ }
++  }
++}
++
++async function getAlternatives(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++    const result = await productsQueries.getProductAlternatives(productId);
++    return res.json({
++      success: true,
++      supported: result.supported,
++      alternatives: result.items,
++    });
++  } catch (err) {
++    console.error('خطأ في جلب بدائل المصنع:', err);
++    return errorResponse(res, 'فشل تحميل بدائل المصنع', 500, err.message);
++  }
++}
++
++async function createAlternative(req, res) {
++  try {
++    const productId = parseInt(req.params.id, 10);
++    if (!Number.isInteger(productId) || productId <= 0) {
++      return errorResponse(res, 'رقم المنتج غير صالح', 400);
++    }
++    const product = await productsQueries.getProductById(productId);
++    if (!product) return notFoundResponse(res, 'المنتج غير موجود');
++
++    const data = factoryAlternatives.sanitizeAlternative(req.body);
++    const margins = await pricingQueries.getActiveMargins();
++    const validationError = factoryAlternatives.validateAlternative(data, margins);
++    if (validationError) return errorResponse(res, validationError, 400);
++    const sales = factoryAlternatives.buildSuggestedSales(data.costs, margins);
++
++    const alternativeId = await productsQueries.createProductAlternative(
++      productId, data, sales, req.user.username
++    );
++    await notifyAlternativeSaved(productId, product.ProductName, 'تمت إضافة', req.user.username);
++    const created = await productsQueries.getProductAlternative(productId, alternativeId);
++    return res.json({ success: true, message: 'تمت إضافة البديل بنجاح', alternative: created });
++  } catch (err) {
++    console.error('خطأ في إضافة بديل المصنع:', err);
++    return errorResponse(res, 'فشل إضافة البديل', 500, err.message);
++  }
++}
++
++async function updateAlternative(req, res) {
++  try {
++    const { productId, alternativeId } = parseAltIds(req);
++    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
++    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
++    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
++    if (!factoryAlternatives.canModifyAlternative(existing)) {
++      return errorResponse(res, 'لا يمكن تعديل بديل معتمد', 400);
++    }
++    const data = factoryAlternatives.sanitizeAlternative(req.body);
++    const margins = await pricingQueries.getActiveMargins();
++    const validationError = factoryAlternatives.validateAlternative(data, margins);
++    if (validationError) return errorResponse(res, validationError, 400);
++    const sales = factoryAlternatives.buildSuggestedSales(data.costs, margins);
++    await productsQueries.updateProductAlternative(productId, alternativeId, data, sales, existing.status);
++    const updated = await productsQueries.getProductAlternative(productId, alternativeId);
++    return res.json({ success: true, message: 'تم حفظ البديل بنجاح', alternative: updated });
++  } catch (err) {
++    console.error('خطأ في تعديل بديل المصنع:', err);
++    return errorResponse(res, 'فشل تعديل البديل', 500, err.message);
++  }
++}
++
++async function deleteAlternative(req, res) {
++  try {
++    const { productId, alternativeId } = parseAltIds(req);
++    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
++    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
++    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
++    if (!factoryAlternatives.canDeleteAlternative(existing)) {
++      return errorResponse(res, 'لا يمكن حذف بديل معتمد أو أساسي — قم برفضه أولًا أو اعتمد بديلًا آخر', 400);
++    }
++    await productsQueries.deleteProductAlternative(productId, alternativeId);
++    return res.json({ success: true, message: 'تم حذف البديل' });
++  } catch (err) {
++    console.error('خطأ في حذف بديل المصنع:', err);
++    return errorResponse(res, 'فشل حذف البديل', 500, err.message);
++  }
++}
++
++async function approveAlternative(req, res) {
++  try {
++    const { productId, alternativeId } = parseAltIds(req);
++    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
++    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
++    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
++    const result = await productsQueries.approveProductAlternative(productId, alternativeId, req.user.username);
++    if (!result.found) return notFoundResponse(res, 'البديل أو المنتج غير موجود');
++    // إشعار منشئ المنتج كما في بلازور (أفضل جهد)
++    if (result.productCreatedBy && result.productCreatedBy !== req.user.username) {
++      try {
++        await notificationsQueries.createNotificationSmart(
++          {
++            title: 'تم اعتماد بديل مصنع',
++            message: `تم اعتماد البديل ${result.alternativeName} للمنتج ${result.productName}. وأصبح جاهزًا للاستخدام وأمر التشغيل الحالي سيعكس هذا الاعتماد.`,
++            relatedTable: 'Products',
++            relatedId: productId,
++            formName: 'products/form',
++            createdBy: req.user.username,
++          },
++          result.productCreatedBy
++        );
++      } catch (_) { /* الإشعار أفضل جهد */ }
++    }
++    return res.json({
++      success: true,
++      message: 'تم اعتماد البديل وأصبح المرجع الرسمي للمنتج',
++      pricingStatusId: 3,
++    });
++  } catch (err) {
++    console.error('خطأ في اعتماد بديل المصنع:', err);
++    return errorResponse(res, 'فشل اعتماد البديل', 500, err.message);
++  }
++}
++
++async function rejectAlternative(req, res) {
++  try {
++    const { productId, alternativeId } = parseAltIds(req);
++    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
++    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
++    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
++    if (existing.status === factoryAlternatives.STATUSES.Approved) {
++      return errorResponse(res, 'لا يمكن رفض البديل المعتمد مباشرة — اعتمد بديلًا آخر أولًا', 400);
++    }
++    const result = await productsQueries.rejectProductAlternative(productId, alternativeId, req.user.username);
++    if (!result.found) return notFoundResponse(res, 'البديل غير موجود');
++    if (result.productCreatedBy && result.productCreatedBy !== req.user.username) {
++      try {
++        await notificationsQueries.createNotificationSmart(
++          {
++            title: 'تم رفض بديل مصنع',
++            message: `تم رفض البديل ${result.alternativeName} للمنتج ${result.productName}.`,
++            relatedTable: 'Products',
++            relatedId: productId,
++            formName: 'products/form',
++            createdBy: req.user.username,
++          },
++          result.productCreatedBy
++        );
++      } catch (_) { /* الإشعار أفضل جهد */ }
++    }
++    return res.json({ success: true, message: 'تم رفض البديل' });
++  } catch (err) {
++    console.error('خطأ في رفض بديل المصنع:', err);
++    return errorResponse(res, 'فشل رفض البديل', 500, err.message);
++  }
++}
++
++async function addAlternativeImage(req, res) {
++  try {
++    const { productId, alternativeId } = parseAltIds(req);
++    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
++    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
++    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
++    if (!req.file) return errorResponse(res, 'لم يتم إرسال صورة', 400);
++
++    const dir = path.join(ALT_IMG_FOLDER, String(productId), String(alternativeId));
++    fs.mkdirSync(dir, { recursive: true });
++    const ext = path.extname(req.file.originalname || '').toLowerCase() || '.jpg';
++    const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
++    const relativePath = path.posix.join(ALT_IMG_FOLDER, String(productId), String(alternativeId), fileName);
++    fs.writeFileSync(path.join(dir, fileName), req.file.buffer);
++
++    const result = await productsQueries.addAlternativeImage(
++      alternativeId, relativePath, req.body?.caption || null
++    );
++    if (!result.added) {
++      try { fs.unlinkSync(path.join(dir, fileName)); } catch (_) { /* ignore */ }
++      return errorResponse(res, `الحد الأقصى ${factoryAlternatives.MAX_IMAGES} صور للبديل`, 400);
++    }
++    return res.json({ success: true, message: 'تمت إضافة صورة البديل', imageId: result.imageId, imagePath: relativePath });
++  } catch (err) {
++    console.error('خطأ في إضافة صورة البديل:', err);
++    return errorResponse(res, 'فشل إضافة صورة البديل', 500, err.message);
++  }
++}
++
++async function deleteAlternativeImage(req, res) {
++  try {
++    const { productId, alternativeId } = parseAltIds(req);
++    const imageId = parseInt(req.params.imageId, 10);
++    if (!productId || !alternativeId || !Number.isInteger(imageId)) {
++      return errorResponse(res, 'معرّفات غير صالحة', 400);
++    }
++    const removed = await productsQueries.deleteAlternativeImage(alternativeId, imageId);
++    if (!removed) return notFoundResponse(res, 'الصورة غير موجودة');
++    return res.json({ success: true, message: 'تم حذف صورة البديل' });
++  } catch (err) {
++    console.error('خطأ في حذف صورة البديل:', err);
++    return errorResponse(res, 'فشل حذف صورة البديل', 500, err.message);
++  }
++}
+ // حذف منتج مع منع حذف المنتجات المستخدمة في مستندات أو حركات مخزون.
+ async function remove(req, res) {
+   try {
+@@ -553,6 +1022,23 @@ module.exports = {
+   getProductPdf,
+   uploadProductPdf,
+   uploadPdf,
++  setPrimaryImage,
++  getPriceChangeLog,
++  getAuditLog,
++  getPricingTransitions,
++  executePricingTransition,
++  uploadComponentImage,
++  addComponentImage,
++  deleteComponentImage,
++  getAlternatives,
++  createAlternative,
++  updateAlternative,
++  deleteAlternative,
++  approveAlternative,
++  rejectAlternative,
++  uploadAlternativeImage,
++  addAlternativeImage,
++  deleteAlternativeImage,
+   // دوال نقية تُصدَّر للاختبارات فقط
+   _test: {
+     scopeProductPricing,
+diff --git a/modules/products/products.queries.js b/modules/products/products.queries.js
+index 76647df..bcd921a 100644
+--- a/modules/products/products.queries.js
++++ b/modules/products/products.queries.js
+@@ -1,5 +1,7 @@
+ const { sql, connectDB } = require('../../core/database');
+ const factoryCost = require('./factory-cost.sheet');
++const alternatives = require('./factory-alternatives');
++const workflow = require('./pricing-workflow');
+ 
+ // عمود IsWebsite أُضيف لقاعدة البيانات بسكربت مستقل (بلازور
+ // Database/Add_ProductWebsite.sql) وقد لا يكون موجودًا في كل البيئات —
+@@ -18,6 +20,56 @@ function hasIsWebsiteColumn(pool) {
+   return _isWebsiteColumnPromise;
+ }
+ 
++// أعمدة ربط المكونات (ComponentKind / LinkedProductId / SpecNote) أضيفت
++// بسكربت ربط المكونات في بلازور وقد لا توجد في كل البيئات — دفاعي
++let _componentLinkColumnsPromise = null;
++function hasComponentLinkColumns(pool) {
++  if (!_componentLinkColumnsPromise) {
++    _componentLinkColumnsPromise = pool
++      .request()
++      .query(
++        "SELECT COL_LENGTH('dbo.ProductComponents', 'ComponentKind') AS KindLen, COL_LENGTH('dbo.ProductComponents', 'LinkedProductId') AS LinkLen, COL_LENGTH('dbo.ProductComponents', 'SpecNote') AS NoteLen"
++      )
++      .then((result) => {
++        const row = result.recordset[0] || {};
++        return row.KindLen != null && row.LinkLen != null && row.NoteLen != null;
++      })
++      .catch(() => false);
++  }
++  return _componentLinkColumnsPromise;
++}
++
++// عمود IsPrimary في صور المنتج (شارة «الصورة الرئيسية») — دفاعي
++let _imagePrimaryColumnPromise = null;
++function hasImagePrimaryColumn(pool) {
++  if (!_imagePrimaryColumnPromise) {
++    _imagePrimaryColumnPromise = pool
++      .request()
++      .query("SELECT COL_LENGTH('dbo.ProductImages', 'IsPrimary') AS ColLen")
++      .then((result) => (result.recordset[0]?.ColLen ?? null) != null)
++      .catch(() => false);
++  }
++  return _imagePrimaryColumnPromise;
++}
++
++// جدولا بدائل المصنع (قائمان في قاعدة بلازور) — دفاعي عند غيابهما
++let _alternativesTablesPromise = null;
++function hasAlternativesTables(pool) {
++  if (!_alternativesTablesPromise) {
++    _alternativesTablesPromise = pool
++      .request()
++      .query(
++        "SELECT OBJECT_ID('dbo.ProductFactoryAlternatives') AS AltId, OBJECT_ID('dbo.ProductFactoryAlternativeImages') AS ImgId"
++      )
++      .then((result) => {
++        const row = result.recordset[0] || {};
++        return row.AltId != null && row.ImgId != null;
++      })
++      .catch(() => false);
++  }
++  return _alternativesTablesPromise;
++}
++
+ // جلب مجموعات المنتجات
+ async function getProductGroups() {
+   const pool = await connectDB();
+@@ -171,18 +223,40 @@ async function getProductById(id) {
+     return null;
+   }
+ 
+-  // جلب صور المنتج
++  // جلب صور المنتج — IsPrimary (شارة «الصورة الرئيسية» في بلازور) دفاعي:
++  // إن وُجد العمود تُرتَّب الرئيسية أولًا وتُعلَّم، وإلا السلوك القديم
++  const imagePrimary = await hasImagePrimaryColumn(pool);
+   const imagesResult = await pool.request()
+     .input('id', sql.Int, id)
+     .query(`
+       SELECT ProductImagesID, ImageNote, ImagePath, CAST(ImageProduct AS VARBINARY(MAX)) AS ImageProduct
++      ${imagePrimary ? ', IsPrimary' : ''}
+       FROM ProductImages WHERE ProductID = @id
++      ${imagePrimary ? 'ORDER BY IsPrimary DESC, ProductImagesID' : 'ORDER BY ProductImagesID'}
+     `);
+ 
+-  // جلب مكونات المنتج
++  // جلب مكونات المنتج — أعمدة النوع والربط والملحوظة (ComponentKind /
++  // LinkedProductId / SpecNote في نموذج بلازور) دفاعية كما في بلازور:
++  // الشاشة تعمل بدونها لكن النوع لا يُحفَظ حتى تُنشأ الأعمدة
++  const compLink = await hasComponentLinkColumns(pool);
+   const componentsResult = await pool.request()
+     .input('id', sql.Int, id)
+-    .query('SELECT ComponentID, ComponentName, Quantity FROM ProductComponents WHERE ProductID = @id');
++    .query(compLink
++      ? `SELECT c.ComponentID, c.ComponentName, c.Quantity,
++                c.ComponentKind, c.LinkedProductId, c.SpecNote,
++                lp.ProductName AS LinkedProductName
++         FROM ProductComponents c
++         LEFT JOIN Products lp ON lp.ProductID = c.LinkedProductId
++         WHERE c.ProductID = @id
++         ORDER BY c.ComponentID`
++      : 'SELECT ComponentID, ComponentName, Quantity FROM ProductComponents WHERE ProductID = @id');
++
++  // صور المكونات (رسم 2D / تصميم تصنيع / صورة نهائية) — جدول بلازور
++  // الاختياري ComponentImages؛ غيابه يعني قوائم فارغة فقط
++  const componentImages = await getComponentImagesByProduct(
++    pool,
++    componentsResult.recordset.map((c) => c.ComponentID)
++  );
+ 
+   return {
+     ...productResult.recordset[0],
+@@ -190,9 +264,17 @@ async function getProductById(id) {
+       id: img.ProductImagesID,
+       note: img.ImageNote,
+       imagePath: img.ImagePath || null,
++      isPrimary: imagePrimary ? Boolean(img.IsPrimary) : false,
+       image: img.ImageProduct ? Buffer.from(img.ImageProduct).toString('base64') : null
+     })),
+-    components: componentsResult.recordset
++    components: componentsResult.recordset.map(comp => ({
++      ...comp,
++      ComponentKind: comp.ComponentKind ?? null,
++      LinkedProductId: comp.LinkedProductId ?? null,
++      LinkedProductName: comp.LinkedProductName ?? null,
++      SpecNote: comp.SpecNote ?? null,
++      images: componentImages.get(comp.ComponentID) || [],
++    }))
+   };
+ }
+ 
+@@ -302,32 +384,59 @@ async function updateProduct(id, productData) {
+   return true;
+ }
+ 
++// هل ستكون هذه أول صورة للمنتج؟ بلازور يجعل أول صورة رئيسية
++// تلقائيًا (ProductForm.UploadImage: IsPrimary = isFirstImage)
++async function isFirstProductImage(pool, productId) {
++  const result = await pool.request()
++    .input('productId', sql.Int, productId)
++    .query('SELECT COUNT(*) AS Cnt FROM ProductImages WHERE ProductID = @productId');
++  return (result.recordset[0]?.Cnt ?? 0) === 0;
++}
++
+ // إضافة صورة للمنتج
+ async function addProductImage(productId, imageBase64, imageNote) {
+   const pool = await connectDB();
+   const imageBuffer = Buffer.from(imageBase64, 'base64');
+-  await pool.request()
++  const primaryCol = await hasImagePrimaryColumn(pool);
++  const request = pool.request()
+     .input('productId', sql.Int, productId)
+     .input('imageProduct', sql.VarBinary(sql.MAX), imageBuffer)
+-    .input('imageNote', sql.NVarChar(255), imageNote || '')
+-    .query(`
++    .input('imageNote', sql.NVarChar(255), imageNote || '');
++  if (primaryCol) {
++    request.input('isPrimary', sql.Bit, (await isFirstProductImage(pool, productId)) ? 1 : 0);
++    await request.query(`
++      INSERT INTO ProductImages (ProductID, ImageProduct, ImagePath, ImageNote, CreatedAt, IsPrimary)
++      VALUES (@productId, @imageProduct, '', @imageNote, GETDATE(), @isPrimary)
++    `);
++  } else {
++    await request.query(`
+       INSERT INTO ProductImages (ProductID, ImageProduct, ImagePath, ImageNote, CreatedAt)
+       VALUES (@productId, @imageProduct, '', @imageNote, GETDATE())
+     `);
++  }
+   return true;
+ }
+ 
+ // إضافة صورة بالمسار (زي بلازور — ملف على القرص + ImagePath)
+ async function addProductImageByPath(productId, imagePath, imageNote) {
+   const pool = await connectDB();
+-  await pool.request()
++  const primaryCol = await hasImagePrimaryColumn(pool);
++  const request = pool.request()
+     .input('productId', sql.Int, productId)
+     .input('imagePath', sql.NVarChar(500), imagePath)
+-    .input('imageNote', sql.NVarChar(255), imageNote || '')
+-    .query(`
++    .input('imageNote', sql.NVarChar(255), imageNote || '');
++  if (primaryCol) {
++    request.input('isPrimary', sql.Bit, (await isFirstProductImage(pool, productId)) ? 1 : 0);
++    await request.query(`
++      INSERT INTO ProductImages (ProductID, ImageProduct, ImagePath, ImageNote, CreatedAt, IsPrimary)
++      VALUES (@productId, NULL, @imagePath, @imageNote, GETDATE(), @isPrimary)
++    `);
++  } else {
++    await request.query(`
+       INSERT INTO ProductImages (ProductID, ImageProduct, ImagePath, ImageNote, CreatedAt)
+       VALUES (@productId, NULL, @imagePath, @imageNote, GETDATE())
+     `);
++  }
+   return true;
+ }
+ 
+@@ -340,28 +449,196 @@ async function deleteProductImage(imageId) {
+   return true;
+ }
+ 
+-// حفظ مكونات المنتج
++// حفظ مكونات المنتج — بنوعي بلازور (قطعة تُسجَّل هنا / منتج موجود مرتبط)
++// مع الملاحظة؛ أعمدة النوع والربط تُكتب فقط إن وُجدت (دفاعي).
++// الحفظ يحافظ على معرّفات المكونات القائمة (تحديث في المكان كما تفعل
++// كيانات بلازور المتعقبة) لأن صور المكونات ترتبط بالمعرّف — الحذف
++// وإعادة الإدراج كانا سيقطعان روابط الصور عند كل حفظ.
++// يرجع المكونات المحفوظة بمعرّفاتها النهائية.
+ async function saveProductComponents(productId, components, createdBy) {
+   const pool = await connectDB();
++  const compLink = await hasComponentLinkColumns(pool);
+ 
+-  // حذف المكونات القديمة
+-  await pool.request()
++  const existingResult = await pool.request()
+     .input('productId', sql.Int, productId)
+-    .query('DELETE FROM ProductComponents WHERE ProductID = @productId');
++    .query('SELECT ComponentID FROM ProductComponents WHERE ProductID = @productId');
++  const existingIds = new Set(existingResult.recordset.map((r) => r.ComponentID));
++  const keptIds = new Set();
++  const saved = [];
+ 
+-  // إضافة المكونات الجديدة
+   for (const comp of components) {
+-    await pool.request()
++    const kind = compLink
++      ? (comp.componentKind === 'Product' && comp.linkedProductId
++          ? 'Product'
++          : comp.componentKind === 'Material'
++            ? 'Material'
++            : 'Piece')
++      : null;
++    const existingId =
++      comp.componentId && existingIds.has(comp.componentId) ? comp.componentId : null;
++
++    if (existingId) {
++      const request = pool.request()
++        .input('componentId', sql.Int, existingId)
++        .input('componentName', sql.NVarChar(100), comp.componentName)
++        .input('quantity', sql.Int, comp.quantity);
++      if (compLink) {
++        request
++          .input('componentKind', sql.NVarChar(20), kind)
++          .input('linkedProductId', sql.Int, kind === 'Product' ? comp.linkedProductId : null)
++          .input('specNote', sql.NVarChar(1000), comp.specNote || null);
++        await request.query(`
++          UPDATE ProductComponents SET ComponentName = @componentName, Quantity = @quantity,
++            ComponentKind = @componentKind, LinkedProductId = @linkedProductId, SpecNote = @specNote
++          WHERE ComponentID = @componentId
++        `);
++      } else {
++        await request.query(`
++          UPDATE ProductComponents SET ComponentName = @componentName, Quantity = @quantity
++          WHERE ComponentID = @componentId
++        `);
++      }
++      keptIds.add(existingId);
++      saved.push({ ...comp, componentId: existingId, componentKind: kind });
++    } else {
++      const request = pool.request()
++        .input('productId', sql.Int, productId)
++        .input('componentName', sql.NVarChar(100), comp.componentName)
++        .input('quantity', sql.Int, comp.quantity)
++        .input('createdBy', sql.NVarChar(100), createdBy);
++      let result;
++      if (compLink) {
++        request
++          .input('componentKind', sql.NVarChar(20), kind)
++          .input('linkedProductId', sql.Int, kind === 'Product' ? comp.linkedProductId : null)
++          .input('specNote', sql.NVarChar(1000), comp.specNote || null);
++        result = await request.query(`
++          INSERT INTO ProductComponents (ProductID, ComponentName, Quantity, CreatedBy, CreatedAt, ComponentKind, LinkedProductId, SpecNote)
++          OUTPUT INSERTED.ComponentID
++          VALUES (@productId, @componentName, @quantity, @createdBy, GETDATE(), @componentKind, @linkedProductId, @specNote)
++        `);
++      } else {
++        result = await request.query(`
++          INSERT INTO ProductComponents (ProductID, ComponentName, Quantity, CreatedBy, CreatedAt)
++          OUTPUT INSERTED.ComponentID
++          VALUES (@productId, @componentName, @quantity, @createdBy, GETDATE())
++        `);
++      }
++      const newId = result.recordset[0].ComponentID;
++      keptIds.add(newId);
++      saved.push({ ...comp, componentId: newId, componentKind: kind });
++    }
++  }
++
++  // حذف ما لم يعد موجودًا في القائمة (وصوره تابعًا إن وُجد جدولها)
++  const removedIds = [...existingIds].filter((id) => !keptIds.has(id));
++  if (removedIds.length > 0) {
++    if (await hasComponentImagesTable(pool)) {
++      await pool.request().query(
++        `DELETE FROM ComponentImages WHERE ComponentId IN (${removedIds.join(',')})`
++      );
++    }
++    await pool.request().query(
++      `DELETE FROM ProductComponents WHERE ComponentID IN (${removedIds.join(',')})`
++    );
++  }
++  return saved;
++}
++
++// جدول صور المكونات (ComponentImages) — أنشأه سكربت بلازور الاختياري،
++// وبلازور نفسه يتحقق من وجوده قبل أي قراءة/كتابة — دفاعي بالمثل
++let _componentImagesTablePromise = null;
++function hasComponentImagesTable(pool) {
++  if (!_componentImagesTablePromise) {
++    _componentImagesTablePromise = pool
++      .request()
++      .query("SELECT OBJECT_ID('dbo.ComponentImages') AS ObjId")
++      .then((result) => (result.recordset[0]?.ObjId ?? null) != null)
++      .catch(() => false);
++  }
++  return _componentImagesTablePromise;
++}
++
++// صور مكونات منتج مجمّعة برقم المكون
++async function getComponentImagesByProduct(pool, componentIds) {
++  const byComponent = new Map();
++  if (componentIds.length === 0) return byComponent;
++  if (!(await hasComponentImagesTable(pool))) return byComponent;
++  const result = await pool.request().query(`
++    SELECT ComponentImageId, ComponentId, ImagePath, ImageKind, CreatedAt
++    FROM ComponentImages
++    WHERE ComponentId IN (${componentIds.join(',')})
++    ORDER BY ComponentImageId
++  `);
++  for (const row of result.recordset) {
++    const list = byComponent.get(row.ComponentId) || [];
++    list.push({
++      imageId: row.ComponentImageId,
++      imagePath: row.ImagePath,
++      kind: row.ImageKind || 'Final',
++      createdAt: row.CreatedAt ?? null,
++    });
++    byComponent.set(row.ComponentId, list);
++  }
++  return byComponent;
++}
++
++async function addComponentImage(componentId, imagePath, kind) {
++  const pool = await connectDB();
++  if (!(await hasComponentImagesTable(pool))) return { supported: false };
++  const safeKind = ['Drawing', 'Manufacturing', 'Final'].includes(kind) ? kind : 'Final';
++  const result = await pool.request()
++    .input('componentId', sql.Int, componentId)
++    .input('imagePath', sql.NVarChar(500), imagePath)
++    .input('kind', sql.NVarChar(30), safeKind)
++    .query(`
++      INSERT INTO ComponentImages (ComponentId, ImagePath, ImageKind, CreatedAt)
++      OUTPUT INSERTED.ComponentImageId
++      VALUES (@componentId, @imagePath, @kind, GETDATE())
++    `);
++  return { supported: true, imageId: result.recordset[0].ComponentImageId };
++}
++
++async function deleteComponentImage(componentId, imageId) {
++  const pool = await connectDB();
++  if (!(await hasComponentImagesTable(pool))) return { supported: false };
++  const result = await pool.request()
++    .input('componentId', sql.Int, componentId)
++    .input('imageId', sql.Int, imageId)
++    .query('DELETE FROM ComponentImages WHERE ComponentId = @componentId AND ComponentImageId = @imageId');
++  return { supported: true, removed: result.rowsAffected[0] > 0 };
++}
++
++// تعليم صورة المنتج «رئيسية» — مرآة SetAsPrimary في بلازور:
++// واحدة فقط رئيسية، والباقي يُصفَّر داخل معاملة
++async function setPrimaryProductImage(productId, imageId) {
++  const pool = await connectDB();
++  if (!(await hasImagePrimaryColumn(pool))) {
++    return { supported: false };
++  }
++  const transaction = new sql.Transaction(pool);
++  await transaction.begin();
++  try {
++    const check = await transaction.request()
+       .input('productId', sql.Int, productId)
+-      .input('componentName', sql.NVarChar(100), comp.componentName)
+-      .input('quantity', sql.Int, comp.quantity)
+-      .input('createdBy', sql.NVarChar(100), createdBy)
+-      .query(`
+-        INSERT INTO ProductComponents (ProductID, ComponentName, Quantity, CreatedBy, CreatedAt)
+-        VALUES (@productId, @componentName, @quantity, @createdBy, GETDATE())
+-      `);
++      .input('imageId', sql.Int, imageId)
++      .query('SELECT ProductImagesID FROM ProductImages WITH (UPDLOCK, ROWLOCK) WHERE ProductImagesID = @imageId AND ProductID = @productId');
++    if (check.recordset.length === 0) {
++      await transaction.rollback();
++      return { supported: true, found: false };
++    }
++    await transaction.request()
++      .input('productId', sql.Int, productId)
++      .query('UPDATE ProductImages SET IsPrimary = 0 WHERE ProductID = @productId');
++    await transaction.request()
++      .input('imageId', sql.Int, imageId)
++      .query('UPDATE ProductImages SET IsPrimary = 1 WHERE ProductImagesID = @imageId');
++    await transaction.commit();
++    return { supported: true, found: true };
++  } catch (error) {
++    try { await transaction.rollback(); } catch (_) { /* ignore */ }
++    throw error;
+   }
+-  return true;
+ }
+ 
+ // حذف منتج ومرفقاته المباشرة داخل معاملة واحدة.
+@@ -581,8 +858,642 @@ async function saveProductCostSheet(productId, sheets, user) {
+   }
+ }
+ 
++// ═══════════════════════════════════════════════════════════════
++// بدائل المصنع — مرآة ProductService في بلازور (قراءة/حفظ/اعتماد/رفض/حذف)
++// التخزين: ProductFactoryAlternatives + ProductFactoryAlternativeImages
++// ═══════════════════════════════════════════════════════════════
++
++function shapeAlternative(row, images) {
++  return {
++    alternativeId: row.AlternativeID,
++    productId: row.ProductID,
++    alternativeName: row.AlternativeName,
++    specificationSummary: row.SpecificationSummary ?? null,
++    manufacturingDescription: row.ManufacturingDescription ?? null,
++    period: row.Period ?? null,
++    purchasePriceCClass: row.PurchasePriceCClass ?? null,
++    purchasePricePremium: row.PurchasePricePremium ?? null,
++    purchasePriceElite: row.PurchasePriceElite ?? null,
++    suggestedSalePriceCClass: row.SuggestedSalePriceCClass ?? null,
++    suggestedSalePricePremium: row.SuggestedSalePricePremium ?? null,
++    suggestedSalePriceElite: row.SuggestedSalePriceElite ?? null,
++    status: row.Status,
++    isPrimary: Boolean(row.IsPrimary),
++    createdBy: row.CreatedBy ?? null,
++    createdAt: row.CreatedAt ?? null,
++    reviewedBy: row.ReviewedBy ?? null,
++    reviewedAt: row.ReviewedAt ?? null,
++    images: images || [],
++  };
++}
++
++// قراءة بدائل منتج — ترتيب بلازور: الأساسي أولًا ثم الأحدث،
++// وصور كل بديل: الرئيسية أولًا ثم الأقدم (ProductService.cs:913)
++async function getProductAlternatives(productId) {
++  const pool = await connectDB();
++  if (!(await hasAlternativesTables(pool))) return { supported: false, items: [] };
++  const altResult = await pool.request()
++    .input('productId', sql.Int, productId)
++    .query(`
++      SELECT * FROM ProductFactoryAlternatives
++      WHERE ProductID = @productId
++      ORDER BY IsPrimary DESC, CreatedAt DESC
++    `);
++  if (altResult.recordset.length === 0) return { supported: true, items: [] };
++  const imgResult = await pool.request()
++    .input('productId', sql.Int, productId)
++    .query(`
++      SELECT i.AlternativeImageID, i.AlternativeID, i.ImagePath, i.Caption, i.IsPrimary, i.CreatedAt
++      FROM ProductFactoryAlternativeImages i
++      INNER JOIN ProductFactoryAlternatives a ON a.AlternativeID = i.AlternativeID
++      WHERE a.ProductID = @productId
++      ORDER BY i.IsPrimary DESC, i.AlternativeImageID
++    `);
++  const byAlt = new Map();
++  for (const img of imgResult.recordset) {
++    const list = byAlt.get(img.AlternativeID) || [];
++    list.push({
++      alternativeImageId: img.AlternativeImageID,
++      imagePath: img.ImagePath,
++      caption: img.Caption ?? null,
++      isPrimary: Boolean(img.IsPrimary),
++      createdAt: img.CreatedAt ?? null,
++    });
++    byAlt.set(img.AlternativeID, list);
++  }
++  return {
++    supported: true,
++    items: altResult.recordset.map((row) => shapeAlternative(row, byAlt.get(row.AlternativeID) || [])),
++  };
++}
++
++async function getProductAlternative(productId, alternativeId) {
++  const pool = await connectDB();
++  if (!(await hasAlternativesTables(pool))) return null;
++  const result = await pool.request()
++    .input('productId', sql.Int, productId)
++    .input('alternativeId', sql.Int, alternativeId)
++    .query('SELECT * FROM ProductFactoryAlternatives WHERE ProductID = @productId AND AlternativeID = @alternativeId');
++  if (result.recordset.length === 0) return null;
++  const { items } = await getProductAlternatives(productId);
++  return items.find((a) => a.alternativeId === alternativeId) || shapeAlternative(result.recordset[0], []);
++}
++
++// إنشاء بديل — الحالة دائمًا «مقترح»، وأسعار البيع تُحسب خادميًا من
++// التكلفة ونسب الربح (بلازور لا يقبل بيعًا مُدخلًا للبديل)
++async function createProductAlternative(productId, data, sales, username) {
++  const pool = await connectDB();
++  const result = await pool.request()
++    .input('productId', sql.Int, productId)
++    .input('name', sql.NVarChar(150), data.alternativeName)
++    .input('spec', sql.NVarChar(1000), data.specificationSummary || null)
++    .input('mfg', sql.NVarChar(2000), data.manufacturingDescription || null)
++    .input('period', sql.Int, data.period)
++    .input('costC', sql.Decimal(18, 2), data.costs.CClass)
++    .input('costP', sql.Decimal(18, 2), data.costs.Premium)
++    .input('costE', sql.Decimal(18, 2), data.costs.Elite)
++    .input('saleC', sql.Decimal(18, 2), sales.CClass)
++    .input('saleP', sql.Decimal(18, 2), sales.Premium)
++    .input('saleE', sql.Decimal(18, 2), sales.Elite)
++    .input('createdBy', sql.NVarChar(100), username)
++    .query(`
++      INSERT INTO ProductFactoryAlternatives
++        (ProductID, AlternativeName, SpecificationSummary, ManufacturingDescription, Period,
++         PurchasePriceCClass, PurchasePricePremium, PurchasePriceElite,
++         SuggestedSalePriceCClass, SuggestedSalePricePremium, SuggestedSalePriceElite,
++         Status, IsPrimary, CreatedBy, CreatedAt)
++      OUTPUT INSERTED.AlternativeID
++      VALUES (@productId, @name, @spec, @mfg, @period,
++              @costC, @costP, @costE, @saleC, @saleP, @saleE,
++              'Proposed', 0, @createdBy, GETDATE())
++    `);
++  return result.recordset[0].AlternativeID;
++}
++
++// تعديل بديل — المعتمد ممنوع (يتحقق المتحكم)، والمرفوض يعود «مقترحًا»
++async function updateProductAlternative(productId, alternativeId, data, sales, currentStatus) {
++  const pool = await connectDB();
++  const nextStatus = alternatives.statusAfterSave(currentStatus);
++  await pool.request()
++    .input('productId', sql.Int, productId)
++    .input('alternativeId', sql.Int, alternativeId)
++    .input('name', sql.NVarChar(150), data.alternativeName)
++    .input('spec', sql.NVarChar(1000), data.specificationSummary || null)
++    .input('mfg', sql.NVarChar(2000), data.manufacturingDescription || null)
++    .input('period', sql.Int, data.period)
++    .input('costC', sql.Decimal(18, 2), data.costs.CClass)
++    .input('costP', sql.Decimal(18, 2), data.costs.Premium)
++    .input('costE', sql.Decimal(18, 2), data.costs.Elite)
++    .input('saleC', sql.Decimal(18, 2), sales.CClass)
++    .input('saleP', sql.Decimal(18, 2), sales.Premium)
++    .input('saleE', sql.Decimal(18, 2), sales.Elite)
++    .input('status', sql.NVarChar(30), nextStatus)
++    .query(`
++      UPDATE ProductFactoryAlternatives SET
++        AlternativeName = @name, SpecificationSummary = @spec,
++        ManufacturingDescription = @mfg, Period = @period,
++        PurchasePriceCClass = @costC, PurchasePricePremium = @costP, PurchasePriceElite = @costE,
++        SuggestedSalePriceCClass = @saleC, SuggestedSalePricePremium = @saleP, SuggestedSalePriceElite = @saleE,
++        Status = @status
++      WHERE ProductID = @productId AND AlternativeID = @alternativeId
++    `);
++  return nextStatus;
++}
++
++// حذف بديل — الصور أولًا ثم البديل (مرآة بلازور؛ ملفات القرص لا تُحذف)
++async function deleteProductAlternative(productId, alternativeId) {
++  const pool = await connectDB();
++  const transaction = new sql.Transaction(pool);
++  await transaction.begin();
++  try {
++    await transaction.request()
++      .input('alternativeId', sql.Int, alternativeId)
++      .query('DELETE FROM ProductFactoryAlternativeImages WHERE AlternativeID = @alternativeId');
++    await transaction.request()
++      .input('productId', sql.Int, productId)
++      .input('alternativeId', sql.Int, alternativeId)
++      .query('DELETE FROM ProductFactoryAlternatives WHERE ProductID = @productId AND AlternativeID = @alternativeId');
++    await transaction.commit();
++    return true;
++  } catch (error) {
++    try { await transaction.rollback(); } catch (_) { /* ignore */ }
++    throw error;
++  }
++}
++
++// اعتماد بديل — معاملة واحدة بمرآة ApproveFactoryAlternativeAsync:
++// اعتماد واحد فقط (يُلغى اعتماد غيره ويرجع «مقترحًا»)، نَسخ الأسعار
++// والمدة ووصف التصنيع إلى المنتج، حالة التسعير = 3 (تم التسعير)،
++// وسجل تاريخ بأنواع Alternative_* للقيم المتغيرة فقط
++async function approveProductAlternative(productId, alternativeId, username) {
++  const pool = await connectDB();
++  const transaction = new sql.Transaction(pool);
++  await transaction.begin();
++  try {
++    const req = () => transaction.request();
++    const productResult = await req()
++      .input('productId', sql.Int, productId)
++      .query('SELECT * FROM Products WITH (UPDLOCK, ROWLOCK) WHERE ProductID = @productId');
++    if (productResult.recordset.length === 0) {
++      await transaction.rollback();
++      return { found: false };
++    }
++    const product = productResult.recordset[0];
++    const altResult = await req()
++      .input('productId', sql.Int, productId)
++      .input('alternativeId', sql.Int, alternativeId)
++      .query('SELECT * FROM ProductFactoryAlternatives WITH (UPDLOCK, ROWLOCK) WHERE ProductID = @productId AND AlternativeID = @alternativeId');
++    if (altResult.recordset.length === 0) {
++      await transaction.rollback();
++      return { found: false };
++    }
++    const alt = altResult.recordset[0];
++
++    // إلغاء أساسية الكل، وإرجاع أي معتمد آخر إلى «مقترح»
++    await req()
++      .input('productId', sql.Int, productId)
++      .input('alternativeId', sql.Int, alternativeId)
++      .query(`
++        UPDATE ProductFactoryAlternatives
++        SET IsPrimary = 0,
++            Status = CASE WHEN Status = 'Approved' THEN 'Proposed' ELSE Status END
++        WHERE ProductID = @productId AND AlternativeID <> @alternativeId
++      `);
++    await req()
++      .input('alternativeId', sql.Int, alternativeId)
++      .input('username', sql.NVarChar(100), username)
++      .query(`
++        UPDATE ProductFactoryAlternatives
++        SET Status = 'Approved', IsPrimary = 1, ReviewedBy = @username, ReviewedAt = GETDATE()
++        WHERE AlternativeID = @alternativeId
++      `);
++
++    const newValues = {
++      CClass: { cost: alt.PurchasePriceCClass ?? null, sale: alt.SuggestedSalePriceCClass ?? null },
++      Premium: { cost: alt.PurchasePricePremium ?? null, sale: alt.SuggestedSalePricePremium ?? null },
++      Elite: { cost: alt.PurchasePriceElite ?? null, sale: alt.SuggestedSalePriceElite ?? null },
++      period: alt.Period ?? null,
++    };
++    const historyRows = alternatives.buildApprovalHistoryRows(product, newValues, alt.AlternativeName);
++    const mfgNotes = alternatives.buildApprovedManufacturingNotes({
++      SpecificationSummary: alt.SpecificationSummary,
++      ManufacturingDescription: alt.ManufacturingDescription,
++    });
++
++    await req()
++      .input('productId', sql.Int, productId)
++      .input('costC', sql.Decimal(18, 2), newValues.CClass.cost)
++      .input('costP', sql.Decimal(18, 2), newValues.Premium.cost)
++      .input('costE', sql.Decimal(18, 2), newValues.Elite.cost)
++      .input('saleC', sql.Decimal(18, 2), newValues.CClass.sale)
++      .input('saleP', sql.Decimal(18, 2), newValues.Premium.sale)
++      .input('saleE', sql.Decimal(18, 2), newValues.Elite.sale)
++      .input('period', sql.Int, newValues.period)
++      .input('mfg', sql.NVarChar(sql.MAX), mfgNotes)
++      .query(`
++        UPDATE Products SET
++          PurchasePriceCClass = @costC, PurchasePrice = @costP, PurchasePriceElite = @costE,
++          SuggestedSalePriceCClass = @saleC, SuggestedSalePrice = @saleP, SuggestedSalePriceElite = @saleE,
++          Period = @period, ManufacturingDescription = @mfg, PricingStatusID = 3
++        WHERE ProductID = @productId
++      `);
++
++    for (const row of historyRows) {
++      await req()
++        .input('productId', sql.Int, productId)
++        .input('priceType', sql.NVarChar(100), row.priceType)
++        .input('oldPrice', sql.Decimal(18, 2), row.oldPrice)
++        .input('newPrice', sql.Decimal(18, 2), row.newPrice)
++        .input('changedBy', sql.NVarChar(100), username)
++        .input('reason', sql.NVarChar(500), row.changeReason)
++        .query(`
++          INSERT INTO PriceHistory (ProductID, PriceType, OldPrice, NewPrice, ChangedBy, ChangedAt, ChangeReason)
++          VALUES (@productId, @priceType, @oldPrice, @newPrice, @changedBy, GETDATE(), @reason)
++        `);
++    }
++
++    await transaction.commit();
++    return {
++      found: true,
++      productName: product.ProductName,
++      productCreatedBy: product.CreatedBy ?? null,
++      alternativeName: alt.AlternativeName,
++    };
++  } catch (error) {
++    try { await transaction.rollback(); } catch (_) { /* ignore */ }
++    throw error;
++  }
++}
++
++// رفض بديل — الحالة «مرفوض» وتُسحب الأساسية ويُسجَّل المراجِع
++async function rejectProductAlternative(productId, alternativeId, username) {
++  const pool = await connectDB();
++  const result = await pool.request()
++    .input('productId', sql.Int, productId)
++    .input('alternativeId', sql.Int, alternativeId)
++    .input('username', sql.NVarChar(100), username)
++    .query(`
++      UPDATE a SET a.Status = 'Rejected', a.IsPrimary = 0,
++             a.ReviewedBy = @username, a.ReviewedAt = GETDATE()
++      OUTPUT INSERTED.AlternativeName
++      FROM ProductFactoryAlternatives a
++      WHERE a.ProductID = @productId AND a.AlternativeID = @alternativeId
++    `);
++  if (result.recordset.length === 0) return { found: false };
++  const productResult = await pool.request()
++    .input('productId', sql.Int, productId)
++    .query('SELECT ProductName, CreatedBy FROM Products WHERE ProductID = @productId');
++  return {
++    found: true,
++    alternativeName: result.recordset[0].AlternativeName,
++    productName: productResult.recordset[0]?.ProductName ?? null,
++    productCreatedBy: productResult.recordset[0]?.CreatedBy ?? null,
++  };
++}
++
++// إضافة صورة بديل — حتى 6 صور، والأولى تصبح رئيسية إن لم توجد رئيسية
++async function addAlternativeImage(alternativeId, imagePath, caption) {
++  const pool = await connectDB();
++  const countResult = await pool.request()
++    .input('alternativeId', sql.Int, alternativeId)
++    .query('SELECT COUNT(*) AS Cnt, SUM(CASE WHEN IsPrimary = 1 THEN 1 ELSE 0 END) AS PrimaryCnt FROM ProductFactoryAlternativeImages WHERE AlternativeID = @alternativeId');
++  const { Cnt, PrimaryCnt } = countResult.recordset[0];
++  if (Cnt >= alternatives.MAX_IMAGES) {
++    return { added: false, reason: 'limit' };
++  }
++  const result = await pool.request()
++    .input('alternativeId', sql.Int, alternativeId)
++    .input('imagePath', sql.NVarChar(500), imagePath)
++    .input('caption', sql.NVarChar(200), caption || null)
++    .input('isPrimary', sql.Bit, Cnt === 0 || !PrimaryCnt ? 1 : 0)
++    .query(`
++      INSERT INTO ProductFactoryAlternativeImages (AlternativeID, ImagePath, Caption, IsPrimary, CreatedAt)
++      OUTPUT INSERTED.AlternativeImageID
++      VALUES (@alternativeId, @imagePath, @caption, @isPrimary, GETDATE())
++    `);
++  return { added: true, imageId: result.recordset[0].AlternativeImageID };
++}
++
++async function deleteAlternativeImage(alternativeId, imageId) {
++  const pool = await connectDB();
++  const result = await pool.request()
++    .input('alternativeId', sql.Int, alternativeId)
++    .input('imageId', sql.Int, imageId)
++    .query('DELETE FROM ProductFactoryAlternativeImages WHERE AlternativeID = @alternativeId AND AlternativeImageID = @imageId');
++  return result.rowsAffected[0] > 0;
++}
++
++// ═══════════════════════════════════════════════════════════════
++// سجل تغييرات التسعير — مصدر حوار بلازور حرفيًا (VisiblePriceHistory):
++// PriceHistory للمنتج عدا صفوف أوراق التكلفة وبنودها، الأحدث أولًا
++// ═══════════════════════════════════════════════════════════════
++async function getProductPriceChangeLog(productId) {
++  const pool = await connectDB();
++  const hidden = workflow.HIDDEN_HISTORY_TYPES;
++  const result = await pool.request()
++    .input('productId', sql.Int, productId)
++    .input('hidden1', sql.NVarChar(50), hidden[0])
++    .input('hidden2', sql.NVarChar(50), hidden[1])
++    .query(`
++      SELECT PriceType, OldPrice, NewPrice, ChangedBy, ChangedAt, ChangeReason
++      FROM PriceHistory
++      WHERE ProductID = @productId
++        AND PriceType NOT IN (@hidden1, @hidden2)
++      ORDER BY ChangedAt DESC
++    `);
++  return result.recordset.map((row) => ({
++    priceType: row.PriceType,
++    priceTypeLabel: workflow.priceTypeLabel(row.PriceType),
++    oldPrice: row.OldPrice ?? 0,
++    newPrice: row.NewPrice ?? 0,
++    changedBy: row.ChangedBy ?? null,
++    changedAt: row.ChangedAt ?? null,
++    changeReason: row.ChangeReason ?? null,
++  }));
++}
++
++// ═══════════════════════════════════════════════════════════════
++// سجل أحداث المنتج — مصدر تبويب بلازور السادس حرفيًا: AuditLogs
++// بشرط TableName = 'Products' وPrimaryKeyValue = رقم المنتج،
++// الأحدث أولًا، مع ملخص التغيير السريع بنفس صيغة بلازور.
++// البيانات الخام الكاملة (OldData/NewData) لا تخرج — بلازور نفسه
++// يحصر «عرض التفاصيل» بالأدمن ومدير الحسابات.
++// ═══════════════════════════════════════════════════════════════
++async function getProductAuditLog(productId) {
++  const pool = await connectDB();
++  const tableCheck = await pool.request()
++    .query("SELECT OBJECT_ID('dbo.AuditLogs') AS ObjId");
++  if ((tableCheck.recordset[0]?.ObjId ?? null) == null) return [];
++  const result = await pool.request()
++    .input('key', sql.NVarChar(50), String(productId))
++    .query(`
++      SELECT TOP 200 AuditId, ActionType, AccessUserName, LoginName, ActionDate, OldData, NewData
++      FROM AuditLogs
++      WHERE TableName = 'Products' AND PrimaryKeyValue = @key
++      ORDER BY ActionDate DESC
++    `);
++  return result.recordset.map((row) => ({
++    auditId: row.AuditId,
++    action: workflow.auditActionLabel(row.ActionType),
++    actionType: row.ActionType ?? null,
++    user: row.AccessUserName ?? row.LoginName ?? 'النظام',
++    date: row.ActionDate ?? null,
++    details: workflow.auditSummary(row.OldData, row.NewData),
++  }));
++}
++
++// ═══════════════════════════════════════════════════════════════
++// إجراءات عمل التسعير — مرآة ProductForm.ChangeStatus وخدمات
++// ProductService في بلازور (انظر pricing-workflow للتصنيف والنصوص).
++// التخزين: dbo.ProductPricingTransitions (جدول بلازور القائم) —
++// دفاعي عند غيابه كما في بقية وحدات المنتجات الاختيارية.
++// ═══════════════════════════════════════════════════════════════
++let _pricingTransitionsTablePromise = null;
++function hasPricingTransitionsTable(pool) {
++  if (!_pricingTransitionsTablePromise) {
++    _pricingTransitionsTablePromise = pool
++      .request()
++      .query("SELECT OBJECT_ID('dbo.ProductPricingTransitions') AS ObjId")
++      .then((result) => (result.recordset[0]?.ObjId ?? null) != null)
++      .catch(() => false);
++  }
++  return _pricingTransitionsTablePromise;
++}
++
++// حالة المنتج الحالية + كل صفوف الانتقالات (الترشيح بالحالة والدور
++// يحدث في pricing-workflow كما يرشّح نموذج بلازور في العرض)
++async function getProductPricingTransitions(productId) {
++  const pool = await connectDB();
++  const productResult = await pool.request()
++    .input('id', sql.Int, productId)
++    .query('SELECT ProductID, PricingStatusID FROM Products WHERE ProductID = @id');
++  if (productResult.recordset.length === 0) {
++    return { productFound: false, pricingStatusId: null, rows: [] };
++  }
++  const pricingStatusId = productResult.recordset[0].PricingStatusID;
++  if (!(await hasPricingTransitionsTable(pool))) {
++    return { productFound: true, pricingStatusId, rows: [] };
++  }
++  const result = await pool.request().query(`
++    SELECT t.TransitionID, t.FromStatusID, t.ToStatusID, t.AllowedRole,
++           t.RequiresApproval, t.AutoNotify, s.StatusName AS ToStatusName
++    FROM ProductPricingTransitions t
++    LEFT JOIN ProductPricingStatus s ON s.PricingStatusID = t.ToStatusID
++    ORDER BY t.TransitionID
++  `);
++  return { productFound: true, pricingStatusId, rows: result.recordset };
++}
++
++// كتابة تدقيق انتقال — بنفس أعمدة AuditService.LogAsync في بلازور
++// وبنفس دلالتها: الفشل لا يُسقط الإجراء أبدًا. الجدول المقروء في
++// تبويب تدقيق المنتج هنا هو AuditLogs (مصدر getProductAuditLog)،
++// فالكتابة إليه بنفس الشكل؛ غيابه يعني تخطيًا صامتًا كالقارئ.
++async function writeProductTransitionAudit(productId, actionType, username, oldData, newData) {
++  try {
++    const pool = await connectDB();
++    const tableCheck = await pool.request()
++      .query("SELECT OBJECT_ID('dbo.AuditLogs') AS ObjId");
++    if ((tableCheck.recordset[0]?.ObjId ?? null) == null) return;
++    await pool.request()
++      .input('action', sql.NVarChar(100), actionType)
++      .input('key', sql.NVarChar(200), String(productId))
++      .input('username', sql.NVarChar(100), username)
++      .input('oldData', sql.NVarChar(sql.MAX), oldData == null ? null : JSON.stringify(oldData))
++      .input('newData', sql.NVarChar(sql.MAX), newData == null ? null : JSON.stringify(newData))
++      .query(`
++        INSERT INTO AuditLogs
++          (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
++           ActionDate, LoginName, AppName, AccessUserName)
++        VALUES
++          ('Products', @action, @key, @oldData, @newData,
++           GETDATE(), @username, N'COCOBOLO Flutter', @username)
++      `);
++  } catch (_) { /* التدقيق لا يعطّل شغل المستخدم أبدًا — مرآة بلازور */ }
++}
++
++// تنفيذ انتقال حالة تسعير داخل معاملة واحدة بقفل صف المنتج:
++//   إعادة التحقق من الحالة والدور والبوابة ضد الصف المقفل (سباق)،
++//   ثم أثر المسار الخاص أو التعيين المباشر، ثم التدقيق بعد الالتزام.
++// يرجع نتيجة منظمة يحوّلها المتحكم إلى ردود صريحة:
++//   { ok: true, kind, newStatusId, notification }
++//   { ok: false, code, message } — NOT_FOUND / TRANSITION_NOT_FOUND /
++//   TRANSITION_STATE / ROLE / SERVICE_GATE / SERVICE_STATE / NO_MARGINS
++async function executeProductPricingTransition(productId, transitionId, actor) {
++  const { username, userRole, canUseWorkflowServices } = actor || {};
++  const pool = await connectDB();
++  if (!(await hasPricingTransitionsTable(pool))) {
++    return { ok: false, code: 'TRANSITION_NOT_FOUND', message: 'إجراء العمل غير موجود' };
++  }
++  const transaction = new sql.Transaction(pool);
++  await transaction.begin();
++  try {
++    const req = () => transaction.request();
++    const productResult = await req()
++      .input('productId', sql.Int, productId)
++      .query('SELECT * FROM Products WITH (UPDLOCK, ROWLOCK) WHERE ProductID = @productId');
++    if (productResult.recordset.length === 0) {
++      await transaction.rollback();
++      return { ok: false, code: 'NOT_FOUND', message: 'المنتج غير موجود' };
++    }
++    const product = productResult.recordset[0];
++
++    const transitionResult = await req()
++      .input('transitionId', sql.Int, transitionId)
++      .query('SELECT * FROM ProductPricingTransitions WHERE TransitionID = @transitionId');
++    if (transitionResult.recordset.length === 0) {
++      await transaction.rollback();
++      return { ok: false, code: 'TRANSITION_NOT_FOUND', message: 'إجراء العمل غير موجود' };
++    }
++    const transition = transitionResult.recordset[0];
++
++    const validation = workflow.validateTransitionExecution({
++      productStatusId: product.PricingStatusID,
++      transition,
++      userRole,
++      canUseWorkflowServices,
++    });
++    if (!validation.ok) {
++      await transaction.rollback();
++      return { ok: false, code: validation.code, message: validation.message };
++    }
++    const { kind, toStatusId } = validation;
++
++    let auditAction = workflow.auditActionForTransition(kind);
++    const priceHistoryRows = [];
++
++    if (kind === 'requestSalePriceChange' || kind === 'requestCostChange') {
++      // تغيير الحالة فقط هنا: صفوف PriceChangeRequests بأسعار مطلوبة
++      // ينشئها في بلازور النموذج من حقول محرّرة، وعقد التطبيق لا
++      // يحمل أسعارًا — تُنشأ الطلبات من تدفق قائمة الأسعار القائم.
++      await req()
++        .input('productId', sql.Int, productId)
++        .input('fromStatus', sql.Int, product.PricingStatusID)
++        .input('toStatus', sql.Int, toStatusId)
++        .query(`
++          UPDATE Products SET PricingStatusID = @toStatus
++          WHERE ProductID = @productId AND PricingStatusID = @fromStatus
++        `);
++    } else if (kind === 'salePriceDecision') {
++      // فرع الموافقة من حوار قرار بلازور (الرفض له مسارات مراجعة
++      // الطلبات القائمة): تطبيق الطلبات المعلّقة إن وُجدت كما في
++      // ApproveSalePriceChangeAsync، وإلا عودة للحالة «تم التسعير»
++      // وحدها — طلبات الـ API تُنشأ من تدفق مستقل عن الحالة.
++      const pendingResult = await req()
++        .input('productId', sql.Int, productId)
++        .query(`
++          SELECT * FROM PriceChangeRequests WITH (UPDLOCK, ROWLOCK)
++          WHERE ProductID = @productId AND Status = 'Pending'
++          ORDER BY RequestID
++        `);
++      const plan = workflow.buildSaleApprovalPlan(product, pendingResult.recordset);
++      for (const row of plan.historyRows) priceHistoryRows.push(row);
++      const saleSets = Object.keys(plan.fieldUpdates)
++        .map((field) => `${field} = @sale_${field}`)
++        .join(', ');
++      const updateReq = req()
++        .input('productId', sql.Int, productId)
++        .input('fromStatus', sql.Int, product.PricingStatusID)
++        .input('toStatus', sql.Int, toStatusId);
++      for (const [field, value] of Object.entries(plan.fieldUpdates)) {
++        updateReq.input(`sale_${field}`, sql.Decimal(18, 2), value);
++      }
++      await updateReq.query(`
++        UPDATE Products SET ${saleSets ? `${saleSets}, ` : ''}PricingStatusID = @toStatus
++        WHERE ProductID = @productId AND PricingStatusID = @fromStatus
++      `);
++      for (const requestId of plan.approvedRequestIds) {
++        await req()
++          .input('requestId', sql.Int, requestId)
++          .input('username', sql.NVarChar(100), username)
++          .query(`
++            UPDATE PriceChangeRequests
++            SET Status = 'Approved', ReviewedBy = @username, ReviewedAt = GETDATE()
++            WHERE RequestID = @requestId
++          `);
++      }
++    } else if (kind === 'approveCostChange') {
++      const marginsResult = await req().query(`
++        SELECT TOP 1 MarginID, CClassMargin, PremiumMargin, EliteMargin
++        FROM PricingMargins WHERE IsActive = 1 ORDER BY MarginID DESC
++      `);
++      const margins = marginsResult.recordset[0] || null;
++      if (!margins) {
++        await transaction.rollback();
++        return { ok: false, code: 'NO_MARGINS', message: 'لا توجد نسب ربح مفعلة' };
++      }
++      const plan = workflow.buildCostApprovalPlan(product, margins);
++      for (const row of plan.historyRows) priceHistoryRows.push(row);
++      const saleSets = Object.keys(plan.fieldUpdates)
++        .map((field) => `${field} = @sale_${field}`)
++        .join(', ');
++      const updateReq = req()
++        .input('productId', sql.Int, productId)
++        .input('fromStatus', sql.Int, product.PricingStatusID)
++        .input('toStatus', sql.Int, toStatusId);
++      for (const [field, value] of Object.entries(plan.fieldUpdates)) {
++        updateReq.input(`sale_${field}`, sql.Decimal(18, 2), value);
++      }
++      await updateReq.query(`
++        UPDATE Products SET ${saleSets ? `${saleSets}, ` : ''}PricingStatusID = @toStatus
++        WHERE ProductID = @productId AND PricingStatusID = @fromStatus
++      `);
++      auditAction = workflow.auditActionForTransition(kind, {
++        isFirstCostEntry: product.PurchasePrice == null || Number(product.PurchasePrice) === 0,
++      });
++    } else {
++      // الانتقال المباشر — مرآة فرع النموذج الأخير: تعيين الحالة وحفظ
++      await req()
++        .input('productId', sql.Int, productId)
++        .input('fromStatus', sql.Int, product.PricingStatusID)
++        .input('toStatus', sql.Int, toStatusId)
++        .query(`
++          UPDATE Products SET PricingStatusID = @toStatus
++          WHERE ProductID = @productId AND PricingStatusID = @fromStatus
++        `);
++    }
++
++    for (const row of priceHistoryRows) {
++      await req()
++        .input('productId', sql.Int, productId)
++        .input('priceType', sql.NVarChar(100), row.priceType)
++        .input('oldPrice', sql.Decimal(18, 2), row.oldPrice)
++        .input('newPrice', sql.Decimal(18, 2), row.newPrice)
++        .input('changedBy', sql.NVarChar(100), username)
++        .input('reason', sql.NVarChar(500), row.changeReason)
++        .query(`
++          INSERT INTO PriceHistory (ProductID, PriceType, OldPrice, NewPrice, ChangedBy, ChangedAt, ChangeReason)
++          VALUES (@productId, @priceType, @oldPrice, @newPrice, @changedBy, GETDATE(), @reason)
++        `);
++    }
++
++    const afterResult = await req()
++      .input('productId', sql.Int, productId)
++      .query('SELECT * FROM Products WHERE ProductID = @productId');
++    const productAfter = afterResult.recordset[0] || product;
++
++    await transaction.commit();
++
++    // التدقيق بعد الالتزام وبأفضل جهد — مرآة ترتيب بلازور ودلالته
++    await writeProductTransitionAudit(productId, auditAction, username, product, productAfter);
++
++    return {
++      ok: true,
++      kind,
++      newStatusId: toStatusId,
++      notification: workflow.transitionNotification(kind, product),
++    };
++  } catch (error) {
++    try { await transaction.rollback(); } catch (_) { /* ignore */ }
++    throw error;
++  }
++}
++
+ // تصدير الدوال
+ module.exports = {
++  getProductPriceChangeLog,
++  getProductAuditLog,
++  getProductPricingTransitions,
++  executeProductPricingTransition,
+   getProductGroups,
+   getAllProducts,
+   getProductById,
+@@ -593,9 +1504,22 @@ module.exports = {
+   deleteProductImage,
+   deleteProduct,
+   saveProductComponents,
++  addComponentImage,
++  deleteComponentImage,
++  setPrimaryProductImage,
+   getProductStats,
+   getPricingStatuses,
+   getFactoryCostItemNames,
+   getProductCostSheet,
+-  saveProductCostSheet
++  saveProductCostSheet,
++  hasAlternativesTables,
++  getProductAlternatives,
++  getProductAlternative,
++  createProductAlternative,
++  updateProductAlternative,
++  deleteProductAlternative,
++  approveProductAlternative,
++  rejectProductAlternative,
++  addAlternativeImage,
++  deleteAlternativeImage
+ };
+\ No newline at end of file
+diff --git a/modules/products/products.routes.js b/modules/products/products.routes.js
+index a6c72e3..a016e84 100644
+--- a/modules/products/products.routes.js
++++ b/modules/products/products.routes.js
+@@ -72,6 +72,79 @@ router.delete('/images/:id', canEdit, productsController.deleteImage);
+ // POST /api/products/:id/components
+ router.post('/:id/components', canEdit, productsController.saveComponents);
+ 
++// صور المكونات بأنواع بلازور (رسم 2D / تصميم تصنيع / صورة نهائية)
++// POST /api/products/:id/components/:componentId/images (multipart, kind)
++router.post(
++  '/:id/components/:componentId/images',
++  canEdit,
++  productsController.uploadComponentImage,
++  productsController.addComponentImage
++);
++
++// DELETE /api/products/:id/components/:componentId/images/:imageId
++router.delete(
++  '/:id/components/:componentId/images/:imageId',
++  canEdit,
++  productsController.deleteComponentImage
++);
++
++// تعليم صورة المنتج «رئيسية» (بلازور: SetAsPrimary — واحدة فقط)
++// PUT /api/products/:id/images/:imageId/primary
++router.put('/:id/images/:imageId/primary', canEdit, productsController.setPrimaryImage);
++
++// سجل تغييرات التسعير (حوار بلازور) + سجل أحداث المنتج (تبويب بلازور ٦)
++// GET /api/products/:id/price-change-log · /api/products/:id/audit-log
++router.get('/:id/price-change-log', productsController.getPriceChangeLog);
++router.get('/:id/audit-log', productsController.getAuditLog);
++
++// إجراءات عمل التسعير (تبويب بلازور ٥) — العرض مرشّح بالحالة والدور
++// من بيانات ProductPricingTransitions نفسها، والتنفيذ يعيد التحقق
++// داخل معاملة؛ بوابة مسارات الخدمة الخاصة (EnsureProductWorkflow)
++// في سياسات المنتجات وتُفرض داخل التنفيذ لا على المسار، لأن
++// الانتقالات المباشرة لا تمر بها في بلازور.
++// GET /api/products/:id/pricing-transitions
++router.get('/:id/pricing-transitions', productsController.getPricingTransitions);
++
++// POST /api/products/:id/pricing-transitions  { transitionId }
++router.post('/:id/pricing-transitions', productsController.executePricingTransition);
++
++// ═══════════════════════════════════════════════════════════════
++// بدائل المصنع — صلاحيات بلازور: عرض ShowCost، إدارة factory|Account
++// (+ Admin)، اعتماد/رفض AccountManager|SalesManager (+ Admin)
++// ═══════════════════════════════════════════════════════════════
++const canSeeAlternatives = requirePolicy(productPolicy.canSeeAlternatives, 'بدائل المصنع غير متاحة لهذا المستخدم');
++const canManageAlternatives = requirePolicy(productPolicy.canManageAlternatives, 'غير مصرح لك بإدارة بدائل المصنع');
++const canApproveAlternatives = requirePolicy(productPolicy.canApproveAlternatives, 'غير مصرح لك باعتماد بدائل المصنع');
++
++// GET /api/products/:id/alternatives
++router.get('/:id/alternatives', canSeeAlternatives, productsController.getAlternatives);
++
++// POST /api/products/:id/alternatives
++router.post('/:id/alternatives', canManageAlternatives, productsController.createAlternative);
++
++// PUT /api/products/:id/alternatives/:altId
++router.put('/:id/alternatives/:altId', canManageAlternatives, productsController.updateAlternative);
++
++// DELETE /api/products/:id/alternatives/:altId
++router.delete('/:id/alternatives/:altId', canManageAlternatives, productsController.deleteAlternative);
++
++// POST /api/products/:id/alternatives/:altId/approve
++router.post('/:id/alternatives/:altId/approve', canApproveAlternatives, productsController.approveAlternative);
++
++// POST /api/products/:id/alternatives/:altId/reject
++router.post('/:id/alternatives/:altId/reject', canApproveAlternatives, productsController.rejectAlternative);
++
++// POST /api/products/:id/alternatives/:altId/images (multipart)
++router.post(
++  '/:id/alternatives/:altId/images',
++  canManageAlternatives,
++  productsController.uploadAlternativeImage,
++  productsController.addAlternativeImage
++);
++
++// DELETE /api/products/:id/alternatives/:altId/images/:imageId
++router.delete('/:id/alternatives/:altId/images/:imageId', canManageAlternatives, productsController.deleteAlternativeImage);
++
+ // GET /api/products/:id/pdf
+ router.get('/:id/pdf', productsController.getProductPdf);
+ 
+diff --git a/node_modules b/node_modules
+new file mode 120000
+index 0000000..3a22ef2
+--- /dev/null
++++ b/node_modules
+@@ -0,0 +1 @@
++/home/hatch/workspace/projects/api-current/node_modules
+\ No newline at end of file
+diff --git a/shared/authorization.policy.js b/shared/authorization.policy.js
+index 2abfedd..692e27e 100644
+--- a/shared/authorization.policy.js
++++ b/shared/authorization.policy.js
+@@ -133,6 +133,19 @@ const products = {
+   // Admin | AccountManager | Account | factory (نفس المجموعة رؤيةً وتحريرًا)
+   canSeeCostSheet: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a) || roles.factory(a),
+   canEditCostSheet: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a) || roles.factory(a),
++  // بدائل المصنع — بلازور ProductForm.razor:3961-3974 + ProductService.cs:52-58:
++  // العرض هنا لأدوار ShowCost؛ الإدارة (إضافة/تعديل/حذف) factory | Account
++  // (+ Admin)؛ الاعتماد/الرفض AccountManager | SalesManager (+ Admin)
++  canSeeAlternatives: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a) || roles.factory(a),
++  canManageAlternatives: (a) => roles.admin(a) || roles.account(a) || roles.factory(a),
++  canApproveAlternatives: (a) => roles.admin(a) || roles.accountManager(a) || roles.salesManager(a),
++  // إجراءات عمل التسعير — بوابة ProductService.EnsureProductWorkflow
++  // في بلازور لمسارات الخدمة الخاصة (طلب تعديل بيع/تكلفة واعتماداهما):
++  // Admin أو AccountManager أو SalesManager أو Claim ‏frm_ProductList:Edit.
++  // الانتقالات المباشرة لا تمر بها في بلازور (تُكتب من النموذج مباشرة)،
++  // ومطابقة AllowedRole لكل انتقال تُفرض من بيانات الجدول نفسه.
++  canUsePricingWorkflow: (a) => roles.admin(a) || roles.accountManager(a) || roles.salesManager(a)
++    || hasClaim(a, 'frm_ProductList:Edit'),
+ };
+ 
+ const priceList = {

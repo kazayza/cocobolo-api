@@ -1,5 +1,10 @@
 const { sql, connectDB } = require('../../core/database');
 const productsQueries = require('./products.queries');
+const factoryCost = require('./factory-cost.sheet');
+const factoryAlternatives = require('./factory-alternatives');
+const pricingWorkflow = require('./pricing-workflow');
+const { products: productsPolicy } = require('../../shared/authorization.policy');
+const pricingQueries = require('../pricing/pricing.queries');
 const notificationsQueries = require('../notifications/notifications.queries');
 const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
 const multer = require('multer');
@@ -14,7 +19,14 @@ function normalizeRole(value) {
 function scopeProductPricing(product, auth) {
   const scoped = { ...product };
   const role = normalizeRole(auth?.role);
-  const canSeeFullPricing = role === 'admin' || role === 'accountmanager';
+  // بلازور ProductForm (CanPriceAndCost): Admin | AccountManager | Account
+  // يرون التكلفة والبيع كاملين — المحاسب كان ساقطًا هنا خلافًا لبلازور
+  // وخلافًا لسياسة قائمة الأسعار في الـ API نفسه.
+  const canSeeFullPricing =
+    role === 'admin' ||
+    role === 'accountmanager' ||
+    role === 'account' ||
+    role === 'accountant';
   const isFactory = role === 'factory';
 
   if (!canSeeFullPricing && !isFactory) {
@@ -30,6 +42,50 @@ function scopeProductPricing(product, auth) {
   }
 
   return scoped;
+}
+
+// ===================================
+// ترشيح حقول كتابة الأسعار بالدور — بلازور ProductForm:
+//   CanEditCost = Admin | AccountManager | Account | factory
+//   CanEditSale = Admin | AccountManager | Account
+// الحقول غير المسموحة تُحذف من الجسم قبل الكتابة، واستعلام التعديل
+// يتجاهل الأعمدة غائبة المفتاح، فتبقى قيمها في القاعدة كما هي (في
+// بلازور الحقول المعطّلة لا تُكتب أصلًا — والمصنع خصوصًا كان يستطيع
+// نظريًا كتابة أسعار بيع عبر الـ API رغم تعطيلها في وجهه ببلازور).
+// ===================================
+const COST_WRITE_FIELDS = ['purchasePrice', 'purchasePriceCClass', 'purchasePriceElite'];
+const SALE_WRITE_FIELDS = ['suggestedSalePrice', 'suggestedSalePriceCClass', 'suggestedSalePriceElite'];
+
+function canEditCostPrices(auth) {
+  const role = normalizeRole(auth?.role);
+  return (
+    role === 'admin' ||
+    role === 'accountmanager' ||
+    role === 'account' ||
+    role === 'accountant' ||
+    role === 'factory'
+  );
+}
+
+function canEditSalePrices(auth) {
+  const role = normalizeRole(auth?.role);
+  return (
+    role === 'admin' ||
+    role === 'accountmanager' ||
+    role === 'account' ||
+    role === 'accountant'
+  );
+}
+
+function filterProductWriteByRole(body, auth) {
+  const filtered = { ...(body || {}) };
+  if (!canEditCostPrices(auth)) {
+    for (const field of COST_WRITE_FIELDS) delete filtered[field];
+  }
+  if (!canEditSalePrices(auth)) {
+    for (const field of SALE_WRITE_FIELDS) delete filtered[field];
+  }
+  return filtered;
 }
 
 // ===================================
@@ -125,7 +181,9 @@ async function create(req, res) {
       return errorResponse(res, 'اسم المنتج مطلوب', 400);
     }
 
-    const productId = await productsQueries.createProduct(req.body);
+    const productId = await productsQueries.createProduct(
+      filterProductWriteByRole(req.body, req.auth)
+    );
     // 👇👇👇 كود الإشعار السحري 👇👇👇
     // إرسال إشعار للمصنع للتسعير
     try {
@@ -162,7 +220,10 @@ async function update(req, res) {
       return errorResponse(res, 'اسم المنتج مطلوب', 400);
     }
 
-    await productsQueries.updateProduct(id, req.body);
+    await productsQueries.updateProduct(
+      id,
+      filterProductWriteByRole(req.body, req.auth)
+    );
 
     return res.json({
       success: true,
@@ -236,7 +297,8 @@ async function deleteImage(req, res) {
   }
 }
 
-// حفظ مكونات المنتج
+// حفظ مكونات المنتج — بنوعي بلازور: قطعة تُسجَّل هنا بمتغيراتها،
+// أو قطعة مسجلة كمنتج (LinkedProductId)، مع الكمية والملحوظة
 async function saveComponents(req, res) {
   try {
     const { id } = req.params;
@@ -246,15 +308,479 @@ async function saveComponents(req, res) {
       return errorResponse(res, 'المكونات مطلوبة', 400);
     }
 
-    await productsQueries.saveProductComponents(id, components, createdBy);
+    const normalized = components.map((comp) => ({
+      componentId: comp.componentId ?? comp.ComponentId ?? null,
+      componentName: comp.componentName ?? comp.ComponentName ?? '',
+      quantity: parseInt(comp.quantity ?? comp.Quantity, 10) || 1,
+      componentKind: comp.componentKind ?? comp.ComponentKind ?? null,
+      linkedProductId: comp.linkedProductId ?? comp.LinkedProductId ?? null,
+      specNote: comp.specNote ?? comp.SpecNote ?? null,
+    })).filter((comp) => String(comp.componentName).trim() !== '' || comp.linkedProductId);
+
+    const saved = await productsQueries.saveProductComponents(id, normalized, createdBy);
 
     return res.json({
       success: true,
-      message: 'تم حفظ المكونات بنجاح'
+      message: 'تم حفظ المكونات بنجاح',
+      components: saved,
     });
   } catch (err) {
     console.error('خطأ في حفظ المكونات:', err);
     return errorResponse(res, 'فشل حفظ المكونات', 500, err.message);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// صور المكونات — مرآة بلازور: ملف في uploads/component-images وصف في
+// ComponentImages بنوع (Drawing/Manufacturing/Final)، حتى 5MB للصورة
+// ═══════════════════════════════════════════════════════════════
+
+const COMPONENT_IMG_FOLDER = 'uploads/component-images';
+const uploadComponentImage = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!allowed.includes(ext)) {
+      return cb(new Error('صيغة الصورة غير مدعومة'));
+    }
+    cb(null, true);
+  }
+}).single('image');
+
+async function addComponentImage(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    const componentId = parseInt(req.params.componentId, 10);
+    if (!Number.isInteger(productId) || !Number.isInteger(componentId)) {
+      return errorResponse(res, 'معرّفات غير صالحة', 400);
+    }
+    const product = await productsQueries.getProductById(productId);
+    if (!product) return notFoundResponse(res, 'المنتج غير موجود');
+    const owns = (product.components || []).some((c) => c.ComponentID === componentId);
+    if (!owns) return notFoundResponse(res, 'المكون غير موجود في هذا المنتج');
+    if (!req.file) return errorResponse(res, 'لم يتم إرسال صورة', 400);
+
+    const dir = path.join(COMPONENT_IMG_FOLDER, String(componentId));
+    fs.mkdirSync(dir, { recursive: true });
+    const ext = path.extname(req.file.originalname || '').toLowerCase() || '.jpg';
+    const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const relativePath = path.posix.join(COMPONENT_IMG_FOLDER, String(componentId), fileName);
+    fs.writeFileSync(path.join(dir, fileName), req.file.buffer);
+
+    const result = await productsQueries.addComponentImage(
+      componentId, relativePath, req.body?.kind || 'Final'
+    );
+    if (!result.supported) {
+      try { fs.unlinkSync(path.join(dir, fileName)); } catch (_) { /* ignore */ }
+      return errorResponse(res, 'صور المكونات غير مهيأة في قاعدة البيانات بعد (سكربت صور المكونات)', 400);
+    }
+    return res.json({ success: true, message: 'تمت إضافة صورة المكون', imageId: result.imageId, imagePath: relativePath });
+  } catch (err) {
+    console.error('خطأ في إضافة صورة المكون:', err);
+    return errorResponse(res, 'فشل إضافة صورة المكون', 500, err.message);
+  }
+}
+
+async function deleteComponentImage(req, res) {
+  try {
+    const componentId = parseInt(req.params.componentId, 10);
+    const imageId = parseInt(req.params.imageId, 10);
+    if (!Number.isInteger(componentId) || !Number.isInteger(imageId)) {
+      return errorResponse(res, 'معرّفات غير صالحة', 400);
+    }
+    const result = await productsQueries.deleteComponentImage(componentId, imageId);
+    if (!result.supported) {
+      return errorResponse(res, 'صور المكونات غير مهيأة في قاعدة البيانات بعد', 400);
+    }
+    if (!result.removed) return notFoundResponse(res, 'الصورة غير موجودة');
+    return res.json({ success: true, message: 'تم حذف صورة المكون' });
+  } catch (err) {
+    console.error('خطأ في حذف صورة المكون:', err);
+    return errorResponse(res, 'فشل حذف صورة المكون', 500, err.message);
+  }
+}
+
+// سجل تغييرات التسعير — محتوى حوار بلازور بالصلاحية نفسها (قارئ منتج)
+async function getPriceChangeLog(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+    const entries = await productsQueries.getProductPriceChangeLog(productId);
+    return res.json({ success: true, entries });
+  } catch (err) {
+    console.error('خطأ في جلب سجل تغييرات التسعير:', err);
+    return errorResponse(res, 'فشل تحميل سجل تغييرات التسعير', 500, err.message);
+  }
+}
+
+// سجل أحداث المنتج (Audit) — مصدر تبويب بلازور السادس
+async function getAuditLog(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+    const entries = await productsQueries.getProductAuditLog(productId);
+    return res.json({ success: true, entries });
+  } catch (err) {
+    console.error('خطأ في جلب سجل الأحداث:', err);
+    return errorResponse(res, 'فشل تحميل سجل الأحداث', 500, err.message);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// إجراءات عمل التسعير — مرآة تبويب «إجراءات العمل» في نموذج بلازور:
+// العرض مرشّح بالحالة الحالية ودور المستخدم (AllowedRole)، والتنفيذ
+// يعيد التحقق داخل معاملة بقفل الصف في الاستعلام.
+// ═══════════════════════════════════════════════════════════════
+
+async function getPricingTransitions(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+    const data = await productsQueries.getProductPricingTransitions(productId);
+    if (!data.productFound) return notFoundResponse(res, 'المنتج غير موجود');
+    const transitions = pricingWorkflow.filterTransitionsForRole(
+      data.rows,
+      data.pricingStatusId,
+      req.auth?.role
+    );
+    return res.json({ success: true, transitions });
+  } catch (err) {
+    console.error('خطأ في جلب إجراءات العمل:', err);
+    return errorResponse(res, 'فشل تحميل إجراءات العمل', 500, err.message);
+  }
+}
+
+async function executePricingTransition(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    const transitionId = parseInt(req.body?.transitionId, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+    if (!Number.isInteger(transitionId) || transitionId <= 0) {
+      return errorResponse(res, 'رقم إجراء العمل غير صالح', 400);
+    }
+    const username = req.user?.username || req.auth?.username;
+    const result = await productsQueries.executeProductPricingTransition(
+      productId,
+      transitionId,
+      {
+        username,
+        userRole: req.auth?.role,
+        canUseWorkflowServices: productsPolicy.canUsePricingWorkflow(req.auth),
+      }
+    );
+    if (!result.ok) {
+      if (result.code === 'NOT_FOUND' || result.code === 'TRANSITION_NOT_FOUND') {
+        return notFoundResponse(res, result.message);
+      }
+      if (result.code === 'ROLE' || result.code === 'SERVICE_GATE') {
+        return errorResponse(res, result.message, 403);
+      }
+      return errorResponse(res, result.message, 400);
+    }
+    // إشعار المسار الخاص بنصوص بلازور — أفضل جهد كما في البدائل:
+    // فشل الإشعار لا يُفشل الإجراء المنفَّذ
+    if (result.notification?.target) {
+      try {
+        await notificationsQueries.createNotificationSmart(
+          {
+            title: result.notification.title,
+            message: result.notification.message,
+            relatedTable: 'Products',
+            relatedId: productId,
+            formName: 'products/form',
+            createdBy: username,
+          },
+          result.notification.target
+        );
+      } catch (_) { /* الإشعار أفضل جهد */ }
+    }
+    return res.json({
+      success: true,
+      message: 'تم تنفيذ الإجراء بنجاح',
+      pricingStatusId: result.newStatusId,
+      pricingStatusName: pricingWorkflow.statusName(result.newStatusId),
+      pricingStatusLabel: pricingWorkflow.statusLabel(result.newStatusId),
+    });
+  } catch (err) {
+    console.error('خطأ في تنفيذ إجراء العمل:', err);
+    return errorResponse(res, 'فشل تنفيذ إجراء العمل', 500, err.message);
+  }
+}
+
+// تعليم صورة المنتج «رئيسية» (مرآة SetAsPrimary في بلازور)
+async function setPrimaryImage(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    const imageId = parseInt(req.params.imageId, 10);
+    if (!Number.isInteger(productId) || !Number.isInteger(imageId)) {
+      return errorResponse(res, 'معرّفات غير صالحة', 400);
+    }
+    const result = await productsQueries.setPrimaryProductImage(productId, imageId);
+    if (!result.supported) {
+      return errorResponse(res, 'تعليم الصورة الرئيسية غير مهيأ في قاعدة البيانات بعد', 400);
+    }
+    if (!result.found) return notFoundResponse(res, 'الصورة غير موجودة');
+    return res.json({ success: true, message: 'تم تعيين الصورة الرئيسية' });
+  } catch (err) {
+    console.error('خطأ في تعيين الصورة الرئيسية:', err);
+    return errorResponse(res, 'فشل تعيين الصورة الرئيسية', 500, err.message);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// بدائل المصنع — مرآة ProductService في بلازور
+// الصلاحيات تُفرض في المسارات (authorization.policy.products)
+// ═══════════════════════════════════════════════════════════════
+
+const ALT_IMG_FOLDER = 'uploads/product-alternative-images';
+const uploadAlternativeImage = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: factoryAlternatives.MAX_IMAGE_SIZE },
+  fileFilter: (req, file, cb) => {
+    const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!allowed.includes(ext)) {
+      return cb(new Error('صيغة الصورة غير مدعومة'));
+    }
+    cb(null, true);
+  }
+}).single('image');
+
+function parseAltIds(req) {
+  const productId = parseInt(req.params.id, 10);
+  const alternativeId = parseInt(req.params.altId, 10);
+  return {
+    productId: Number.isInteger(productId) && productId > 0 ? productId : null,
+    alternativeId: Number.isInteger(alternativeId) && alternativeId > 0 ? alternativeId : null,
+  };
+}
+
+// إشعار أدوار بلازور عند حفظ بديل (Admin/SalesManager/AccountManager/Sales)
+// — أفضل جهد: فشل الإشعار لا يُفشل الحفظ
+async function notifyAlternativeSaved(productId, productName, action, username) {
+  const targets = ['Admin', 'SalesManager', 'AccountManager', 'Sales'];
+  for (const target of targets) {
+    try {
+      await notificationsQueries.createNotificationSmart(
+        {
+          title: 'بدائل المصنع',
+          message: `${action} بديل مصنع للمنتج ${productName}`,
+          relatedTable: 'Products',
+          relatedId: productId,
+          formName: 'products/form',
+          createdBy: username,
+        },
+        target
+      );
+    } catch (_) { /* الإشعار أفضل جهد */ }
+  }
+}
+
+async function getAlternatives(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+    const result = await productsQueries.getProductAlternatives(productId);
+    return res.json({
+      success: true,
+      supported: result.supported,
+      alternatives: result.items,
+    });
+  } catch (err) {
+    console.error('خطأ في جلب بدائل المصنع:', err);
+    return errorResponse(res, 'فشل تحميل بدائل المصنع', 500, err.message);
+  }
+}
+
+async function createAlternative(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+    const product = await productsQueries.getProductById(productId);
+    if (!product) return notFoundResponse(res, 'المنتج غير موجود');
+
+    const data = factoryAlternatives.sanitizeAlternative(req.body);
+    const margins = await pricingQueries.getActiveMargins();
+    const validationError = factoryAlternatives.validateAlternative(data, margins);
+    if (validationError) return errorResponse(res, validationError, 400);
+    const sales = factoryAlternatives.buildSuggestedSales(data.costs, margins);
+
+    const alternativeId = await productsQueries.createProductAlternative(
+      productId, data, sales, req.user.username
+    );
+    await notifyAlternativeSaved(productId, product.ProductName, 'تمت إضافة', req.user.username);
+    const created = await productsQueries.getProductAlternative(productId, alternativeId);
+    return res.json({ success: true, message: 'تمت إضافة البديل بنجاح', alternative: created });
+  } catch (err) {
+    console.error('خطأ في إضافة بديل المصنع:', err);
+    return errorResponse(res, 'فشل إضافة البديل', 500, err.message);
+  }
+}
+
+async function updateAlternative(req, res) {
+  try {
+    const { productId, alternativeId } = parseAltIds(req);
+    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
+    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
+    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
+    if (!factoryAlternatives.canModifyAlternative(existing)) {
+      return errorResponse(res, 'لا يمكن تعديل بديل معتمد', 400);
+    }
+    const data = factoryAlternatives.sanitizeAlternative(req.body);
+    const margins = await pricingQueries.getActiveMargins();
+    const validationError = factoryAlternatives.validateAlternative(data, margins);
+    if (validationError) return errorResponse(res, validationError, 400);
+    const sales = factoryAlternatives.buildSuggestedSales(data.costs, margins);
+    await productsQueries.updateProductAlternative(productId, alternativeId, data, sales, existing.status);
+    const updated = await productsQueries.getProductAlternative(productId, alternativeId);
+    return res.json({ success: true, message: 'تم حفظ البديل بنجاح', alternative: updated });
+  } catch (err) {
+    console.error('خطأ في تعديل بديل المصنع:', err);
+    return errorResponse(res, 'فشل تعديل البديل', 500, err.message);
+  }
+}
+
+async function deleteAlternative(req, res) {
+  try {
+    const { productId, alternativeId } = parseAltIds(req);
+    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
+    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
+    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
+    if (!factoryAlternatives.canDeleteAlternative(existing)) {
+      return errorResponse(res, 'لا يمكن حذف بديل معتمد أو أساسي — قم برفضه أولًا أو اعتمد بديلًا آخر', 400);
+    }
+    await productsQueries.deleteProductAlternative(productId, alternativeId);
+    return res.json({ success: true, message: 'تم حذف البديل' });
+  } catch (err) {
+    console.error('خطأ في حذف بديل المصنع:', err);
+    return errorResponse(res, 'فشل حذف البديل', 500, err.message);
+  }
+}
+
+async function approveAlternative(req, res) {
+  try {
+    const { productId, alternativeId } = parseAltIds(req);
+    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
+    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
+    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
+    const result = await productsQueries.approveProductAlternative(productId, alternativeId, req.user.username);
+    if (!result.found) return notFoundResponse(res, 'البديل أو المنتج غير موجود');
+    // إشعار منشئ المنتج كما في بلازور (أفضل جهد)
+    if (result.productCreatedBy && result.productCreatedBy !== req.user.username) {
+      try {
+        await notificationsQueries.createNotificationSmart(
+          {
+            title: 'تم اعتماد بديل مصنع',
+            message: `تم اعتماد البديل ${result.alternativeName} للمنتج ${result.productName}. وأصبح جاهزًا للاستخدام وأمر التشغيل الحالي سيعكس هذا الاعتماد.`,
+            relatedTable: 'Products',
+            relatedId: productId,
+            formName: 'products/form',
+            createdBy: req.user.username,
+          },
+          result.productCreatedBy
+        );
+      } catch (_) { /* الإشعار أفضل جهد */ }
+    }
+    return res.json({
+      success: true,
+      message: 'تم اعتماد البديل وأصبح المرجع الرسمي للمنتج',
+      pricingStatusId: 3,
+    });
+  } catch (err) {
+    console.error('خطأ في اعتماد بديل المصنع:', err);
+    return errorResponse(res, 'فشل اعتماد البديل', 500, err.message);
+  }
+}
+
+async function rejectAlternative(req, res) {
+  try {
+    const { productId, alternativeId } = parseAltIds(req);
+    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
+    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
+    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
+    if (existing.status === factoryAlternatives.STATUSES.Approved) {
+      return errorResponse(res, 'لا يمكن رفض البديل المعتمد مباشرة — اعتمد بديلًا آخر أولًا', 400);
+    }
+    const result = await productsQueries.rejectProductAlternative(productId, alternativeId, req.user.username);
+    if (!result.found) return notFoundResponse(res, 'البديل غير موجود');
+    if (result.productCreatedBy && result.productCreatedBy !== req.user.username) {
+      try {
+        await notificationsQueries.createNotificationSmart(
+          {
+            title: 'تم رفض بديل مصنع',
+            message: `تم رفض البديل ${result.alternativeName} للمنتج ${result.productName}.`,
+            relatedTable: 'Products',
+            relatedId: productId,
+            formName: 'products/form',
+            createdBy: req.user.username,
+          },
+          result.productCreatedBy
+        );
+      } catch (_) { /* الإشعار أفضل جهد */ }
+    }
+    return res.json({ success: true, message: 'تم رفض البديل' });
+  } catch (err) {
+    console.error('خطأ في رفض بديل المصنع:', err);
+    return errorResponse(res, 'فشل رفض البديل', 500, err.message);
+  }
+}
+
+async function addAlternativeImage(req, res) {
+  try {
+    const { productId, alternativeId } = parseAltIds(req);
+    if (!productId || !alternativeId) return errorResponse(res, 'معرّفات غير صالحة', 400);
+    const existing = await productsQueries.getProductAlternative(productId, alternativeId);
+    if (!existing) return notFoundResponse(res, 'البديل غير موجود');
+    if (!req.file) return errorResponse(res, 'لم يتم إرسال صورة', 400);
+
+    const dir = path.join(ALT_IMG_FOLDER, String(productId), String(alternativeId));
+    fs.mkdirSync(dir, { recursive: true });
+    const ext = path.extname(req.file.originalname || '').toLowerCase() || '.jpg';
+    const fileName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const relativePath = path.posix.join(ALT_IMG_FOLDER, String(productId), String(alternativeId), fileName);
+    fs.writeFileSync(path.join(dir, fileName), req.file.buffer);
+
+    const result = await productsQueries.addAlternativeImage(
+      alternativeId, relativePath, req.body?.caption || null
+    );
+    if (!result.added) {
+      try { fs.unlinkSync(path.join(dir, fileName)); } catch (_) { /* ignore */ }
+      return errorResponse(res, `الحد الأقصى ${factoryAlternatives.MAX_IMAGES} صور للبديل`, 400);
+    }
+    return res.json({ success: true, message: 'تمت إضافة صورة البديل', imageId: result.imageId, imagePath: relativePath });
+  } catch (err) {
+    console.error('خطأ في إضافة صورة البديل:', err);
+    return errorResponse(res, 'فشل إضافة صورة البديل', 500, err.message);
+  }
+}
+
+async function deleteAlternativeImage(req, res) {
+  try {
+    const { productId, alternativeId } = parseAltIds(req);
+    const imageId = parseInt(req.params.imageId, 10);
+    if (!productId || !alternativeId || !Number.isInteger(imageId)) {
+      return errorResponse(res, 'معرّفات غير صالحة', 400);
+    }
+    const removed = await productsQueries.deleteAlternativeImage(alternativeId, imageId);
+    if (!removed) return notFoundResponse(res, 'الصورة غير موجودة');
+    return res.json({ success: true, message: 'تم حذف صورة البديل' });
+  } catch (err) {
+    console.error('خطأ في حذف صورة البديل:', err);
+    return errorResponse(res, 'فشل حذف صورة البديل', 500, err.message);
   }
 }
 // حذف منتج مع منع حذف المنتجات المستخدمة في مستندات أو حركات مخزون.
@@ -409,6 +935,74 @@ async function getProductPdf(req, res) {
 
 
 
+// ===================================
+// ورقة تكلفة المصنع — قراءة وحفظ (الأدوار من سياسات المسارات:
+// ShowCost للقراءة وCanEditCost للحفظ، بتعريف بلازور)
+// ===================================
+async function getCostSheet(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+
+    const data = await productsQueries.getProductCostSheet(productId);
+    if (!data) return notFoundResponse(res, 'المنتج غير موجود');
+
+    const tiers = {};
+    for (const tier of factoryCost.TIERS) {
+      tiers[tier] = factoryCost.sheetToResponse(data.sheets[tier]);
+    }
+
+    return res.json({
+      success: true,
+      tiers,
+      itemNames: data.itemNames,
+    });
+  } catch (err) {
+    console.error('خطأ في جلب ورقة التكلفة:', err);
+    return errorResponse(res, 'فشل تحميل ورقة التكلفة', 500, err.message);
+  }
+}
+
+async function saveCostSheet(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+
+    const rawSheets = req.body?.sheets ?? req.body;
+    if (!rawSheets || typeof rawSheets !== 'object') {
+      return errorResponse(res, 'بيانات الورقة مطلوبة', 400);
+    }
+
+    const sheets = factoryCost.sanitizeSheets(rawSheets);
+    const user =
+      req.auth?.username || req.body?.changedBy || 'System';
+    const result = await productsQueries.saveProductCostSheet(
+      productId,
+      sheets,
+      user
+    );
+    if (!result) return notFoundResponse(res, 'المنتج غير موجود');
+
+    const totals = {};
+    for (const tier of factoryCost.TIERS) {
+      totals[tier] = result.totals[tier].total;
+    }
+
+    return res.json({
+      success: true,
+      message: 'تم حفظ ورقة التكلفة بنجاح',
+      totals,
+    });
+  } catch (err) {
+    console.error('خطأ في حفظ ورقة التكلفة:', err);
+    return errorResponse(res, 'فشل حفظ ورقة التكلفة', 500, err.message);
+  }
+}
+
 // تصدير الدوال
 module.exports = {
   getGroups,
@@ -418,6 +1012,8 @@ module.exports = {
   getById,
   create,
   update,
+  getCostSheet,
+  saveCostSheet,
   uploadProductImage,
   addImage,
   deleteImage,
@@ -425,5 +1021,29 @@ module.exports = {
   remove,
   getProductPdf,
   uploadProductPdf,
-  uploadPdf
+  uploadPdf,
+  setPrimaryImage,
+  getPriceChangeLog,
+  getAuditLog,
+  getPricingTransitions,
+  executePricingTransition,
+  uploadComponentImage,
+  addComponentImage,
+  deleteComponentImage,
+  getAlternatives,
+  createAlternative,
+  updateAlternative,
+  deleteAlternative,
+  approveAlternative,
+  rejectAlternative,
+  uploadAlternativeImage,
+  addAlternativeImage,
+  deleteAlternativeImage,
+  // دوال نقية تُصدَّر للاختبارات فقط
+  _test: {
+    scopeProductPricing,
+    filterProductWriteByRole,
+    canEditCostPrices,
+    canEditSalePrices,
+  },
 };
