@@ -18,6 +18,8 @@ async function getDashboardStats(userId, username, role, employeeId) {
         (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE CAST(TransactionDate AS DATE) = CAST(GETDATE() AS DATE) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled')) as salesToday,
         (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE YEAR(TransactionDate) = YEAR(GETDATE()) AND MONTH(TransactionDate) = MONTH(GETDATE()) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled')) as salesMonth,
         (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE YEAR(TransactionDate) = YEAR(DATEADD(MONTH,-1,GETDATE())) AND MONTH(TransactionDate) = MONTH(DATEADD(MONTH,-1,GETDATE())) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled')) as salesPrevMonth,
+        (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE CAST(TransactionDate AS DATE) >= DATEADD(DAY,-13,CAST(GETDATE() AS DATE)) AND CAST(TransactionDate AS DATE) <= DATEADD(DAY,-7,CAST(GETDATE() AS DATE)) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled')) as salesPrevWeekTotal,
+        (SELECT COUNT(*) FROM Transactions WHERE TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled') AND GrandTotal > PaidAmount) as pendingInvoices,
         (SELECT COUNT(*) FROM Notifications WHERE RecipientUser = @username AND IsRead = 0) as unreadCount
     `;
   } else if (role === 'Sales') {
@@ -30,6 +32,8 @@ async function getDashboardStats(userId, username, role, employeeId) {
         (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE CAST(TransactionDate AS DATE) = CAST(GETDATE() AS DATE) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled') AND CreatedBy = @username) as salesToday,
         (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE YEAR(TransactionDate) = YEAR(GETDATE()) AND MONTH(TransactionDate) = MONTH(GETDATE()) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled') AND CreatedBy = @username) as salesMonth,
         (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE YEAR(TransactionDate) = YEAR(DATEADD(MONTH,-1,GETDATE())) AND MONTH(TransactionDate) = MONTH(DATEADD(MONTH,-1,GETDATE())) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled') AND CreatedBy = @username) as salesPrevMonth,
+        (SELECT ISNULL(SUM(GrandTotal),0) FROM Transactions WHERE CAST(TransactionDate AS DATE) >= DATEADD(DAY,-13,CAST(GETDATE() AS DATE)) AND CAST(TransactionDate AS DATE) <= DATEADD(DAY,-7,CAST(GETDATE() AS DATE)) AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled') AND CreatedBy = @username) as salesPrevWeekTotal,
+        (SELECT COUNT(*) FROM Transactions WHERE TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled') AND GrandTotal > PaidAmount AND CreatedBy = @username) as pendingInvoices,
         (SELECT COUNT(*) FROM Notifications WHERE RecipientUser = @username AND IsRead = 0) as unreadCount
     `;
   } else if (role === 'AccountManager' || role === 'Account') {
@@ -56,8 +60,52 @@ async function getDashboardStats(userId, username, role, employeeId) {
     .input('username', sql.NVarChar, username)
     .input('employeeId', sql.Int, employeeId)
     .query(query);
-    
-  return result.recordset[0];
+
+  const stats = result.recordset[0];
+
+  // مبيعات الأسبوع كمصفوفة {Date, Total} — فقط للأدوار التي ترى salesToday
+  // أصلًا (أدمن/مدير مبيعات أو مبيعات)، وبنفس نطاقه في كل متغير.
+  if (stats && (role === 'Admin' || role === 'SalesManager' || role === 'Sales')) {
+    stats.salesWeek = await getSalesWeekSeries(pool, username, role);
+  }
+
+  return stats;
+}
+
+// مبيعات آخر ٧ أيام (تنتهي اليوم) يومًا بيوم — مرآة حرفية لفلترة salesToday:
+// بيع غير ملغي، وبنطاق CreatedBy = @username لدور المبيعات فقط كما في salesToday.
+// الأيام بلا مبيعات تُملأ بصفر، والترتيب من الأقدم إلى الأحدث، وبنفس أسلوب
+// تجميع مفاتيح الأيام في getDashboardTrends.
+async function getSalesWeekSeries(pool, username, role) {
+  const totals = {};
+  try {
+    const userFilter = role === 'Sales' ? ' AND CreatedBy = @username' : '';
+    const res = await pool.request()
+      .input('username', sql.NVarChar, username)
+      .query(`
+        SELECT CAST(TransactionDate AS DATE) as d, ISNULL(SUM(GrandTotal),0) as total
+        FROM Transactions
+        WHERE TransactionDate >= DATEADD(DAY, -6, CAST(GETDATE() AS DATE))
+          AND TransactionType = 'Sale' AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled')${userFilter}
+        GROUP BY CAST(TransactionDate AS DATE)
+      `);
+    for (const r of res.recordset) {
+      const d = r.d instanceof Date ? r.d : new Date(r.d);
+      totals[d.toISOString().slice(0, 10)] = r.total;
+    }
+  } catch (e) {
+    // فشل الاستعلام لا يكسر الداشبورد: تُعاد المصفوفة مهيكلة بأصفار.
+    console.error('خطأ في جلب مبيعات الأسبوع:', e.message);
+  }
+
+  const series = [];
+  for (let i = 6; i >= 0; i--) {
+    const day = new Date();
+    day.setDate(day.getDate() - i);
+    const key = day.toISOString().slice(0, 10);
+    series.push({ Date: key, Total: totals[key] ?? 0 });
+  }
+  return series;
 }
 
 // جلب النشاطات الأخيرة
