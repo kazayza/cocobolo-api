@@ -27,6 +27,9 @@ router.get('/check-phone', requirePolicy(partiesPolicy.canUseForm, 'غير مص�
 router.get('/summary', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getSummary);
 router.get('/search', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.search);
 router.get('/list', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العملاء'), clientsController.getList);
+// تصدير العملاء (QTN-08) — زر بلازور بلا شرط خاص لكن صفحته
+// مغلقة دون frm_PartiesList:View، فالبوابة canView نفسها.
+router.get('/export', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بتصدير العملاء'), clientsController.exportClients);
 router.get('/referral-sources', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getReferralSources);
 router.get('/party-types', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getPartyTypes);
 router.get('/sales-stages', requirePolicy(partiesPolicy.canUseForm, 'غير مصرح لك بعرض بيانات نموذج العميل'), clientsController.getSalesStages);

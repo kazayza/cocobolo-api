@@ -1,4 +1,7 @@
 const clientsQueries = require('./clients.queries');
+const {
+  parseExportFilter, buildClientsCsvBuffer, exportFileName,
+} = require('./clients-export');
 const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
 
 // جلب كل العملاء
@@ -242,8 +245,27 @@ async function getAdvances(req, res) {
   }
 }
 
+// تصدير العملاء CSV — مرآة ExportToExcel في بلازور (انظر
+// clients-export.js). البوابة في المسار: parties.canView.
+async function exportClients(req, res) {
+  try {
+    const filter = parseExportFilter(req.query);
+    const rows = await clientsQueries.getClientsForExport(filter);
+    const buffer = buildClientsCsvBuffer(rows);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${exportFileName()}"`);
+    res.setHeader('X-Export-Count', String(rows.length));
+    return res.send(buffer);
+  } catch (err) {
+    console.error('خطأ في تصدير العملاء:', err);
+    if (err.statusCode) return errorResponse(res, err.message, err.statusCode);
+    return errorResponse(res, 'فشل تصدير العملاء', 500, err.message);
+  }
+}
+
 // تصدير الدوال
 module.exports = {
+  exportClients,
   getAdvances,
   getAll,
   getList,

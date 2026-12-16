@@ -1,5 +1,6 @@
 const { sql, connectDB } = require('../../core/database');
 const notificationsQueries = require('../notifications/notifications.queries');
+const invoiceNotifications = require('./invoice-notifications');
 const invoicePolicy = require('../../shared/authorization.policy').invoices;
 const { normalizeLineDate } = require('../../shared/delivery-dates');
 
@@ -335,6 +336,20 @@ function computeInvoiceStatus(grandTotal, paidAmount) {
 
 function formatN2(value) {
   return num(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+// اسم الطرف لرسائل إشعارات الفاتورة (SAL-03) — يُقرأ بعد التثبيت،
+// وفشله لا يمنع الإشعار (يظهر «غير محدد» كما في بلازور).
+async function fetchPartyName(pool, partyId) {
+  try {
+    const result = await pool.request()
+      .input('partyId', sql.Int, partyId)
+      .query(`SELECT PartyName FROM Parties WHERE PartyID = @partyId`);
+    return result.recordset[0]?.PartyName || null;
+  } catch (error) {
+    console.error('invoice notification party lookup:', error.message);
+    return null;
+  }
 }
 
 // توليد رقم الفاتورة التالي — InvoiceService.GenerateNextInvoiceNumberAsync:731
@@ -699,6 +714,22 @@ async function createTransaction(data) {
         username: data.createdBy,
       });
       await transaction.commit();
+
+      // SAL-03: إشعارا إنشاء شراء المعرض بعد التثبيت (InvoiceService.cs:1294-1295)
+      await invoiceNotifications.notifyInvoiceCreated({
+        createNotificationSmart: notificationsQueries.createNotificationSmart,
+        transactionType: 'Purchase',
+        transactionId: purchaseId,
+        referenceNumber,
+        partyName: await fetchPartyName(pool, DEFAULT_SUPPLIER_ID),
+        grandTotal,
+        actor: data.createdBy,
+        dueDate: data.dueDate || null,
+        items: lines.map((line) => ({
+          productName: productOf(line).ProductName,
+          quantity: line.quantity,
+        })),
+      });
       return { transactionId: purchaseId, mirrorTransactionId: null };
     }
 
@@ -941,6 +972,20 @@ async function createTransaction(data) {
     }
 
     await transaction.commit();
+
+    // SAL-03: إشعار إنشاء البيع + بدء التصنيع عند بنود عملاء، بعد
+    // التثبيت فقط (InvoiceService.cs:1129-1131)
+    await invoiceNotifications.notifyInvoiceCreated({
+      createNotificationSmart: notificationsQueries.createNotificationSmart,
+      transactionType: 'Sale',
+      transactionId,
+      referenceNumber,
+      partyName: await fetchPartyName(pool, data.partyId),
+      grandTotal,
+      actor: data.createdBy,
+      dueDate: data.dueDate || null,
+      hasCustomerItems: customerLinkedItems.length > 0,
+    });
     return { transactionId, mirrorTransactionId };
   } catch (err) {
     try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
@@ -1223,6 +1268,19 @@ async function cancelTransaction(transactionId, reason, username) {
     });
 
     await transaction.commit();
+
+    // SAL-03: إشعار إلغاء الفاتورة الرئيسة بعد التثبيت فقط
+    // (InvoiceService.cs:2230-2231) — لا إشعار منفصل للمرآة.
+    await invoiceNotifications.notifyInvoiceCancelled({
+      createNotificationSmart: notificationsQueries.createNotificationSmart,
+      transactionType: invoice.TransactionType,
+      transactionId,
+      referenceNumber: invoice.ReferenceNumber,
+      partyName: await fetchPartyName(pool, invoice.PartyID),
+      grandTotal: invoice.GrandTotal,
+      actor: usernameVal,
+      reason: reason || '',
+    });
 
     let message;
     if (invoice.TransactionType === 'Sale') {

@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { escapeLike } = require('./clients-export');
 
 // جلب كل العملاء
 // جلب كل العملاء
@@ -426,8 +427,103 @@ async function getClientAdvances(partyId, { unappliedOnly = false } = {}) {
   return result.recordset;
 }
 
+// ============================================================
+// تصدير العملاء — كل المفلتر بلا ترقيم، مرآة
+// PartyService.GetAllForExportAsync + فلاتر GetPartiesAsync
+// (Services/PartyService.cs:30-200 و:579-601). الأعمدة
+// المجلوبة هي ما يطبعه ExportToExcel فقط + اسم النوع.
+// بحث بلازور فرعان (رقمي/بريد مقابل عربي)؛ هنا اتحاد حقول
+// الفرعين في شرط واحد — أوسع قليلًا ولا يُسقط نتيجة بلازور.
+// ============================================================
+async function getClientsForExport(filter) {
+  const pool = await connectDB();
+  const request = pool.request();
+  const where = ['1 = 1'];
+
+  if (filter.partyType != null) {
+    request.input('partyType', sql.Int, filter.partyType);
+    where.push('p.PartyType = @partyType');
+  }
+  if (filter.search) {
+    request.input('search', sql.NVarChar, `%${escapeLike(filter.search)}%`);
+    where.push(`(
+      p.PartyName LIKE @search ESCAPE '\\'
+      OR p.ContactPerson LIKE @search ESCAPE '\\'
+      OR p.City LIKE @search ESCAPE '\\'
+      OR p.JobTitle LIKE @search ESCAPE '\\'
+      OR p.Phone LIKE @search ESCAPE '\\'
+      OR p.Phone2 LIKE @search ESCAPE '\\'
+      OR p.Email LIKE @search ESCAPE '\\'
+      OR p.NationalID LIKE @search ESCAPE '\\'
+      OR p.TaxNumber LIKE @search ESCAPE '\\'
+      OR EXISTS (
+        SELECT 1 FROM PartyContacts c
+        WHERE c.PartyID = p.PartyID AND c.IsActive = 1
+          AND (c.ContactName LIKE @search ESCAPE '\\'
+            OR c.Phone LIKE @search ESCAPE '\\'
+            OR c.Email LIKE @search ESCAPE '\\')
+      )
+    )`);
+  }
+  if (filter.customerStage) {
+    request.input('customerStage', sql.NVarChar, filter.customerStage);
+    where.push('p.CustomerStage = @customerStage');
+  }
+  if (filter.stageId != null) {
+    request.input('stageId', sql.Int, filter.stageId);
+    where.push('p.StageID = @stageId');
+  }
+  if (filter.contactSourceId != null) {
+    request.input('contactSourceId', sql.Int, filter.contactSourceId);
+    where.push('p.ContactSourceID = @contactSourceId');
+  }
+  if (filter.city) {
+    request.input('city', sql.NVarChar, filter.city);
+    where.push('p.City = @city');
+  }
+  if (filter.rating != null) {
+    request.input('rating', sql.Int, filter.rating);
+    where.push('p.Rating = @rating');
+  }
+  if (filter.isActive != null) {
+    request.input('isActive', sql.Bit, filter.isActive);
+    where.push('p.IsActive = @isActive');
+  }
+  if (filter.parentPartyId != null) {
+    request.input('parentPartyId', sql.Int, filter.parentPartyId);
+    where.push('p.ParentPartyID = @parentPartyId');
+  }
+  if (filter.hasInvoices != null) {
+    where.push(filter.hasInvoices
+      ? 'EXISTS (SELECT 1 FROM Transactions t WHERE t.PartyID = p.PartyID)'
+      : 'NOT EXISTS (SELECT 1 FROM Transactions t WHERE t.PartyID = p.PartyID)');
+  }
+  // إضافة التطبيق (رقائق اليوم/الشهر) — ليست في فلاتر بلازور.
+  if (filter.createdFrom) {
+    request.input('createdFrom', sql.Date, filter.createdFrom);
+    where.push('CAST(p.CreatedAt AS date) >= @createdFrom');
+  }
+  if (filter.createdTo) {
+    request.input('createdTo', sql.Date, filter.createdTo);
+    where.push('CAST(p.CreatedAt AS date) <= @createdTo');
+  }
+
+  const direction = filter.sortDescending ? 'DESC' : 'ASC';
+  const result = await request.query(`
+    SELECT
+      p.PartyName, pt.PartyTypeName, p.Phone, p.Email, p.City,
+      p.CustomerStage, p.Rating, p.IsActive, p.CreatedAt
+    FROM Parties p
+    LEFT JOIN PartyTypes pt ON p.PartyType = pt.PartyTypeID
+    WHERE ${where.join(' AND ')}
+    ORDER BY ${filter.sortColumn} ${direction}
+  `);
+  return result.recordset;
+}
+
 // تصدير الدوال
 module.exports = {
+  getClientsForExport,
   getClientAdvances,
   getAllClients,
   getClientsList,

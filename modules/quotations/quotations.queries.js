@@ -1070,6 +1070,109 @@ async function generateInvoiceReference(transaction, type) {
   return `${prefix}-${year}-${String(next).padStart(5, '0')}`;
 }
 
+// ── QTN-05: خيارات التحويل بقواعد حوار بلازور ────────────────────
+// مرجع بلازور (origin/main 30301a7):
+// - حوار التحويل في QuotationForm.razor:1461 وQuotationsList.razor:515:
+//   تاريخ التسليم قابل للتعديل وافتراضيه اليوم + أطول مدة تصنيع
+//   (QuotationForm.razor:4719-4746)، والفاتورة بتاريخ اليوم دائمًا
+//   (يُمرَّر DateTime.Today صراحة في :4784)، ومفتاح «بعد التحويل افتح
+//   شاشة المدفوعات لو يوجد متبقي» افتراضيه مغلق (:1520، :4727) ولا
+//   يفتح المدفوعات إلا مع متبقٍّ أكبر من صفر (:4792).
+// - الخدمة QuotationService.cs:1632-1646: تاريخ الفاتورة اليوم،
+//   الاستحقاق = تاريخ التسليم المُدخل أو المحسوب (اليوم + أطول مدة،
+//   مدة البديل قبل مدة المنتج)، وتاريخ التسليم لا يسبق الفاتورة.
+// - المخزن: يُختار في نموذج العرض (QuotationForm.razor:390، افتراضيه
+//   أول مخزن عند الإنشاء :3356 وقابل للمسح) ويستخدمه التحويل من العرض
+//   (QuotationService.cs:1614). لا اختيار صامت لأول مخزن هنا: إما
+//   warehouseId صريح في الطلب (يُتحقق من وجوده وتفعيله) أو مخزن العرض،
+//   وإلا رفض برسالة بلازور نفسها «يرجى اختيار المخزن قبل التحويل.»
+//   (QuotationService.cs:1625) — وبذلك تعمل النسخ القديمة من التطبيق
+//   ما دام العرض يحمل مخزنًا، وهو الحال الطبيعي.
+function localDateOnly(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+function parseCalendarDate(value) {
+  if (value instanceof Date) return localDateOnly(value);
+  const text = String(value == null ? '' : value).trim();
+  if (!text) return null;
+  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+    if (date.getFullYear() !== Number(match[1])
+      || date.getMonth() !== Number(match[2]) - 1
+      || date.getDate() !== Number(match[3])) return null;
+    return date;
+  }
+  return localDateOnly(text);
+}
+
+function convertBadRequest(message) {
+  return Object.assign(new Error(message), { statusCode: 400 });
+}
+
+function resolveQuotationConvertOptions(data = {}, quotation = {}, details = [], now = new Date()) {
+  const invoiceDate = localDateOnly(now);
+
+  // تاريخ الفاتورة ثابت على اليوم (حوار بلازور) — إرسال تاريخ آخر رفض
+  // صريح بدل تجاهل صامت، وإرسال اليوم نفسه أو عدم الإرسال مقبول.
+  if (data.invoiceDate != null && data.invoiceDate !== '') {
+    const sent = parseCalendarDate(data.invoiceDate);
+    if (!sent) throw convertBadRequest('تاريخ الفاتورة غير صالح.');
+    if (sent.getTime() !== invoiceDate.getTime()) {
+      throw convertBadRequest('تاريخ الفاتورة هو تاريخ اليوم ولا يقبل التعديل عند التحويل.');
+    }
+  }
+
+  const maxProductionDays = Math.max(0, details.reduce((max, item) => {
+    const period = item.SelectedAlternativeID && item.AlternativePeriod != null
+      ? item.AlternativePeriod
+      : item.Period;
+    return Math.max(max, intValue(period));
+  }, 0));
+  const calculatedDueDate = new Date(invoiceDate);
+  calculatedDueDate.setDate(calculatedDueDate.getDate() + maxProductionDays);
+
+  let deliveryDate = calculatedDueDate;
+  const deliveryInput = data.deliveryDate ?? data.dueDate;
+  if (deliveryInput != null && deliveryInput !== '') {
+    deliveryDate = parseCalendarDate(deliveryInput);
+    if (!deliveryDate) throw convertBadRequest('تاريخ التسليم غير صالح.');
+    if (deliveryDate < invoiceDate) {
+      throw convertBadRequest('تاريخ التسليم لا يسبق تاريخ الفاتورة.');
+    }
+  }
+
+  let warehouseId = 0;
+  let warehouseSource = null;
+  if (data.warehouseId != null && data.warehouseId !== '') {
+    warehouseId = intValue(data.warehouseId);
+    if (warehouseId <= 0) throw convertBadRequest('يرجى اختيار المخزن قبل التحويل.');
+    warehouseSource = 'request';
+  } else if (intValue(quotation.WarehouseID) > 0) {
+    warehouseId = intValue(quotation.WarehouseID);
+    warehouseSource = 'quotation';
+  } else {
+    throw convertBadRequest('يرجى اختيار المخزن قبل التحويل.');
+  }
+
+  const goToPaymentsRaw = data.goToPayments ?? data.openPaymentsAfterConvert ?? data.openPayments;
+  const goToPayments = goToPaymentsRaw === true || goToPaymentsRaw === 1
+    || goToPaymentsRaw === 'true';
+
+  return {
+    invoiceDate,
+    deliveryDate,
+    calculatedDueDate,
+    maxProductionDays,
+    warehouseId,
+    warehouseSource,
+    goToPayments,
+  };
+}
+
 async function convertQuotationToInvoice(id, data, auth) {
   const pool = await connectDB();
   const transaction = new sql.Transaction(pool);
@@ -1114,15 +1217,24 @@ async function convertQuotationToInvoice(id, data, auth) {
     const details = detailsResult.recordset;
     if (!details.length) throw Object.assign(new Error('عرض السعر لا يحتوي أصنافاً'), { statusCode: 400 });
 
-    let warehouseId = intValue(data.warehouseId ?? quotation.WarehouseID);
-    if (!warehouseId) {
-      const warehouse = await transaction.request().query(`
-        SELECT TOP 1 WarehouseID FROM Warehouses
-        WHERE IsActive = 1 ORDER BY WarehouseID
-      `);
-      warehouseId = Number(warehouse.recordset[0]?.WarehouseID || 0);
+    // QTN-05: تواريخ ومخزن ومفتاح مدفوعات بقواعد حوار بلازور (انظر
+    // resolveQuotationConvertOptions) — بلا تاريخ فاتورة حر وبلا اختيار
+    // صامت لأول مخزن.
+    const convertOptions = resolveQuotationConvertOptions(data || {}, quotation, details);
+    const warehouseId = convertOptions.warehouseId;
+    const warehouseResult = await transaction.request()
+      .input('warehouseId', sql.Int, warehouseId)
+      .query(`SELECT WarehouseID, IsActive FROM Warehouses WHERE WarehouseID = @warehouseId`);
+    const warehouseRow = warehouseResult.recordset[0];
+    if (!warehouseRow) {
+      throw convertBadRequest(convertOptions.warehouseSource === 'request'
+        ? 'المخزن المختار غير موجود أو غير مفعّل.'
+        : 'مخزن عرض السعر غير موجود. يرجى اختيار المخزن قبل التحويل.');
     }
-    if (!warehouseId) throw Object.assign(new Error('يجب اختيار المخزن قبل التحويل'), { statusCode: 400 });
+    if (convertOptions.warehouseSource === 'request'
+      && !(warehouseRow.IsActive === true || Number(warehouseRow.IsActive) === 1)) {
+      throw convertBadRequest('المخزن المختار غير موجود أو غير مفعّل.');
+    }
 
     const showroomNeeds = new Map();
     for (const item of details) {
@@ -1146,13 +1258,8 @@ async function convertQuotationToInvoice(id, data, auth) {
       }
     }
 
-    const invoiceDate = data.invoiceDate ? new Date(data.invoiceDate) : new Date();
-    const maxPeriod = details.reduce((max, item) => Math.max(
-      max,
-      intValue(item.AlternativePeriod ?? item.Period),
-    ), 0);
-    const dueDate = new Date(invoiceDate);
-    dueDate.setDate(dueDate.getDate() + maxPeriod);
+    const invoiceDate = convertOptions.invoiceDate;
+    const dueDate = convertOptions.deliveryDate;
     const saleReference = await generateInvoiceReference(transaction, 'Sale');
 
     const saleResult = await transaction.request()
@@ -1215,9 +1322,15 @@ async function convertQuotationToInvoice(id, data, auth) {
           { statusCode: 409 },
         );
       }
+      // حوار بلازور يرفض دفعات مقدمة تتجاوز إجمالي العرض قبل التحويل
+      // (QuotationForm.razor:4767) — يُفحص المجموع كاملًا قبل أي تطبيق.
+      advanceTotal = advancesResult.recordset
+        .reduce((sum, advance) => sum + numberValue(advance.ChargeAmount), 0);
+      if (money(advanceTotal) > money(quotation.GrandTotal || quotation.TotalAmount)) {
+        throw convertBadRequest('إجمالي الدفعات المقدمة المختارة أكبر من إجمالي عرض السعر.');
+      }
       for (const advance of advancesResult.recordset) {
         const amount = numberValue(advance.ChargeAmount);
-        advanceTotal += amount;
         await transaction.request()
           .input('chargeId', sql.Int, advance.ChargeID)
           .input('transactionId', sql.Int, saleId)
@@ -1442,13 +1555,28 @@ async function convertQuotationToInvoice(id, data, auth) {
       ReferenceNumber: saleReference,
     }, auth.username, 'Transactions');
     await transaction.commit();
+    // QTN-05: المتبقي بعد الدفعات المقدمة وقرار فتح المدفوعات كما في
+    // حوار بلازور (المفتاح وحده لا يكفي — يلزم متبقٍّ أكبر من صفر).
+    const grandTotal = money(quotation.GrandTotal || quotation.TotalAmount);
+    const remainingAfterAdvances = money(Math.max(0, grandTotal - advanceTotal));
     return {
       invoiceId: saleId,
       invoiceReference: saleReference,
       mirrorInvoiceId: mirrorId,
       mirrorReference,
+      warehouseId,
+      invoiceDate,
+      deliveryDate: dueDate,
       dueDate,
+      calculatedDueDate: convertOptions.calculatedDueDate,
+      maxProductionDays: convertOptions.maxProductionDays,
+      partyId: quotation.PartyID,
+      grandTotal,
+      hasCustomerItems: customerItems.length > 0,
       appliedAdvanceTotal: money(advanceTotal),
+      remainingAfterAdvances,
+      goToPayments: convertOptions.goToPayments,
+      openPayments: convertOptions.goToPayments && remainingAfterAdvances > 0,
     };
   } catch (error) {
     try { await transaction.rollback(); } catch (_) {}
@@ -1488,5 +1616,6 @@ module.exports = {
   deleteQuotation,
   updateQuotationItemCosts,
   convertQuotationToInvoice,
+  resolveQuotationConvertOptions,
   getPublicQuotation,
 };

@@ -6,6 +6,7 @@ const app = require('./app');
 // استيراد دالة الاتصال بقاعدة البيانات
 const { connectDB } = require('./core/database');
 const { startNotificationScheduler } = require('./modules/notifications/notification.scheduler');
+const { startRecoveryScheduler } = require('./modules/recovery/recovery.scheduler');
 
 // تحديد البورت
 const PORT = process.env.PORT || 8080;
@@ -18,6 +19,9 @@ async function startServer() {
 
     // تشغيل نظام الإشعارات المجدولة
     startNotificationScheduler();
+
+    // صيانة الاسترداد التلقائية (CRM-12): توزيع + تذكير كل ١٥ دقيقة
+    startRecoveryScheduler();
 
     // تشغيل السيرفر
     app.listen(PORT, '0.0.0.0', () => {

@@ -1,0 +1,641 @@
+diff --git a/modules/quotations/quotations.controller.js b/modules/quotations/quotations.controller.js
+index a72f3e2..02c810a 100644
+--- a/modules/quotations/quotations.controller.js
++++ b/modules/quotations/quotations.controller.js
+@@ -1,5 +1,6 @@
+ const quotationsQueries = require('./quotations.queries');
+ const notificationsQueries = require('../notifications/notifications.queries');
++const invoiceNotifications = require('../transactions/invoice-notifications');
+ const policy = require('../../shared/authorization.policy');
+ const { errorResponse, notFoundResponse } = require('../../shared/response.helper');
+ const { sql, connectDB } = require('../../core/database');
+@@ -456,13 +457,26 @@ async function requestDiscount(req, res) {
+ async function convertToInvoice(req, res) {
+   try {
+     const id = parseInt(req.params.id, 10);
+-    await assertQuotationAccess(id, req.auth);
++    const quotation = await assertQuotationAccess(id, req.auth);
+     const result = await quotationsQueries.convertQuotationToInvoice(
+       id,
+       req.body || {},
+       req.auth,
+     );
+-    await notifyManagement(id, req.auth.username, 'تم تحويل عرض السعر إلى فاتورة');
++    // SAL-03: التحويل في بلازور يمر بإنشاء فاتورة فتنطلق إشعارات
++    // الإنشاء نفسها (InvoiceService.cs:1129-1131) — لا إشعار تحويل
++    // منفصل. تُرسل بعد نجاح التحويل وتثبيته فقط.
++    await invoiceNotifications.notifyInvoiceCreated({
++      createNotificationSmart: notificationsQueries.createNotificationSmart,
++      transactionType: 'Sale',
++      transactionId: result.invoiceId,
++      referenceNumber: result.invoiceReference,
++      partyName: quotation.PartyName || null,
++      grandTotal: result.grandTotal,
++      actor: req.auth.username,
++      dueDate: result.dueDate,
++      hasCustomerItems: result.hasCustomerItems,
++    });
+     return res.json({
+       success: true,
+       data: result,
+diff --git a/modules/transactions/invoice-notifications.js b/modules/transactions/invoice-notifications.js
+new file mode 100644
+index 0000000..265c5ac
+--- /dev/null
++++ b/modules/transactions/invoice-notifications.js
+@@ -0,0 +1,169 @@
++// إشعارات إنشاء/إلغاء الفاتورة — SAL-03 (المرحلة ب).
++// مرجع بلازور (origin/main 30301a7) Services/InvoiceService.cs:
++// - إنشاء بيع (:1129-1131): إشعار فاتورة «تم إنشاء فاتورة جديدة»
++//   + إشعار بدء تصنيع عند وجود بنود منتجات عملاء فقط.
++// - إنشاء شراء معرض (:1294-1295): إشعار فاتورة «تم إنشاء فاتورة شراء
++//   للمعرض» + إشعار أمر إنتاج/توريد دائمًا.
++// - إلغاء (:2230-2231): إشعار فاتورة «تم إلغاء فاتورة - السبب: …»
++//   للفاتورة الرئيسة فقط (لا إشعار منفصل للمرآة).
++// - المستلمون والصياغة: SendInvoiceNotificationsAsync (:3052-3085)
++//   أدوار Admin وAccountManager دائمًا، وSalesManager وGeneralManager
++//   للبيع فقط، والمبلغ داخل الرسالة كما في بلازور حرفيًا؛
++//   SendProductionStartNotificationAsync (:3115-3162) و
++//   SendPurchaseSupplyNotificationAsync (:3164-3209) لأدوار
++//   ProductionManager وfactory وFactoryManager.
++// الإرسال عبر createNotificationSmart القائمة (صف قاعدة + دفع FCM،
++// وتتخطى المنشئ كما يفعل NotifyRoleAsync في بلازور). فشل أي إشعار
++// يُسجَّل ولا يكسر معاملة الفاتورة ولا يمنع بقية المستلمين.
++
++const INVOICE_ROLES_BASE = ['Admin', 'AccountManager'];
++const INVOICE_ROLES_SALE_EXTRA = ['SalesManager', 'GeneralManager'];
++const PRODUCTION_ROLES = ['ProductionManager', 'factory', 'FactoryManager'];
++
++function formatN2(value) {
++  const parsed = Number(value);
++  return (Number.isFinite(parsed) ? parsed : 0)
++    .toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
++}
++
++// تنسيق yyyy/MM/dd كما في بلازور — يقبل Date أو نص تاريخ.
++function formatDateYmd(value) {
++  if (value == null || value === '') return null;
++  if (typeof value === 'string') {
++    const match = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
++    if (match) return `${match[1]}/${match[2]}/${match[3]}`;
++  }
++  const date = value instanceof Date ? value : new Date(value);
++  if (Number.isNaN(date.getTime())) return null;
++  const pad = (part) => String(part).padStart(2, '0');
++  return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())}`;
++}
++
++// تنسيق 0.## كما في بلازور (كمية بلا أصفار زائدة).
++function formatQuantity(value) {
++  const parsed = Number(value);
++  if (!Number.isFinite(parsed)) return '0';
++  return String(Math.round(parsed * 100) / 100);
++}
++
++function buildInvoiceNotification({
++  action, transactionType, transactionId, referenceNumber, partyName, grandTotal, actor,
++}) {
++  return {
++    title: '🧾 إشعار فاتورة',
++    message: `${action}: ${referenceNumber} للعميل ${partyName || 'غير محدد'} `
++      + `بقيمة ${formatN2(grandTotal)} ج بواسطة ${actor}`,
++    roles: transactionType === 'Sale'
++      ? [...INVOICE_ROLES_BASE, ...INVOICE_ROLES_SALE_EXTRA]
++      : [...INVOICE_ROLES_BASE],
++    createdBy: actor,
++    formName: 'sales/invoices',
++    relatedTable: 'Transactions',
++    relatedId: transactionId,
++  };
++}
++
++function buildProductionStartNotification({
++  transactionId, referenceNumber, partyName, dueDate, actor,
++}) {
++  let message = `تم إنشاء فاتورة بيع ${referenceNumber} للعميل ${partyName || 'غير محدد'}. `
++    + 'برجاء بدء التصنيع أو تحديد تاريخ الاستلام.';
++  const dueText = formatDateYmd(dueDate);
++  if (dueText) message += `\nتاريخ الاستحقاق/الاستلام المتوقع: ${dueText}`;
++  return {
++    title: '🏭 أمر تصنيع جديد',
++    message,
++    roles: [...PRODUCTION_ROLES],
++    createdBy: actor,
++    formName: `sales/invoices/${transactionId}/job-order`,
++    relatedTable: 'Transactions',
++    // بلازور لا يمرر relatedId في إشعار بدء التصنيع (:3133-3155)
++    relatedId: null,
++  };
++}
++
++function buildPurchaseSupplyNotification({
++  transactionId, referenceNumber, actor, items = [], dueDate,
++}) {
++  const itemLines = items.slice(0, 8)
++    .map((item) => `• ${item.productName} — كمية ${formatQuantity(item.quantity)}`);
++  const moreCount = items.length - itemLines.length;
++  const itemsBlock = items.length > 0
++    ? `\n🧾 المنتجات المطلوب إنتاجها:\n${itemLines.join('\n')}`
++      + (moreCount > 0 ? `\n• … و${moreCount} أصناف أخرى (التفاصيل في الفاتورة)` : '')
++    : `\nعدد الأصناف: ${items.length}`;
++  const dueText = formatDateYmd(dueDate);
++  const message = `صدر أمر إنتاج ${referenceNumber} من المورد (المصنع) بواسطة ${actor}.`
++    + itemsBlock
++    + (dueText ? `\n📅 تاريخ الاستلام المتوقع: ${dueText}` : '')
++    + '\nبرجاء البدء في التصنيع فوراً — وعند التجهيز تتم المتابعة والاستلام من شاشة استلامات الشراء.';
++  return {
++    title: '🏭 أمر إنتاج جديد — ابدأ التصنيع',
++    message,
++    roles: [...PRODUCTION_ROLES],
++    createdBy: actor,
++    formName: `sales/invoices/${transactionId}/job-order`,
++    relatedTable: 'Transactions',
++    relatedId: transactionId,
++  };
++}
++
++async function sendNotificationSpecs(specs, createNotificationSmart) {
++  for (const spec of specs) {
++    for (const role of spec.roles) {
++      try {
++        await createNotificationSmart({
++          title: spec.title,
++          message: spec.message,
++          createdBy: spec.createdBy,
++          formName: spec.formName,
++          relatedTable: spec.relatedTable,
++          relatedId: spec.relatedId,
++        }, role);
++      } catch (error) {
++        console.error('invoice notification:', error.message);
++      }
++    }
++  }
++}
++
++async function notifyInvoiceCreated({
++  createNotificationSmart, transactionType, transactionId, referenceNumber,
++  partyName, grandTotal, actor, dueDate, hasCustomerItems = false, items = [],
++}) {
++  const specs = [buildInvoiceNotification({
++    action: transactionType === 'Sale'
++      ? 'تم إنشاء فاتورة جديدة'
++      : 'تم إنشاء فاتورة شراء للمعرض',
++    transactionType, transactionId, referenceNumber, partyName, grandTotal, actor,
++  })];
++  if (transactionType === 'Sale' && hasCustomerItems) {
++    specs.push(buildProductionStartNotification({
++      transactionId, referenceNumber, partyName, dueDate, actor,
++    }));
++  }
++  if (transactionType === 'Purchase') {
++    specs.push(buildPurchaseSupplyNotification({
++      transactionId, referenceNumber, actor, items, dueDate,
++    }));
++  }
++  await sendNotificationSpecs(specs, createNotificationSmart);
++}
++
++async function notifyInvoiceCancelled({
++  createNotificationSmart, transactionType, transactionId, referenceNumber,
++  partyName, grandTotal, actor, reason,
++}) {
++  await sendNotificationSpecs([buildInvoiceNotification({
++    action: `تم إلغاء فاتورة - السبب: ${reason ?? ''}`,
++    transactionType, transactionId, referenceNumber, partyName, grandTotal, actor,
++  })], createNotificationSmart);
++}
++
++module.exports = {
++  buildInvoiceNotification,
++  buildProductionStartNotification,
++  buildPurchaseSupplyNotification,
++  notifyInvoiceCreated,
++  notifyInvoiceCancelled,
++};
+diff --git a/modules/transactions/transactions-phaseB-notifications.test.js b/modules/transactions/transactions-phaseB-notifications.test.js
+new file mode 100644
+index 0000000..0387e03
+--- /dev/null
++++ b/modules/transactions/transactions-phaseB-notifications.test.js
+@@ -0,0 +1,324 @@
++// اختبارات المرحلة ب — SAL-03 (إشعارات إنشاء/إلغاء الفاتورة):
++// المستلمون والصياغة حرفيًا من بلازور (30301a7) InvoiceService.cs:
++// إنشاء بيع :1129-1131، شراء معرض :1294-1295، إلغاء :2230-2231،
++// SendInvoiceNotificationsAsync :3052-3085،
++// SendProductionStartNotificationAsync :3115-3162،
++// SendPurchaseSupplyNotificationAsync :3164-3209.
++// الإشعارات بعد تثبيت المعاملة فقط، وفشلها لا يكسر الفاتورة.
++// التشغيل: node --test modules/transactions/transactions-phaseB-notifications.test.js
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const path = require('node:path');
++
++const invoiceNotifications = require('./invoice-notifications');
++
++// ── وحدة: البنّاؤون (أدوار وصياغة) ───────────────────────────────
++
++test('SAL-03: إشعار فاتورة البيع — أربعة أدوار وصياغة بلازور بالمبلغ', () => {
++  const spec = invoiceNotifications.buildInvoiceNotification({
++    action: 'تم إنشاء فاتورة جديدة',
++    transactionType: 'Sale',
++    transactionId: 55,
++    referenceNumber: 'INV-2026-00055',
++    partyName: 'عميل الاختبار',
++    grandTotal: 12345.5,
++    actor: 'seller',
++  });
++  assert.equal(spec.title, '🧾 إشعار فاتورة');
++  assert.equal(spec.message,
++    'تم إنشاء فاتورة جديدة: INV-2026-00055 للعميل عميل الاختبار بقيمة 12,345.50 ج بواسطة seller');
++  assert.deepEqual(spec.roles, ['Admin', 'AccountManager', 'SalesManager', 'GeneralManager']);
++  assert.equal(spec.formName, 'sales/invoices');
++  assert.equal(spec.relatedTable, 'Transactions');
++  assert.equal(spec.relatedId, 55);
++});
++
++test('SAL-03: إشعار فاتورة الشراء — دوران فقط، وإلغاء البيع يحمل السبب', () => {
++  const purchase = invoiceNotifications.buildInvoiceNotification({
++    action: 'تم إنشاء فاتورة شراء للمعرض',
++    transactionType: 'Purchase',
++    transactionId: 56,
++    referenceNumber: 'PRC-2026-00056',
++    partyName: 'المصنع',
++    grandTotal: 700,
++    actor: 'buyer',
++  });
++  assert.deepEqual(purchase.roles, ['Admin', 'AccountManager']);
++  assert.match(purchase.message, /^تم إنشاء فاتورة شراء للمعرض: PRC-2026-00056 للعميل المصنع بقيمة 700\.00 ج بواسطة buyer$/);
++
++  const cancelled = invoiceNotifications.buildInvoiceNotification({
++    action: 'تم إلغاء فاتورة - السبب: خطأ في الإدخال',
++    transactionType: 'Sale',
++    transactionId: 55,
++    referenceNumber: 'INV-2026-00055',
++    partyName: null,
++    grandTotal: 1000,
++    actor: 'seller',
++  });
++  assert.match(cancelled.message, /للعميل غير محدد بقيمة 1,000\.00 ج/);
++  assert.deepEqual(cancelled.roles, ['Admin', 'AccountManager', 'SalesManager', 'GeneralManager']);
++});
++
++test('SAL-03: إشعار بدء التصنيع — أدوار الإنتاج وصياغة بلازور وتاريخ الاستحقاق', () => {
++  const spec = invoiceNotifications.buildProductionStartNotification({
++    transactionId: 55,
++    referenceNumber: 'INV-2026-00055',
++    partyName: 'عميل الاختبار',
++    dueDate: '2027-01-25',
++    actor: 'seller',
++  });
++  assert.equal(spec.title, '🏭 أمر تصنيع جديد');
++  assert.equal(spec.message,
++    'تم إنشاء فاتورة بيع INV-2026-00055 للعميل عميل الاختبار. برجاء بدء التصنيع أو تحديد تاريخ الاستلام.'
++    + '\nتاريخ الاستحقاق/الاستلام المتوقع: 2027/01/25');
++  assert.deepEqual(spec.roles, ['ProductionManager', 'factory', 'FactoryManager']);
++  assert.equal(spec.formName, 'sales/invoices/55/job-order');
++  assert.equal(spec.relatedId, null); // بلازور لا يمرر relatedId هنا
++
++  const noDue = invoiceNotifications.buildProductionStartNotification({
++    transactionId: 55, referenceNumber: 'INV-1', partyName: 'عميل', dueDate: null, actor: 'seller',
++  });
++  assert.doesNotMatch(noDue.message, /تاريخ الاستحقاق/);
++});
++
++test('SAL-03: إشعار أمر إنتاج الشراء — بنود حتى ثمانية و«وN أصناف أخرى»', () => {
++  const items = Array.from({ length: 10 }, (_, i) => ({
++    productName: `منتج ${i + 1}`,
++    quantity: i === 0 ? 2.5 : 1,
++  }));
++  const spec = invoiceNotifications.buildPurchaseSupplyNotification({
++    transactionId: 56,
++    referenceNumber: 'PRC-2026-00056',
++    actor: 'buyer',
++    items,
++    dueDate: new Date(2027, 0, 5),
++  });
++  assert.equal(spec.title, '🏭 أمر إنتاج جديد — ابدأ التصنيع');
++  assert.match(spec.message, /^صدر أمر إنتاج PRC-2026-00056 من المورد \(المصنع\) بواسطة buyer\./);
++  assert.match(spec.message, /🧾 المنتجات المطلوب إنتاجها:\n• منتج 1 — كمية 2\.5\n• منتج 2 — كمية 1/);
++  assert.match(spec.message, /• … و2 أصناف أخرى \(التفاصيل في الفاتورة\)/);
++  assert.match(spec.message, /📅 تاريخ الاستلام المتوقع: 2027\/01\/05/);
++  assert.match(spec.message, /برجاء البدء في التصنيع فوراً — وعند التجهيز تتم المتابعة والاستلام من شاشة استلامات الشراء\.$/);
++  assert.deepEqual(spec.roles, ['ProductionManager', 'factory', 'FactoryManager']);
++  assert.equal(spec.relatedId, 56);
++});
++
++// ── تكامل بمحاكاة: الإرسال بعد النجاح وفشل الإشعار لا يكسر ──────
++
++const state = { store: null, sent: [], failRoles: new Set() };
++let nextTxId;
++
++function resetStore() {
++  nextTxId = 100;
++  state.sent = [];
++  state.failRoles = new Set();
++  state.store = {
++    products: [
++      { ProductID: 1, ProductName: 'كرسي معرض', Customer: null, PurchasePrice: 400, PurchasePriceCClass: 300, PurchasePriceElite: 500, IsSelected: 0 },
++      { ProductID: 2, ProductName: 'طاولة عميل', Customer: 10, PurchasePrice: 700, PurchasePriceCClass: 600, PurchasePriceElite: 800, IsSelected: 0 },
++    ],
++    transactions: [],
++    details: [],
++    parties: [
++      { PartyID: 10, PartyName: 'عميل الاختبار' },
++      { PartyID: 11, PartyName: 'المصنع' },
++    ],
++  };
++}
++resetStore();
++
++const txById = (id) => state.store.transactions.find((t) => t.TransactionID === id);
++
++function executeQuery(rawText, p) {
++  const text = rawText.replace(/\s+/g, ' ');
++  const s = state.store;
++  if (text.includes('INSERT INTO [dbo].[Audit_Log]')) return { recordset: [] };
++  if (text.includes('SELECT PartyName FROM Parties')) {
++    const party = s.parties.find((x) => x.PartyID === p.partyId);
++    return { recordset: party ? [{ PartyName: party.PartyName }] : [] };
++  }
++  if (text.includes('FROM Products p') && text.includes('ProductFactoryAlternatives')) {
++    const ids = [...text.matchAll(/IN \((\d+(?:,\d+)*)\)/g)].map((m) => m[1].split(',').map(Number))[0] || [];
++    return {
++      recordset: s.products.filter((x) => ids.includes(x.ProductID)).map((prod) => ({
++        ...prod, AlternativeID: null,
++        AltPurchasePriceCClass: null, AltPurchasePricePremium: null, AltPurchasePriceElite: null,
++      })),
++    };
++  }
++  if (text.includes('SELECT 1 AS X FROM Transactions')) return { recordset: [] };
++  if (text.includes('SELECT TOP 1 ReferenceNumber FROM Transactions')) return { recordset: [] };
++  if (text.includes('SELECT ProductID, Quantity FROM StockLevels')) {
++    const ids = [...text.matchAll(/IN \((\d+(?:,\d+)*)\)/g)].map((m) => m[1].split(',').map(Number))[0] || [];
++    return { recordset: ids.map((id) => ({ ProductID: id, Quantity: 10 })) };
++  }
++  if (text.includes('INSERT INTO Transactions')) {
++    const isMirror = typeof p.referenceType === 'string' && p.referenceType.startsWith('MirrorOf:');
++    const row = {
++      TransactionID: nextTxId++,
++      TransactionType: isMirror ? 'Purchase' : (text.includes("'Sale', @warehouseId") ? 'Sale' : 'Purchase'),
++      ReferenceNumber: p.referenceNumber,
++      ReferenceType: isMirror ? p.referenceType : (text.includes("'Sale', @warehouseId") ? 'Invoice' : 'PurchaseInvoice'),
++      PartyID: p.partyId, WarehouseID: p.warehouseId,
++      GrandTotal: isMirror ? 0 : (p.grandTotal ?? 0), PaidAmount: 0,
++      InvoiceStatus: 'Open', IsDelivered: p.isDelivered ?? (isMirror ? 1 : 0),
++      CreatedBy: p.createdBy,
++    };
++    s.transactions.push(row);
++    return { recordset: [{ TransactionID: row.TransactionID }] };
++  }
++  if (text.includes('UPDATE Transactions SET TotalAmount = @total')) {
++    const row = txById(p.id);
++    if (row) row.GrandTotal = p.total;
++    return { recordset: [] };
++  }
++  if (text.includes('INSERT INTO TransactionDetails')) {
++    s.details.push({ TransactionID: p.transactionId, ProductID: p.productId, Quantity: p.quantity, UnitPrice: p.unitPrice });
++    return { recordset: [] };
++  }
++  if (text.includes('FROM StockLevels WITH (UPDLOCK, HOLDLOCK)')) return { recordset: [] };
++  if (text.includes('INSERT INTO StockTransactions')) return { recordset: [] };
++  if (text.includes('UPDATE Products SET IsSelected')) return { recordset: [] };
++  if (text.includes('SELECT * FROM Transactions WITH (UPDLOCK, HOLDLOCK)')) {
++    const row = txById(p.id);
++    return { recordset: row ? [{ ...row }] : [] };
++  }
++  if (text.includes('SELECT ProductID, Quantity, UnitPrice FROM TransactionDetails')) {
++    return { recordset: s.details.filter((d) => d.TransactionID === p.id).map((d) => ({ ...d })) };
++  }
++  if (text.includes('SELECT TOP 1 * FROM Transactions WHERE ReferenceType = @refType')) {
++    const row = s.transactions.find((t) => t.ReferenceType === p.refType);
++    return { recordset: row ? [{ ...row }] : [] };
++  }
++  if (text.includes("UPDATE Transactions SET InvoiceStatus = 'Cancelled'")) {
++    const row = txById(p.id);
++    if (row) row.InvoiceStatus = 'Cancelled';
++    return { recordset: [] };
++  }
++  if (text.includes("FROM Payments WHERE TransactionID = @id AND PaymentMethod = 'Advance'")) {
++    return { recordset: [] };
++  }
++  if (text.includes('FROM Quotations WHERE InvoiceID = @id')) return { recordset: [] };
++  throw new Error(`استعلام غير مُحاكى في اختبار phaseB-notifications: ${text.slice(0, 140)}`);
++}
++
++class FakeRequest {
++  constructor() { this.params = {}; }
++  input(name, _type, value) { this.params[name] = value; return this; }
++  async query(text) { return executeQuery(text, this.params); }
++}
++class FakeTransaction {
++  async begin() {}
++  async commit() {}
++  async rollback() {}
++  request() { return new FakeRequest(); }
++}
++const typeFn = () => 'type';
++const fakeSql = {
++  Int: typeFn, Date: typeFn, DateTime: typeFn, Bit: typeFn,
++  NVarChar: typeFn, VarChar: typeFn, Decimal: typeFn, MAX: 'MAX',
++  Transaction: FakeTransaction,
++};
++const fakePool = { request: () => new FakeRequest() };
++
++const dbPath = require.resolve(path.join(__dirname, '../../core/database'));
++require.cache[dbPath] = {
++  id: dbPath, filename: dbPath, loaded: true,
++  exports: { sql: fakeSql, connectDB: async () => fakePool },
++};
++const notifPath = require.resolve(path.join(__dirname, '../notifications/notifications.queries'));
++require.cache[notifPath] = {
++  id: notifPath, filename: notifPath, loaded: true,
++  exports: {
++    createNotification: async () => {},
++    createNotificationSmart: async (data, role) => {
++      if (state.failRoles.has(role)) throw new Error(`فشل إرسال ${role}`);
++      state.sent.push({ ...data, role });
++    },
++  },
++};
++
++const queries = require('./transactions.queries');
++const rolesOf = (title) => state.sent.filter((n) => n.title === title).map((n) => n.role);
++
++test('SAL-03: إنشاء بيع ببند عميل — إشعار فاتورة لأربعة أدوار وبدء تصنيع لثلاثة', async () => {
++  resetStore();
++  const { transactionId } = await queries.createTransaction({
++    partyId: 10, warehouseId: 1, branchId: 3, empId: 5,
++    transactionType: 'Sale', createdBy: 'seller', dueDate: '2027-01-25',
++    details: [
++      { productId: 1, quantity: 1, unitPrice: 1000 },
++      { productId: 2, quantity: 1, unitPrice: 2000 },
++    ],
++  });
++  assert.deepEqual(rolesOf('🧾 إشعار فاتورة'),
++    ['Admin', 'AccountManager', 'SalesManager', 'GeneralManager']);
++  assert.deepEqual(rolesOf('🏭 أمر تصنيع جديد'),
++    ['ProductionManager', 'factory', 'FactoryManager']);
++  const invoiceNote = state.sent.find((n) => n.title === '🧾 إشعار فاتورة');
++  assert.match(invoiceNote.message,
++    /^تم إنشاء فاتورة جديدة: INV-\d{4}-00001 للعميل عميل الاختبار بقيمة 3,000\.00 ج بواسطة seller$/);
++  assert.equal(invoiceNote.relatedId, transactionId);
++  const productionNote = state.sent.find((n) => n.title === '🏭 أمر تصنيع جديد');
++  assert.match(productionNote.message, /تاريخ الاستحقاق\/الاستلام المتوقع: 2027\/01\/25/);
++  assert.equal(productionNote.formName, `sales/invoices/${transactionId}/job-order`);
++});
++
++test('SAL-03: إنشاء بيع معرض فقط — لا إشعار تصنيع', async () => {
++  resetStore();
++  await queries.createTransaction({
++    partyId: 10, warehouseId: 1, branchId: 3, empId: 5,
++    transactionType: 'Sale', createdBy: 'seller',
++    details: [{ productId: 1, quantity: 1, unitPrice: 1000 }],
++  });
++  assert.deepEqual(rolesOf('🧾 إشعار فاتورة'),
++    ['Admin', 'AccountManager', 'SalesManager', 'GeneralManager']);
++  assert.deepEqual(rolesOf('🏭 أمر تصنيع جديد'), []);
++});
++
++test('SAL-03: إنشاء شراء معرض — إشعار فاتورة لدورين وأمر إنتاج لثلاثة بالبنود', async () => {
++  resetStore();
++  await queries.createTransaction({
++    partyId: 999, warehouseId: 1, branchId: 3, empId: 5,
++    transactionType: 'Purchase', createdBy: 'buyer', dueDate: '2027-02-01',
++    details: [{ productId: 1, quantity: 4, unitPrice: 350 }],
++  });
++  assert.deepEqual(rolesOf('🧾 إشعار فاتورة'), ['Admin', 'AccountManager']);
++  assert.deepEqual(rolesOf('🏭 أمر إنتاج جديد — ابدأ التصنيع'),
++    ['ProductionManager', 'factory', 'FactoryManager']);
++  const supply = state.sent.find((n) => n.title === '🏭 أمر إنتاج جديد — ابدأ التصنيع');
++  assert.match(supply.message, /• كرسي معرض — كمية 4/);
++  assert.match(supply.message, /📅 تاريخ الاستلام المتوقع: 2027\/02\/01/);
++});
++
++test('SAL-03: إلغاء بيع — إشعار واحد بالسبب لأربعة أدوار، وفشل إشعار لا يكسر الإلغاء', async () => {
++  resetStore();
++  const { transactionId } = await queries.createTransaction({
++    partyId: 10, warehouseId: 1, branchId: 3, empId: 5,
++    transactionType: 'Sale', createdBy: 'seller',
++    details: [{ productId: 2, quantity: 1, unitPrice: 2000 }],
++  });
++  state.sent = [];
++  state.failRoles = new Set(['Admin']);
++  const result = await queries.cancelTransaction(transactionId, 'خطأ في الإدخال', 'seller');
++  assert.match(result.message, /تم إلغاء الفاتورة/);
++  assert.equal(txById(transactionId).InvoiceStatus, 'Cancelled');
++  // Admin فشل وحده وبقية الأدوار وصلها الإشعار
++  assert.deepEqual(rolesOf('🧾 إشعار فاتورة'),
++    ['AccountManager', 'SalesManager', 'GeneralManager']);
++  assert.match(state.sent[0].message,
++    /^تم إلغاء فاتورة - السبب: خطأ في الإدخال: INV-\d{4}-00001 للعميل عميل الاختبار بقيمة 2,000\.00 ج بواسطة seller$/);
++});
++
++test('SAL-03: فشل كل الإشعارات لا يكسر إنشاء الفاتورة', async () => {
++  resetStore();
++  state.failRoles = new Set(['Admin', 'AccountManager', 'SalesManager', 'GeneralManager',
++    'ProductionManager', 'factory', 'FactoryManager']);
++  const { transactionId } = await queries.createTransaction({
++    partyId: 10, warehouseId: 1, branchId: 3, empId: 5,
++    transactionType: 'Sale', createdBy: 'seller',
++    details: [{ productId: 2, quantity: 1, unitPrice: 2000 }],
++  });
++  assert.ok(transactionId > 0);
++  assert.equal(state.sent.length, 0);
++});
+diff --git a/modules/transactions/transactions.queries.js b/modules/transactions/transactions.queries.js
+index ee73e53..89af8a6 100644
+--- a/modules/transactions/transactions.queries.js
++++ b/modules/transactions/transactions.queries.js
+@@ -1,5 +1,6 @@
+ const { sql, connectDB } = require('../../core/database');
+ const notificationsQueries = require('../notifications/notifications.queries');
++const invoiceNotifications = require('./invoice-notifications');
+ const invoicePolicy = require('../../shared/authorization.policy').invoices;
+ const { normalizeLineDate } = require('../../shared/delivery-dates');
+ 
+@@ -337,6 +338,20 @@ function formatN2(value) {
+   return num(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+ }
+ 
++// اسم الطرف لرسائل إشعارات الفاتورة (SAL-03) — يُقرأ بعد التثبيت،
++// وفشله لا يمنع الإشعار (يظهر «غير محدد» كما في بلازور).
++async function fetchPartyName(pool, partyId) {
++  try {
++    const result = await pool.request()
++      .input('partyId', sql.Int, partyId)
++      .query(`SELECT PartyName FROM Parties WHERE PartyID = @partyId`);
++    return result.recordset[0]?.PartyName || null;
++  } catch (error) {
++    console.error('invoice notification party lookup:', error.message);
++    return null;
++  }
++}
++
+ // توليد رقم الفاتورة التالي — InvoiceService.GenerateNextInvoiceNumberAsync:731
+ async function generateNextInvoiceNumber(transaction, transactionType) {
+   const prefix = transactionType === 'Purchase' ? 'PRC' : 'INV';
+@@ -699,6 +714,22 @@ async function createTransaction(data) {
+         username: data.createdBy,
+       });
+       await transaction.commit();
++
++      // SAL-03: إشعارا إنشاء شراء المعرض بعد التثبيت (InvoiceService.cs:1294-1295)
++      await invoiceNotifications.notifyInvoiceCreated({
++        createNotificationSmart: notificationsQueries.createNotificationSmart,
++        transactionType: 'Purchase',
++        transactionId: purchaseId,
++        referenceNumber,
++        partyName: await fetchPartyName(pool, DEFAULT_SUPPLIER_ID),
++        grandTotal,
++        actor: data.createdBy,
++        dueDate: data.dueDate || null,
++        items: lines.map((line) => ({
++          productName: productOf(line).ProductName,
++          quantity: line.quantity,
++        })),
++      });
+       return { transactionId: purchaseId, mirrorTransactionId: null };
+     }
+ 
+@@ -941,6 +972,20 @@ async function createTransaction(data) {
+     }
+ 
+     await transaction.commit();
++
++    // SAL-03: إشعار إنشاء البيع + بدء التصنيع عند بنود عملاء، بعد
++    // التثبيت فقط (InvoiceService.cs:1129-1131)
++    await invoiceNotifications.notifyInvoiceCreated({
++      createNotificationSmart: notificationsQueries.createNotificationSmart,
++      transactionType: 'Sale',
++      transactionId,
++      referenceNumber,
++      partyName: await fetchPartyName(pool, data.partyId),
++      grandTotal,
++      actor: data.createdBy,
++      dueDate: data.dueDate || null,
++      hasCustomerItems: customerLinkedItems.length > 0,
++    });
+     return { transactionId, mirrorTransactionId };
+   } catch (err) {
+     try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
+@@ -1224,6 +1269,19 @@ async function cancelTransaction(transactionId, reason, username) {
+ 
+     await transaction.commit();
+ 
++    // SAL-03: إشعار إلغاء الفاتورة الرئيسة بعد التثبيت فقط
++    // (InvoiceService.cs:2230-2231) — لا إشعار منفصل للمرآة.
++    await invoiceNotifications.notifyInvoiceCancelled({
++      createNotificationSmart: notificationsQueries.createNotificationSmart,
++      transactionType: invoice.TransactionType,
++      transactionId,
++      referenceNumber: invoice.ReferenceNumber,
++      partyName: await fetchPartyName(pool, invoice.PartyID),
++      grandTotal: invoice.GrandTotal,
++      actor: usernameVal,
++      reason: reason || '',
++    });
++
+     let message;
+     if (invoice.TransactionType === 'Sale') {
+       message = mirrorCancelled

@@ -1,0 +1,342 @@
+diff --git a/modules/recovery/recovery-scheduler.test.js b/modules/recovery/recovery-scheduler.test.js
+new file mode 100644
+index 0000000..b416378
+--- /dev/null
++++ b/modules/recovery/recovery-scheduler.test.js
+@@ -0,0 +1,153 @@
++// اختبارات مجدول صيانة الاسترداد (CRM-12): الإيقاع (٣ دقائق
++// ثم كل ١٥) بمرآة خدمات بلازور الخلفية، وحراس منع الازدواج
++// داخل العملية وعبر النسخ، وتسجيل كل تشغيل/فشل/تخطٍّ.
++// بلازور نفسه بلا مؤقّت استرداد — الصيانة عند دخول الصفحة
++// (LostRecovery.razor:1066) — فهذه الاختبارات تثبّت الإيقاع
++// البديل الموثق في recovery.scheduler.js.
++// التشغيل: node --test modules/recovery/recovery-scheduler.test.js
++
++const { test, beforeEach } = require('node:test');
++const assert = require('node:assert/strict');
++
++const scheduler = require('./recovery.scheduler');
++const {
++  startRecoveryScheduler, runRecoveryMaintenanceOnce,
++  CRON_EXPR, INITIAL_DELAY_MS,
++} = scheduler;
++
++function fakeLogger() {
++  const lines = { log: [], warn: [], error: [] };
++  return {
++    lines,
++    log: (...a) => lines.log.push(a.join(' ')),
++    warn: (...a) => lines.warn.push(a.join(' ')),
++    error: (...a) => lines.error.push(a.map(String).join(' ')),
++  };
++}
++
++const okLock = (released) => async () => ({
++  acquired: true,
++  release: async () => { released.count += 1; },
++});
++
++beforeEach(() => scheduler._resetForTests());
++
++test('الإيقاع: أول تشغيل بعد ٣ دقائق ثم كل ١٥ دقيقة بتوقيت القاهرة', () => {
++  assert.equal(CRON_EXPR, '*/15 * * * *');
++  assert.equal(INITIAL_DELAY_MS, 3 * 60 * 1000);
++
++  const scheduled = [];
++  const timers = [];
++  const logger = fakeLogger();
++  const started = startRecoveryScheduler({
++    logger,
++    cronImpl: { schedule: (expr, fn, opts) => scheduled.push({ expr, fn, opts }) },
++    setTimeoutImpl: (fn, ms) => { timers.push({ fn, ms }); return { unref() {} }; },
++    runMaintenance: async () => ({ sync: { created: 0 }, reminders: { sent: 0 } }),
++    acquireLock: okLock({ count: 0 }),
++  });
++  assert.equal(started, true);
++  assert.equal(scheduled.length, 1);
++  assert.equal(scheduled[0].expr, '*/15 * * * *');
++  assert.equal(scheduled[0].opts.timezone, 'Africa/Cairo');
++  assert.equal(timers.length, 1);
++  assert.equal(timers[0].ms, 3 * 60 * 1000);
++  assert.match(logger.lines.log.join('\n'), /Recovery maintenance scheduler/);
++});
++
++test('بدء المجدول مرتين لا يضاعف الجدولة', () => {
++  const deps = {
++    logger: fakeLogger(),
++    cronImpl: { schedule: () => { deps.count = (deps.count || 0) + 1; } },
++    setTimeoutImpl: () => ({ unref() {} }),
++  };
++  assert.equal(startRecoveryScheduler(deps), true);
++  assert.equal(startRecoveryScheduler(deps), false);
++  assert.equal(deps.count, 1);
++});
++
++test('تشغيل ناجح: قفل يُمسك ويُحرَّر والنتيجة تُسجَّل', async () => {
++  const logger = fakeLogger();
++  const released = { count: 0 };
++  const out = await runRecoveryMaintenanceOnce({
++    logger,
++    acquireLock: okLock(released),
++    runMaintenance: async () => ({ sync: { created: 2 }, reminders: { sent: 3 } }),
++  });
++  assert.equal(out.status, 'ran');
++  assert.equal(released.count, 1);
++  assert.match(logger.lines.log.join('\n'), /مهام جديدة: 2، تذكيرات: 3/);
++});
++
++test('تشغيل متداخل داخل العملية يُتخطى ويُسجَّل ولا ينفذ الصيانة مرتين', async () => {
++  const logger = fakeLogger();
++  let releaseRun;
++  let runs = 0;
++  const deps = {
++    logger,
++    acquireLock: okLock({ count: 0 }),
++    runMaintenance: () => {
++      runs += 1;
++      return new Promise((resolve) => { releaseRun = resolve; });
++    },
++  };
++  const first = runRecoveryMaintenanceOnce(deps);
++  // انتظر دخول التشغيل الأول فعليًا في الصيانة
++  await new Promise((r) => setImmediate(r));
++  const second = await runRecoveryMaintenanceOnce(deps);
++  assert.equal(second.status, 'skipped-running');
++  assert.equal(runs, 1);
++  assert.match(logger.lines.warn.join('\n'), /تخطي/);
++  releaseRun({ sync: { created: 0 }, reminders: { sent: 0 } });
++  assert.equal((await first).status, 'ran');
++  // بعد الانتهاء يعود الحارس مفتوحًا لتشغيل تالٍ
++  const third = runRecoveryMaintenanceOnce({
++    ...deps,
++    runMaintenance: async () => ({ sync: { created: 0 }, reminders: { sent: 0 } }),
++  });
++  assert.equal((await third).status, 'ran');
++});
++
++test('قفل محجوز لنسخة أخرى: تخطٍّ مسجَّل بلا تنفيذ', async () => {
++  const logger = fakeLogger();
++  let runs = 0;
++  const out = await runRecoveryMaintenanceOnce({
++    logger,
++    acquireLock: async () => ({ acquired: false, release: async () => {} }),
++    runMaintenance: async () => { runs += 1; },
++  });
++  assert.equal(out.status, 'skipped-locked');
++  assert.equal(runs, 0);
++  assert.match(logger.lines.warn.join('\n'), /نسخة أخرى/);
++});
++
++test('فشل القفل نفسه: تحذير مسجَّل والتشغيل يكمل بحارس العملية', async () => {
++  const logger = fakeLogger();
++  const out = await runRecoveryMaintenanceOnce({
++    logger,
++    acquireLock: async () => { throw new Error('no permission'); },
++    runMaintenance: async () => ({ sync: { created: 1 }, reminders: { sent: 0 } }),
++  });
++  assert.equal(out.status, 'ran');
++  assert.match(logger.lines.warn.join('\n'), /تعذّر قفل قاعدة البيانات/);
++});
++
++test('فشل الصيانة: يُسجَّل خطأً، القفل يُحرَّر، والحارس لا يعلق', async () => {
++  const logger = fakeLogger();
++  const released = { count: 0 };
++  const out = await runRecoveryMaintenanceOnce({
++    logger,
++    acquireLock: okLock(released),
++    runMaintenance: async () => { throw new Error('db down'); },
++  });
++  assert.equal(out.status, 'failed');
++  assert.equal(released.count, 1);
++  assert.match(logger.lines.error.join('\n'), /فشلت صيانة الاسترداد/);
++
++  const again = await runRecoveryMaintenanceOnce({
++    logger,
++    acquireLock: okLock(released),
++    runMaintenance: async () => ({ sync: { created: 0 }, reminders: { sent: 0 } }),
++  });
++  assert.equal(again.status, 'ran');
++});
+diff --git a/modules/recovery/recovery.scheduler.js b/modules/recovery/recovery.scheduler.js
+new file mode 100644
+index 0000000..5b252de
+--- /dev/null
++++ b/modules/recovery/recovery.scheduler.js
+@@ -0,0 +1,155 @@
++// ═══════════════════════════════════════════════════════════
++// مجدول صيانة الاسترداد (CRM-12) — تشغيل تلقائي لصيانة طابور
++// الاسترداد: توزيع الخسائر الجديدة + تذكير المتأخرين
++// (recovery.queries.runQueueMaintenance).
++//
++// مرجع بلازور: لا مؤقّت خلفي للاسترداد أصلًا —
++// RecoveryService.RunQueueMaintenanceAsync (Services/
++// RecoveryService.cs:498-503) تُستدعى عند دخول صفحة
++// LostRecovery أو زر تحديثها فقط (LostRecovery.razor:1066).
++// فلا «موعد بلازور» حرفي يُنسخ؛ أقرب إيقاع خلفي قائم في
++// بلازور هو خدماته الخلفية (DeliveryReminderService.cs:40,59
++// وGeneralTaskReminderService.cs:47,68): انتظار ٣ دقائق بعد
++// الإقلاع ثم فحص كل ١٥ دقيقة. هذا المجدول يتبع الإيقاع
++// نفسه، والصيانة نفسها آمنة التكرار: التوزيع يستبعد من له
++// مهمة مفتوحة (وفهرس فريد يصدّ السباق)، والتذكير يُغلق
++// ReminderEnabled بعد إرساله فلا يتكرر لنفس الموعد.
++//
++// منع الازدواج:
++//  ١) داخل العملية: علم running — تشغيل متداخل يُتخطى ويُسجَّل.
++//  ٢) عبر النسخ/إعادة التشغيل: قفل تطبيق SQL Server
++//     (sp_getapplock بمالك Transaction ومهلة صفر) يُمسك طوال
++//     التشغيل؛ من لا يحصل عليه يتخطى ويُسجَّل. إن فشل القفل
++//     نفسه (صلاحية/اتصال) يُسجَّل التحذير ويعمل التشغيل
++//     بحارس العملية فقط — لا صمت ولا تعطيل كلي للصيانة.
++// المسار اليدوي POST/GET /api/recovery/maintenance باقٍ كما
++// هو بلا تغيير. كل تشغيل وفشل وتخطٍّ يُسجَّل — لا صمت أبدًا.
++// ═══════════════════════════════════════════════════════════
++
++const cron = require('node-cron');
++
++const TZ = process.env.APP_TIMEZONE || 'Africa/Cairo';
++const CRON_EXPR = '*/15 * * * *'; // كل ١٥ دقيقة — إيقاع خدمات بلازور الخلفية
++const INITIAL_DELAY_MS = 3 * 60 * 1000; // ٣ دقائق بعد الإقلاع كما في بلازور
++const LOCK_RESOURCE = 'cocobolo-recovery-maintenance';
++
++let started = false;
++let running = false;
++
++// قفل عبر النسخ: معاملة مفتوحة تمسك applock حتى الإنهاء.
++// يرجع { acquired, release } — acquired=false يعني نسخة أخرى
++// تشغّل الصيانة الآن. أي خطأ في القفل نفسه يرمي للمستدعي.
++async function acquireDbLock() {
++  const { sql, connectDB } = require('../../core/database');
++  const pool = await connectDB();
++  const transaction = new sql.Transaction(pool);
++  await transaction.begin();
++  try {
++    const result = await new sql.Request(transaction)
++      .input('resource', sql.NVarChar(255), LOCK_RESOURCE)
++      .query(`
++        DECLARE @rc int;
++        EXEC @rc = sp_getapplock
++          @Resource = @resource,
++          @LockMode = 'Exclusive',
++          @LockOwner = 'Transaction',
++          @LockTimeout = 0;
++        SELECT @rc AS rc;
++      `);
++    const rc = result.recordset[0]?.rc;
++    if (rc == null || rc < 0) {
++      await transaction.rollback();
++      return { acquired: false, release: async () => {} };
++    }
++    return {
++      acquired: true,
++      release: async () => {
++        try { await transaction.commit(); } catch (_) { /* القفل ينتهي بانتهاء المعاملة */ }
++      },
++    };
++  } catch (err) {
++    try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
++    throw err;
++  }
++}
++
++function defaultRunMaintenance() {
++  return require('./recovery.queries').runQueueMaintenance();
++}
++
++// تشغيل واحد محروس. deps قابلة للحقن للاختبارات:
++// { runMaintenance, acquireLock, logger, now }
++async function runRecoveryMaintenanceOnce(deps = {}) {
++  const logger = deps.logger || console;
++  const runMaintenance = deps.runMaintenance || defaultRunMaintenance;
++  const acquireLock = deps.acquireLock || acquireDbLock;
++  const now = deps.now || (() => new Date());
++
++  if (running) {
++    logger.warn('[recovery-scheduler] تخطي: تشغيل صيانة جارٍ بالفعل داخل هذه العملية');
++    return { status: 'skipped-running' };
++  }
++  running = true;
++  const startedAt = now();
++  let lock = null;
++  try {
++    try {
++      lock = await acquireLock();
++    } catch (err) {
++      logger.warn(`[recovery-scheduler] تعذّر قفل قاعدة البيانات (${err.message}) — التشغيل بحارس العملية فقط`);
++      lock = null;
++    }
++    if (lock && !lock.acquired) {
++      logger.warn('[recovery-scheduler] تخطي: نسخة أخرى تشغّل صيانة الاسترداد الآن');
++      return { status: 'skipped-locked' };
++    }
++
++    const result = await runMaintenance();
++    const ms = now() - startedAt;
++    logger.log(
++      `[recovery-scheduler] اكتملت صيانة الاسترداد في ${ms}ms — ` +
++      `مهام جديدة: ${result?.sync?.created ?? '?'}، تذكيرات: ${result?.reminders?.sent ?? '?'}`,
++    );
++    return { status: 'ran', result };
++  } catch (err) {
++    logger.error('[recovery-scheduler] فشلت صيانة الاسترداد:', err);
++    return { status: 'failed', error: err };
++  } finally {
++    if (lock && lock.acquired) {
++      try { await lock.release(); } catch (err) {
++        logger.warn(`[recovery-scheduler] تعذّر تحرير القفل: ${err.message}`);
++      }
++    }
++    running = false;
++  }
++}
++
++// deps إضافية للاختبارات: { cronImpl, setTimeoutImpl }
++function startRecoveryScheduler(deps = {}) {
++  if (started) return false;
++  started = true;
++  const logger = deps.logger || console;
++  const cronImpl = deps.cronImpl || cron;
++  const setTimeoutImpl = deps.setTimeoutImpl || setTimeout;
++
++  const tick = () => { runRecoveryMaintenanceOnce(deps); };
++  cronImpl.schedule(CRON_EXPR, tick, { timezone: TZ });
++  // تشغيل أول بعد ٣ دقائق من الإقلاع (لا انتظار ربع ساعة كاملة
++  // ولا ضغط على قاعدة البيانات لحظة بدء الخادم) — نمط بلازور.
++  const timer = setTimeoutImpl(tick, INITIAL_DELAY_MS);
++  if (timer && typeof timer.unref === 'function') timer.unref();
++
++  logger.log(`⏰ Recovery maintenance scheduler مفعّل | timezone=${TZ} | أول تشغيل بعد ٣ دقائق ثم كل ١٥ دقيقة`);
++  return true;
++}
++
++module.exports = {
++  startRecoveryScheduler,
++  runRecoveryMaintenanceOnce,
++  CRON_EXPR,
++  INITIAL_DELAY_MS,
++  LOCK_RESOURCE,
++  TZ,
++  // للاختبارات فقط: إعادة ضبط أعلام العملية بين الحالات.
++  _resetForTests() { started = false; running = false; },
++};
+diff --git a/server.js b/server.js
+index 3d4100f..9b54ebf 100644
+--- a/server.js
++++ b/server.js
+@@ -6,6 +6,7 @@ const app = require('./app');
+ // استيراد دالة الاتصال بقاعدة البيانات
+ const { connectDB } = require('./core/database');
+ const { startNotificationScheduler } = require('./modules/notifications/notification.scheduler');
++const { startRecoveryScheduler } = require('./modules/recovery/recovery.scheduler');
+ 
+ // تحديد البورت
+ const PORT = process.env.PORT || 8080;
+@@ -19,6 +20,9 @@ async function startServer() {
+     // تشغيل نظام الإشعارات المجدولة
+     startNotificationScheduler();
+ 
++    // صيانة الاسترداد التلقائية (CRM-12): توزيع + تذكير كل ١٥ دقيقة
++    startRecoveryScheduler();
++
+     // تشغيل السيرفر
+     app.listen(PORT, '0.0.0.0', () => {
+       console.log('🚀 ================================');

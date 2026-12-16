@@ -1,5 +1,6 @@
 const quotationsQueries = require('./quotations.queries');
 const notificationsQueries = require('../notifications/notifications.queries');
+const invoiceNotifications = require('../transactions/invoice-notifications');
 const policy = require('../../shared/authorization.policy');
 const { errorResponse, notFoundResponse } = require('../../shared/response.helper');
 const { sql, connectDB } = require('../../core/database');
@@ -456,13 +457,26 @@ async function requestDiscount(req, res) {
 async function convertToInvoice(req, res) {
   try {
     const id = parseInt(req.params.id, 10);
-    await assertQuotationAccess(id, req.auth);
+    const quotation = await assertQuotationAccess(id, req.auth);
     const result = await quotationsQueries.convertQuotationToInvoice(
       id,
       req.body || {},
       req.auth,
     );
-    await notifyManagement(id, req.auth.username, 'تم تحويل عرض السعر إلى فاتورة');
+    // SAL-03: التحويل في بلازور يمر بإنشاء فاتورة فتنطلق إشعارات
+    // الإنشاء نفسها (InvoiceService.cs:1129-1131) — لا إشعار تحويل
+    // منفصل. تُرسل بعد نجاح التحويل وتثبيته فقط.
+    await invoiceNotifications.notifyInvoiceCreated({
+      createNotificationSmart: notificationsQueries.createNotificationSmart,
+      transactionType: 'Sale',
+      transactionId: result.invoiceId,
+      referenceNumber: result.invoiceReference,
+      partyName: quotation.PartyName || null,
+      grandTotal: result.grandTotal,
+      actor: req.auth.username,
+      dueDate: result.dueDate,
+      hasCustomerItems: result.hasCustomerItems,
+    });
     return res.json({
       success: true,
       data: result,

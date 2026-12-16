@@ -1,0 +1,524 @@
+diff --git a/modules/quotations/quotations-phaseB-convert.test.js b/modules/quotations/quotations-phaseB-convert.test.js
+new file mode 100644
+index 0000000..9717b54
+--- /dev/null
++++ b/modules/quotations/quotations-phaseB-convert.test.js
+@@ -0,0 +1,302 @@
++// اختبارات المرحلة ب — QTN-05 (انحرافات تحويل العرض الأربع):
++// ١) تاريخ التسليم قابل للضبط وافتراضيه اليوم + أطول مدة تصنيع،
++//    ولا يسبق تاريخ الفاتورة.
++// ٢) تاريخ الفاتورة هو اليوم دائمًا — تاريخ آخر مرفوض صراحة.
++// ٣) المخزن صريح من الطلب (موجود ومفعّل) أو من العرض — بلا اختيار
++//    صامت لأول مخزن.
++// ٤) مفتاح فتح المدفوعات: يفتح فقط مع متبقٍّ بعد الدفعات المقدمة،
++//    والدفعات المتجاوزة لإجمالي العرض مرفوضة قبل أي تطبيق.
++// مرجع بلازور (30301a7): QuotationForm.razor:1461-1535 و:4715-4800،
++// QuotationsList.razor:515-585، QuotationService.cs:1614-1646.
++// التشغيل: node --test modules/quotations/quotations-phaseB-convert.test.js
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++
++function makeType(name) {
++  const fn = (...args) => ({ __type: name, args });
++  fn.MAX = 'MAX';
++  return fn;
++}
++
++const DB = {
++  quotation: null,
++  details: [],
++  warehouses: [],
++  advances: [],
++  saleInsert: null,
++  appliedAdvances: [],
++  committed: false,
++};
++
++function resetDB() {
++  DB.quotation = {
++    QuotationID: 10,
++    ReferenceNumber: 'QT-2026-00010',
++    PartyID: 3,
++    WarehouseID: 2,
++    OpportunityID: null,
++    EmpId: 5,
++    TotalAmount: 1000,
++    DiscountAmount: 0,
++    GrandTotal: 1000,
++    Notes: null,
++    Status: 'Accepted',
++    InvoiceID: null,
++  };
++  DB.details = [{
++    QuotationDetailID: 1,
++    ProductID: 1,
++    ProductName: 'طاولة',
++    Customer: null,
++    Quantity: 1,
++    UnitPrice: 1000,
++    PricingTier: 'Premium',
++    SelectedAlternativeID: null,
++    Notes: null,
++    Period: 20,
++    AlternativePeriod: null,
++  }];
++  DB.warehouses = [
++    { WarehouseID: 1, IsActive: 1 },
++    { WarehouseID: 2, IsActive: 1 },
++    { WarehouseID: 3, IsActive: 0 },
++  ];
++  DB.advances = [];
++  DB.saleInsert = null;
++  DB.appliedAdvances = [];
++  DB.committed = false;
++}
++resetDB();
++
++function dispatch(text, params) {
++  const sqlText = String(text).replace(/\s+/g, ' ');
++  if (sqlText.includes('SELECT * FROM Quotations WITH (UPDLOCK, HOLDLOCK)')) {
++    return { recordset: DB.quotation ? [{ ...DB.quotation }] : [] };
++  }
++  if (sqlText.includes('FROM QuotationDetails qd')) {
++    return { recordset: DB.details.map((d) => ({ ...d })) };
++  }
++  if (sqlText.includes('SELECT WarehouseID, IsActive FROM Warehouses')) {
++    const row = DB.warehouses.find((w) => w.WarehouseID === params.warehouseId);
++    return { recordset: row ? [{ ...row }] : [] };
++  }
++  if (sqlText.includes('SELECT ISNULL(Quantity, 0) AS Quantity FROM StockLevels')) {
++    return { recordset: [{ Quantity: 10 }] };
++  }
++  if (sqlText.includes('SELECT TOP 1 ReferenceNumber FROM Transactions')) {
++    return { recordset: [] };
++  }
++  if (sqlText.includes('INSERT INTO Transactions')) {
++    DB.saleInsert = { ...params };
++    return { recordset: [{ TransactionID: 900 }] };
++  }
++  if (sqlText.includes('FROM AdditionalCharges WITH (UPDLOCK, HOLDLOCK)')) {
++    return { recordset: DB.advances.map((a) => ({ ...a })) };
++  }
++  if (sqlText.includes('UPDATE AdditionalCharges SET')) {
++    DB.appliedAdvances.push(params.chargeId);
++    return { recordset: [] };
++  }
++  if (sqlText.includes('INSERT INTO Payments')) return { recordset: [] };
++  if (sqlText.includes('INSERT INTO TransactionDetails')) return { recordset: [] };
++  if (sqlText.includes('IF EXISTS (SELECT 1 FROM StockLevels')) return { recordset: [] };
++  if (sqlText.includes('INSERT INTO StockTransactions')) return { recordset: [] };
++  if (sqlText.includes('UPDATE Transactions SET PaidAmount')) return { recordset: [] };
++  if (sqlText.includes("UPDATE Quotations SET InvoiceID")) return { recordset: [] };
++  if (sqlText.includes('INSERT INTO [dbo].[Audit_Log]')) return { recordset: [] };
++  throw new Error(`استعلام غير متوقع في الاختبارات: ${sqlText.slice(0, 140)}`);
++}
++
++class FakeRequest {
++  constructor() { this.params = {}; }
++  input(name, type, value) {
++    this.params[name] = value !== undefined ? value : type;
++    return this;
++  }
++  async query(text) { return dispatch(text, this.params); }
++}
++
++class FakeTransaction {
++  async begin() {}
++  async commit() { DB.committed = true; }
++  async rollback() {}
++  request() { return new FakeRequest(); }
++}
++
++const fakePool = { request: () => new FakeRequest() };
++const fakeSql = {
++  Int: makeType('Int'),
++  NVarChar: makeType('NVarChar'),
++  Decimal: makeType('Decimal'),
++  DateTime: makeType('DateTime'),
++  Date: makeType('Date'),
++  Bit: makeType('Bit'),
++  MAX: 'MAX',
++  Transaction: FakeTransaction,
++  ISOLATION_LEVEL: { SERIALIZABLE: 8 },
++};
++
++const dbPath = require.resolve('../../core/database');
++require.cache[dbPath] = {
++  id: dbPath,
++  filename: dbPath,
++  loaded: true,
++  exports: { sql: fakeSql, connectDB: async () => fakePool },
++};
++
++const queries = require('./quotations.queries');
++const AUTH = { username: 'seller', role: 'Sales', employeeId: 5, claims: new Set() };
++const NOW = new Date(2026, 11, 16, 13, 30); // 2026-12-16 محليًا
++
++function ymd(date) {
++  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].join('-');
++}
++
++// ═══════════════ قواعد الحسم (وحدة) ═══════════════
++
++test('QTN-05: الافتراضي — فاتورة اليوم وتسليم اليوم + أطول مدة (مدة البديل أولًا)', () => {
++  const options = queries.resolveQuotationConvertOptions({}, { WarehouseID: 2 }, [
++    { Period: 20, SelectedAlternativeID: null, AlternativePeriod: null },
++    { Period: 5, SelectedAlternativeID: 7, AlternativePeriod: 35 },
++    { Period: 40, SelectedAlternativeID: 8, AlternativePeriod: null },
++  ], NOW);
++  assert.equal(ymd(options.invoiceDate), '2026-12-16');
++  assert.equal(options.maxProductionDays, 40);
++  assert.equal(ymd(options.calculatedDueDate), '2027-1-25');
++  assert.equal(ymd(options.deliveryDate), '2027-1-25');
++  assert.equal(options.warehouseId, 2);
++  assert.equal(options.warehouseSource, 'quotation');
++  assert.equal(options.goToPayments, false);
++});
++
++test('QTN-05: تاريخ تسليم مُدخل يُحترم، وقبل الفاتورة يُرفض برسالة بلازور', () => {
++  const options = queries.resolveQuotationConvertOptions(
++    { deliveryDate: '2027-02-01', warehouseId: 1 }, { WarehouseID: 2 },
++    [{ Period: 20 }], NOW,
++  );
++  assert.equal(ymd(options.deliveryDate), '2027-2-1');
++  assert.equal(ymd(options.calculatedDueDate), '2027-1-5');
++  assert.equal(options.warehouseId, 1);
++  assert.equal(options.warehouseSource, 'request');
++
++  assert.throws(
++    () => queries.resolveQuotationConvertOptions(
++      { deliveryDate: '2026-12-15' }, { WarehouseID: 2 }, [{ Period: 20 }], NOW),
++    (err) => err.statusCode === 400
++      && err.message === 'تاريخ التسليم لا يسبق تاريخ الفاتورة.',
++  );
++  assert.throws(
++    () => queries.resolveQuotationConvertOptions(
++      { deliveryDate: 'ليس تاريخًا' }, { WarehouseID: 2 }, [{ Period: 20 }], NOW),
++    /تاريخ التسليم غير صالح/,
++  );
++});
++
++test('QTN-05: تاريخ فاتورة غير اليوم مرفوض، واليوم نفسه أو الغياب مقبول', () => {
++  assert.throws(
++    () => queries.resolveQuotationConvertOptions(
++      { invoiceDate: '2026-12-01' }, { WarehouseID: 2 }, [{ Period: 20 }], NOW),
++    (err) => err.statusCode === 400
++      && err.message === 'تاريخ الفاتورة هو تاريخ اليوم ولا يقبل التعديل عند التحويل.',
++  );
++  const sameDay = queries.resolveQuotationConvertOptions(
++    { invoiceDate: '2026-12-16' }, { WarehouseID: 2 }, [{ Period: 20 }], NOW);
++  assert.equal(ymd(sameDay.invoiceDate), '2026-12-16');
++});
++
++test('QTN-05: بلا مخزن صريح وبلا مخزن عرض يُرفض — لا اختيار صامت لأول مخزن', () => {
++  assert.throws(
++    () => queries.resolveQuotationConvertOptions({}, { WarehouseID: null }, [{ Period: 20 }], NOW),
++    (err) => err.statusCode === 400
++      && err.message === 'يرجى اختيار المخزن قبل التحويل.',
++  );
++  assert.throws(
++    () => queries.resolveQuotationConvertOptions(
++      { warehouseId: 0 }, { WarehouseID: 2 }, [{ Period: 20 }], NOW),
++    /يرجى اختيار المخزن قبل التحويل/,
++  );
++});
++
++test('QTN-05: مفتاح المدفوعات يُقرأ بصيغه ويُغلق افتراضيًا', () => {
++  const base = [{ Period: 20 }];
++  assert.equal(queries.resolveQuotationConvertOptions(
++    { goToPayments: true }, { WarehouseID: 2 }, base, NOW).goToPayments, true);
++  assert.equal(queries.resolveQuotationConvertOptions(
++    { openPaymentsAfterConvert: 'true' }, { WarehouseID: 2 }, base, NOW).goToPayments, true);
++  assert.equal(queries.resolveQuotationConvertOptions(
++    { goToPayments: false }, { WarehouseID: 2 }, base, NOW).goToPayments, false);
++  assert.equal(queries.resolveQuotationConvertOptions(
++    {}, { WarehouseID: 2 }, base, NOW).goToPayments, false);
++});
++
++// ═══════════════ التحويل الكامل (محاكاة) ═══════════════
++
++test('QTN-05: تحويل بمخزن صريح وتاريخ تسليم ومفتاح مدفوعات مع دفعة جزئية', async () => {
++  resetDB();
++  DB.advances = [{ ChargeID: 41, ChargeAmount: 400, ChargeDescription: 'دفعة مقدمة' }];
++  const delivery = new Date();
++  delivery.setDate(delivery.getDate() + 45);
++  const result = await queries.convertQuotationToInvoice(10, {
++    warehouseId: 1,
++    deliveryDate: delivery.toISOString().slice(0, 10),
++    goToPayments: true,
++    selectedAdvanceChargeIds: [41],
++  }, AUTH);
++
++  assert.equal(DB.committed, true);
++  assert.equal(DB.saleInsert.warehouseId, 1);
++  assert.equal(ymd(DB.saleInsert.date), ymd(new Date())); // فاتورة اليوم
++  assert.equal(result.warehouseId, 1);
++  assert.equal(result.appliedAdvanceTotal, 400);
++  assert.equal(result.remainingAfterAdvances, 600);
++  assert.equal(result.goToPayments, true);
++  assert.equal(result.openPayments, true); // مفتاح مفتوح + متبقٍّ
++  assert.deepEqual(DB.appliedAdvances, [41]);
++});
++
++test('QTN-05: مفتاح المدفوعات لا يفتح عند تسديد كامل بالدفعات المقدمة', async () => {
++  resetDB();
++  DB.advances = [{ ChargeID: 41, ChargeAmount: 1000, ChargeDescription: 'دفعة مقدمة' }];
++  const result = await queries.convertQuotationToInvoice(10, {
++    goToPayments: true,
++    selectedAdvanceChargeIds: [41],
++  }, AUTH);
++  assert.equal(result.remainingAfterAdvances, 0);
++  assert.equal(result.openPayments, false);
++  assert.equal(result.warehouseId, 2); // مخزن العرض — نسخة قديمة بلا حقول
++});
++
++test('QTN-05: دفعات مقدمة تتجاوز إجمالي العرض تُرفض قبل أي تطبيق', async () => {
++  resetDB();
++  DB.advances = [{ ChargeID: 41, ChargeAmount: 1200, ChargeDescription: 'دفعة مقدمة' }];
++  await assert.rejects(
++    () => queries.convertQuotationToInvoice(10, {
++      selectedAdvanceChargeIds: [41],
++    }, AUTH),
++    (err) => err.statusCode === 400
++      && err.message === 'إجمالي الدفعات المقدمة المختارة أكبر من إجمالي عرض السعر.',
++  );
++  assert.deepEqual(DB.appliedAdvances, []);
++  assert.equal(DB.committed, false);
++});
++
++test('QTN-05: مخزن صريح غير مفعّل أو غير موجود يُرفض، وبلا أي مخزن يُرفض', async () => {
++  resetDB();
++  await assert.rejects(
++    () => queries.convertQuotationToInvoice(10, { warehouseId: 3 }, AUTH),
++    /المخزن المختار غير موجود أو غير مفعّل/,
++  );
++  resetDB();
++  await assert.rejects(
++    () => queries.convertQuotationToInvoice(10, { warehouseId: 99 }, AUTH),
++    /المخزن المختار غير موجود أو غير مفعّل/,
++  );
++  resetDB();
++  DB.quotation.WarehouseID = null;
++  await assert.rejects(
++    () => queries.convertQuotationToInvoice(10, {}, AUTH),
++    (err) => err.message === 'يرجى اختيار المخزن قبل التحويل.',
++  );
++  assert.equal(DB.saleInsert, null);
++});
+diff --git a/modules/quotations/quotations.queries.js b/modules/quotations/quotations.queries.js
+index 955ab26..8037753 100644
+--- a/modules/quotations/quotations.queries.js
++++ b/modules/quotations/quotations.queries.js
+@@ -1070,6 +1070,109 @@ async function generateInvoiceReference(transaction, type) {
+   return `${prefix}-${year}-${String(next).padStart(5, '0')}`;
+ }
+ 
++// ── QTN-05: خيارات التحويل بقواعد حوار بلازور ────────────────────
++// مرجع بلازور (origin/main 30301a7):
++// - حوار التحويل في QuotationForm.razor:1461 وQuotationsList.razor:515:
++//   تاريخ التسليم قابل للتعديل وافتراضيه اليوم + أطول مدة تصنيع
++//   (QuotationForm.razor:4719-4746)، والفاتورة بتاريخ اليوم دائمًا
++//   (يُمرَّر DateTime.Today صراحة في :4784)، ومفتاح «بعد التحويل افتح
++//   شاشة المدفوعات لو يوجد متبقي» افتراضيه مغلق (:1520، :4727) ولا
++//   يفتح المدفوعات إلا مع متبقٍّ أكبر من صفر (:4792).
++// - الخدمة QuotationService.cs:1632-1646: تاريخ الفاتورة اليوم،
++//   الاستحقاق = تاريخ التسليم المُدخل أو المحسوب (اليوم + أطول مدة،
++//   مدة البديل قبل مدة المنتج)، وتاريخ التسليم لا يسبق الفاتورة.
++// - المخزن: يُختار في نموذج العرض (QuotationForm.razor:390، افتراضيه
++//   أول مخزن عند الإنشاء :3356 وقابل للمسح) ويستخدمه التحويل من العرض
++//   (QuotationService.cs:1614). لا اختيار صامت لأول مخزن هنا: إما
++//   warehouseId صريح في الطلب (يُتحقق من وجوده وتفعيله) أو مخزن العرض،
++//   وإلا رفض برسالة بلازور نفسها «يرجى اختيار المخزن قبل التحويل.»
++//   (QuotationService.cs:1625) — وبذلك تعمل النسخ القديمة من التطبيق
++//   ما دام العرض يحمل مخزنًا، وهو الحال الطبيعي.
++function localDateOnly(value) {
++  const date = value instanceof Date ? value : new Date(value);
++  if (Number.isNaN(date.getTime())) return null;
++  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
++}
++
++function parseCalendarDate(value) {
++  if (value instanceof Date) return localDateOnly(value);
++  const text = String(value == null ? '' : value).trim();
++  if (!text) return null;
++  const match = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
++  if (match) {
++    const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
++    if (date.getFullYear() !== Number(match[1])
++      || date.getMonth() !== Number(match[2]) - 1
++      || date.getDate() !== Number(match[3])) return null;
++    return date;
++  }
++  return localDateOnly(text);
++}
++
++function convertBadRequest(message) {
++  return Object.assign(new Error(message), { statusCode: 400 });
++}
++
++function resolveQuotationConvertOptions(data = {}, quotation = {}, details = [], now = new Date()) {
++  const invoiceDate = localDateOnly(now);
++
++  // تاريخ الفاتورة ثابت على اليوم (حوار بلازور) — إرسال تاريخ آخر رفض
++  // صريح بدل تجاهل صامت، وإرسال اليوم نفسه أو عدم الإرسال مقبول.
++  if (data.invoiceDate != null && data.invoiceDate !== '') {
++    const sent = parseCalendarDate(data.invoiceDate);
++    if (!sent) throw convertBadRequest('تاريخ الفاتورة غير صالح.');
++    if (sent.getTime() !== invoiceDate.getTime()) {
++      throw convertBadRequest('تاريخ الفاتورة هو تاريخ اليوم ولا يقبل التعديل عند التحويل.');
++    }
++  }
++
++  const maxProductionDays = Math.max(0, details.reduce((max, item) => {
++    const period = item.SelectedAlternativeID && item.AlternativePeriod != null
++      ? item.AlternativePeriod
++      : item.Period;
++    return Math.max(max, intValue(period));
++  }, 0));
++  const calculatedDueDate = new Date(invoiceDate);
++  calculatedDueDate.setDate(calculatedDueDate.getDate() + maxProductionDays);
++
++  let deliveryDate = calculatedDueDate;
++  const deliveryInput = data.deliveryDate ?? data.dueDate;
++  if (deliveryInput != null && deliveryInput !== '') {
++    deliveryDate = parseCalendarDate(deliveryInput);
++    if (!deliveryDate) throw convertBadRequest('تاريخ التسليم غير صالح.');
++    if (deliveryDate < invoiceDate) {
++      throw convertBadRequest('تاريخ التسليم لا يسبق تاريخ الفاتورة.');
++    }
++  }
++
++  let warehouseId = 0;
++  let warehouseSource = null;
++  if (data.warehouseId != null && data.warehouseId !== '') {
++    warehouseId = intValue(data.warehouseId);
++    if (warehouseId <= 0) throw convertBadRequest('يرجى اختيار المخزن قبل التحويل.');
++    warehouseSource = 'request';
++  } else if (intValue(quotation.WarehouseID) > 0) {
++    warehouseId = intValue(quotation.WarehouseID);
++    warehouseSource = 'quotation';
++  } else {
++    throw convertBadRequest('يرجى اختيار المخزن قبل التحويل.');
++  }
++
++  const goToPaymentsRaw = data.goToPayments ?? data.openPaymentsAfterConvert ?? data.openPayments;
++  const goToPayments = goToPaymentsRaw === true || goToPaymentsRaw === 1
++    || goToPaymentsRaw === 'true';
++
++  return {
++    invoiceDate,
++    deliveryDate,
++    calculatedDueDate,
++    maxProductionDays,
++    warehouseId,
++    warehouseSource,
++    goToPayments,
++  };
++}
++
+ async function convertQuotationToInvoice(id, data, auth) {
+   const pool = await connectDB();
+   const transaction = new sql.Transaction(pool);
+@@ -1114,15 +1217,24 @@ async function convertQuotationToInvoice(id, data, auth) {
+     const details = detailsResult.recordset;
+     if (!details.length) throw Object.assign(new Error('عرض السعر لا يحتوي أصنافاً'), { statusCode: 400 });
+ 
+-    let warehouseId = intValue(data.warehouseId ?? quotation.WarehouseID);
+-    if (!warehouseId) {
+-      const warehouse = await transaction.request().query(`
+-        SELECT TOP 1 WarehouseID FROM Warehouses
+-        WHERE IsActive = 1 ORDER BY WarehouseID
+-      `);
+-      warehouseId = Number(warehouse.recordset[0]?.WarehouseID || 0);
++    // QTN-05: تواريخ ومخزن ومفتاح مدفوعات بقواعد حوار بلازور (انظر
++    // resolveQuotationConvertOptions) — بلا تاريخ فاتورة حر وبلا اختيار
++    // صامت لأول مخزن.
++    const convertOptions = resolveQuotationConvertOptions(data || {}, quotation, details);
++    const warehouseId = convertOptions.warehouseId;
++    const warehouseResult = await transaction.request()
++      .input('warehouseId', sql.Int, warehouseId)
++      .query(`SELECT WarehouseID, IsActive FROM Warehouses WHERE WarehouseID = @warehouseId`);
++    const warehouseRow = warehouseResult.recordset[0];
++    if (!warehouseRow) {
++      throw convertBadRequest(convertOptions.warehouseSource === 'request'
++        ? 'المخزن المختار غير موجود أو غير مفعّل.'
++        : 'مخزن عرض السعر غير موجود. يرجى اختيار المخزن قبل التحويل.');
++    }
++    if (convertOptions.warehouseSource === 'request'
++      && !(warehouseRow.IsActive === true || Number(warehouseRow.IsActive) === 1)) {
++      throw convertBadRequest('المخزن المختار غير موجود أو غير مفعّل.');
+     }
+-    if (!warehouseId) throw Object.assign(new Error('يجب اختيار المخزن قبل التحويل'), { statusCode: 400 });
+ 
+     const showroomNeeds = new Map();
+     for (const item of details) {
+@@ -1146,13 +1258,8 @@ async function convertQuotationToInvoice(id, data, auth) {
+       }
+     }
+ 
+-    const invoiceDate = data.invoiceDate ? new Date(data.invoiceDate) : new Date();
+-    const maxPeriod = details.reduce((max, item) => Math.max(
+-      max,
+-      intValue(item.AlternativePeriod ?? item.Period),
+-    ), 0);
+-    const dueDate = new Date(invoiceDate);
+-    dueDate.setDate(dueDate.getDate() + maxPeriod);
++    const invoiceDate = convertOptions.invoiceDate;
++    const dueDate = convertOptions.deliveryDate;
+     const saleReference = await generateInvoiceReference(transaction, 'Sale');
+ 
+     const saleResult = await transaction.request()
+@@ -1215,9 +1322,15 @@ async function convertQuotationToInvoice(id, data, auth) {
+           { statusCode: 409 },
+         );
+       }
++      // حوار بلازور يرفض دفعات مقدمة تتجاوز إجمالي العرض قبل التحويل
++      // (QuotationForm.razor:4767) — يُفحص المجموع كاملًا قبل أي تطبيق.
++      advanceTotal = advancesResult.recordset
++        .reduce((sum, advance) => sum + numberValue(advance.ChargeAmount), 0);
++      if (money(advanceTotal) > money(quotation.GrandTotal || quotation.TotalAmount)) {
++        throw convertBadRequest('إجمالي الدفعات المقدمة المختارة أكبر من إجمالي عرض السعر.');
++      }
+       for (const advance of advancesResult.recordset) {
+         const amount = numberValue(advance.ChargeAmount);
+-        advanceTotal += amount;
+         await transaction.request()
+           .input('chargeId', sql.Int, advance.ChargeID)
+           .input('transactionId', sql.Int, saleId)
+@@ -1442,13 +1555,28 @@ async function convertQuotationToInvoice(id, data, auth) {
+       ReferenceNumber: saleReference,
+     }, auth.username, 'Transactions');
+     await transaction.commit();
++    // QTN-05: المتبقي بعد الدفعات المقدمة وقرار فتح المدفوعات كما في
++    // حوار بلازور (المفتاح وحده لا يكفي — يلزم متبقٍّ أكبر من صفر).
++    const grandTotal = money(quotation.GrandTotal || quotation.TotalAmount);
++    const remainingAfterAdvances = money(Math.max(0, grandTotal - advanceTotal));
+     return {
+       invoiceId: saleId,
+       invoiceReference: saleReference,
+       mirrorInvoiceId: mirrorId,
+       mirrorReference,
++      warehouseId,
++      invoiceDate,
++      deliveryDate: dueDate,
+       dueDate,
++      calculatedDueDate: convertOptions.calculatedDueDate,
++      maxProductionDays: convertOptions.maxProductionDays,
++      partyId: quotation.PartyID,
++      grandTotal,
++      hasCustomerItems: customerItems.length > 0,
+       appliedAdvanceTotal: money(advanceTotal),
++      remainingAfterAdvances,
++      goToPayments: convertOptions.goToPayments,
++      openPayments: convertOptions.goToPayments && remainingAfterAdvances > 0,
+     };
+   } catch (error) {
+     try { await transaction.rollback(); } catch (_) {}
+@@ -1488,5 +1616,6 @@ module.exports = {
+   deleteQuotation,
+   updateQuotationItemCosts,
+   convertQuotationToInvoice,
++  resolveQuotationConvertOptions,
+   getPublicQuotation,
+ };

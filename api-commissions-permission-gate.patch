@@ -1,0 +1,207 @@
+diff --git a/modules/commissions/commissions.routes.js b/modules/commissions/commissions.routes.js
+index 6ceabbd..94bf33c 100644
+--- a/modules/commissions/commissions.routes.js
++++ b/modules/commissions/commissions.routes.js
+@@ -1,41 +1,50 @@
+ const express = require('express');
+ const router = express.Router();
+ const commissionsController = require('./commissions.controller');
+-const { authenticate } = require('../../core/auth.middleware');
++const { authenticate, requirePolicy } = require('../../core/auth.middleware');
++const { commissions: commissionsPolicy } = require('../../shared/authorization.policy');
+ // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
+ router.use(authenticate);
+ 
++// بوابة صلاحيات الخادم (مرآة نمط expenses/parties): العرض
++// frm_Commissions:View، الإضافة :Add، الاعتماد :Edit، الحذف :Delete،
++// وAdmin بديلًا. بلازور لا يعرّف مطالبة اعتماد مستقلة للعمولات.
++const canView = requirePolicy(commissionsPolicy.canView, 'غير مصرح لك بعرض العمولات');
++const canAdd = requirePolicy(commissionsPolicy.canAdd, 'غير مصرح لك بإضافة عمولة');
++const canEdit = requirePolicy(commissionsPolicy.canEdit, 'غير مصرح لك باعتماد العمولات');
++const canDelete = requirePolicy(commissionsPolicy.canDelete, 'غير مصرح لك بحذف عمولة');
++
+ // ===================================
+ // 💎 Commissions Routes
+ // ===================================
+ 
+ // ملخص العمولات الشهري
+ // GET /api/commissions/summary/monthly?year=2025&month=1
+-router.get('/summary/monthly', commissionsController.getMonthlySummary);
++router.get('/summary/monthly', canView, commissionsController.getMonthlySummary);
+ 
+ // ملخص عمولات موظف
+ // GET /api/commissions/summary/employee/:employeeId?year=2025
+-router.get('/summary/employee/:employeeId', commissionsController.getEmployeeSummary);
++router.get('/summary/employee/:employeeId', canView, commissionsController.getEmployeeSummary);
+ 
+ // جلب كل العمولات
+ // GET /api/commissions?employeeId=xxx&year=xxx&month=xxx
+-router.get('/', commissionsController.getAll);
++router.get('/', canView, commissionsController.getAll);
+ 
+ // إضافة عمولة
+ // POST /api/commissions
+-router.post('/', commissionsController.create);
++router.post('/', canAdd, commissionsController.create);
+ 
+ // اعتماد كل عمولات شهر
+ // PUT /api/commissions/approve/monthly
+-router.put('/approve/monthly', commissionsController.approveMonthly);
++router.put('/approve/monthly', canEdit, commissionsController.approveMonthly);
+ 
+ // اعتماد عمولة واحدة
+ // PUT /api/commissions/:id/approve
+-router.put('/:id/approve', commissionsController.approve);
++router.put('/:id/approve', canEdit, commissionsController.approve);
+ 
+ // حذف عمولة
+ // DELETE /api/commissions/:id
+-router.delete('/:id', commissionsController.remove);
++router.delete('/:id', canDelete, commissionsController.remove);
+ 
+ // تصدير الراوتر
+ module.exports = router;
+\ No newline at end of file
+diff --git a/modules/commissions/commissions.test.js b/modules/commissions/commissions.test.js
+new file mode 100644
+index 0000000..6d0c22c
+--- /dev/null
++++ b/modules/commissions/commissions.test.js
+@@ -0,0 +1,106 @@
++// اختبارات بوابة صلاحيات العمولات على الخادم — بلا أي قاعدة بيانات.
++// السياسة في shared/authorization.policy.js (commissions) والبوابة
++// requirePolicy في commissions.routes.js، بمرآة نمط expenses/parties:
++// العرض frm_Commissions:View، الإضافة :Add، الاعتماد :Edit،
++// الحذف :Delete، وAdmin بديلًا. بلازور لا يعرّف إلا :View
++// (SidebarNav.razor:430) ولا مطالبة اعتماد مستقلة.
++// التشغيل: node --test modules/commissions/commissions.test.js
++process.env.AUTH_JWT_SECRET = 'test-secret-at-least-32-characters-long';
++
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const { commissions } = require('../../shared/authorization.policy');
++const router = require('./commissions.routes');
++
++const auth = (role, claims = []) => ({ username: 'u', role, claims: new Set(claims) });
++const NONE = auth('Sales');
++const VIEW = auth('Sales', ['frm_Commissions:View']);
++const ADD = auth('Sales', ['frm_Commissions:Add']);
++const EDIT = auth('Sales', ['frm_Commissions:Edit']);
++const DELETE = auth('Sales', ['frm_Commissions:Delete']);
++const ADMIN = auth('Admin');
++
++// بوابة كل مسار كما سُجّلت فعليًا في الراوتر (أول معالج قبل المتحكم).
++function gateFor(method, path) {
++  const layer = router.stack.find((l) => l.route
++    && l.route.path === path && l.route.methods[method]);
++  assert.ok(layer, `route ${method} ${path} exists`);
++  assert.equal(layer.route.stack.length, 2, `${method} ${path}: gate + controller`);
++  return layer.route.stack[0].handle;
++}
++
++function runGate(gate, reqAuth) {
++  let status = null; let body = null; let passed = false;
++  const res = {
++    status(code) { status = code; return this; },
++    json(payload) { body = payload; return this; },
++  };
++  gate({ auth: reqAuth }, res, () => { passed = true; });
++  return { passed, status, body };
++}
++
++const READS = [
++  ['get', '/summary/monthly'],
++  ['get', '/summary/employee/:employeeId'],
++  ['get', '/'],
++];
++const MUTATIONS = [
++  ['post', '/', ADD],
++  ['put', '/approve/monthly', EDIT],
++  ['put', '/:id/approve', EDIT],
++  ['delete', '/:id', DELETE],
++];
++
++test('السياسة: Admin أو المطالبة نفسها فقط، ولا مطالبة تعوّض أخرى', () => {
++  for (const [fn, holder] of [
++    [commissions.canView, VIEW], [commissions.canAdd, ADD],
++    [commissions.canEdit, EDIT], [commissions.canDelete, DELETE],
++  ]) {
++    assert.equal(fn(ADMIN), true);
++    assert.equal(fn(holder), true);
++    assert.equal(fn(NONE), false);
++    assert.equal(fn(undefined), false);
++  }
++  assert.equal(commissions.canView(ADD), false);
++  assert.equal(commissions.canAdd(VIEW), false);
++  assert.equal(commissions.canEdit(VIEW), false);
++  assert.equal(commissions.canEdit(DELETE), false);
++  assert.equal(commissions.canDelete(EDIT), false);
++});
++
++test('بلا صلاحية: كل المسارات تُرفض 403 ولا تصل إلى المتحكم', () => {
++  for (const [method, path] of [...READS, ...MUTATIONS.map(([m, p]) => [m, p])]) {
++    const r = runGate(gateFor(method, path), NONE);
++    assert.equal(r.passed, false, `${method} ${path}`);
++    assert.equal(r.status, 403, `${method} ${path}`);
++    assert.equal(r.body.success, false, `${method} ${path}`);
++  }
++});
++
++test('View فقط: يقرأ الكل ولا يكتب شيئًا', () => {
++  for (const [method, path] of READS) {
++    assert.equal(runGate(gateFor(method, path), VIEW).passed, true, `${method} ${path}`);
++  }
++  for (const [method, path] of MUTATIONS) {
++    const r = runGate(gateFor(method, path), VIEW);
++    assert.equal(r.passed, false, `${method} ${path}`);
++    assert.equal(r.status, 403, `${method} ${path}`);
++  }
++});
++
++test('كل كتابة بمطالبتها: Add للإنشاء وEdit للاعتماد وDelete للحذف', () => {
++  for (const [method, path, holder] of MUTATIONS) {
++    assert.equal(runGate(gateFor(method, path), holder).passed, true, `${method} ${path}`);
++  }
++  // Edit لا ينشئ ولا يحذف، وAdd/Delete لا يعتمدان.
++  assert.equal(runGate(gateFor('post', '/'), EDIT).status, 403);
++  assert.equal(runGate(gateFor('delete', '/:id'), EDIT).status, 403);
++  assert.equal(runGate(gateFor('put', '/:id/approve'), ADD).status, 403);
++  assert.equal(runGate(gateFor('put', '/approve/monthly'), DELETE).status, 403);
++});
++
++test('Admin يمر من كل البوابات بلا مطالبات (اصطلاح ملف السياسات)', () => {
++  for (const [method, path] of [...READS, ...MUTATIONS.map(([m, p]) => [m, p])]) {
++    assert.equal(runGate(gateFor(method, path), ADMIN).passed, true, `${method} ${path}`);
++  }
++});
+diff --git a/shared/authorization.policy.js b/shared/authorization.policy.js
+index fc3be5f..91b5a93 100644
+--- a/shared/authorization.policy.js
++++ b/shared/authorization.policy.js
+@@ -221,6 +221,18 @@ const parties = {
+   canUseForm: (a) => parties.canView(a) || parties.canAdd(a) || parties.canEdit(a),
+ };
+ 
++const commissions = {
++  // العمولات: بلازور لا يعرّف إلا بوابة العرض frm_Commissions:View
++  // (SidebarNav.razor:430، وصفحة /crm/commissions معلّقة) — لا توجد
++  // مطالبة اعتماد مستقلة. الكتابات على أفعال النموذج الأربعة القياسية
++  // كما في expenses/parties: الإضافة Add، والاعتماد (تعديل حالة)
++  // Edit، والحذف Delete، وAdmin بديلًا كاصطلاح هذا الملف.
++  canView: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:View'),
++  canAdd: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:Add'),
++  canEdit: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:Edit'),
++  canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:Delete'),
++};
++
+ const jobOrders = {
+   canView: (a) => roles.admin(a)
+     || roles.salesManager(a)
+@@ -678,6 +690,7 @@ module.exports = {
+   priceList,
+   quotations,
+   parties,
++  commissions,
+   jobOrders,
+   delivery,
+   purchaseReceipts,
