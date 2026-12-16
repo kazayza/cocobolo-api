@@ -29,6 +29,10 @@ const roles = {
   hrManager: (a) => isRole(a, 'HrManager', 'HRManager'),
   user: (a) => isRole(a, 'User'),
   deliveryOfficer: (a) => isRole(a, 'DeliveryOfficer'),
+  productionOfficer: (a) => isRole(a, 'ProductionOfficer'),
+  planningManager: (a) => isRole(a, 'PlanningManager'),
+  designEngineer: (a) => isRole(a, 'DesignEngineer'),
+  executionEngineer: (a) => isRole(a, 'ExecutionEngineer'),
   b2b: (a) => isRole(a, 'B2B'),
 };
 
@@ -661,6 +665,61 @@ const crm = {
   },
 };
 
+// ============================================================
+// Phase C — التصنيع (خطط الإنتاج والمراحل): مرآة بوابات بلازور
+// ProductionPlanPage.razor:2317-2343 وProductionStageFollowPage.razor:620-631
+// وProductionStageImageService.ViewRoles. التعيينات الشخصية (مسؤول مرحلة/
+// جودة/مدعو/مقعد تنفيذ) تُفحص داخل الوحدة على الصف نفسه، لا هنا.
+// ============================================================
+const manufacturing = {
+  // _canView في صفحة الخطة: يرى كل الخطط (المبيعات وHR للعرض فقط).
+  canViewAllPlans: (a) => roles.admin(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a)
+    || roles.productionOfficer(a)
+    || roles.planningManager(a)
+    || roles.sales(a)
+    || roles.salesManager(a)
+    || roles.accountManager(a)
+    || roles.generalManager(a)
+    || roles.hrManager(a),
+  // _canView في متابعة المراحل: نفس المجموعة + مهندسا التصميم والتنفيذ،
+  // ومن عداهم يرى مراحله المعيّن عليها فقط (تُصفّى داخل الوحدة).
+  canViewAllStages: (a) => manufacturing.canViewAllPlans(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a),
+  // _canPlan / _canEditPlan / _canMove / _canApproveDate في صفحة الخطة.
+  canPlan: (a) => roles.admin(a) || roles.productionManager(a),
+  canEditPlan: (a) => manufacturing.canPlan(a) || roles.productionOfficer(a),
+  canMove: (a) => roles.admin(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  canApproveDate: (a) => roles.admin(a) || roles.productionManager(a),
+  // اعتمادا المديرين: صاحب الدور وحده — الأدمن لا يعتمد بدلًا عنهما في بلازور.
+  canApproveProduction: (a) => roles.productionManager(a),
+  canApproveFactory: (a) => roles.factoryManager(a),
+  // الاعتماد بدل الجودة: مدير المصنع أو مسؤول الإنتاج فقط.
+  canSubstituteQuality: (a) => roles.factoryManager(a) || roles.productionOfficer(a),
+  // رؤية صور المرحلة (ProductionStageImageService.ViewRoles) أو المعيّن عليها.
+  canViewStageImagesByRole: (a) => roles.admin(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a)
+    || roles.productionOfficer(a)
+    || roles.planningManager(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a)
+    || roles.sales(a)
+    || roles.salesManager(a)
+    || roles.accountManager(a)
+    || roles.account(a)
+    || roles.deliveryOfficer(a)
+    || roles.hrManager(a)
+    || roles.generalManager(a),
+};
+
 module.exports = {
   norm,
   isRole,
@@ -696,4 +755,5 @@ module.exports = {
   loans,
   employeePenalties,
   attendance,
+  manufacturing,
 };

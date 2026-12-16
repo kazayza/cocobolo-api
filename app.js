@@ -358,6 +358,9 @@ app.use('/api/tasks', require('./modules/tasks/tasks.routes'));
 // Commissions Module
 app.use('/api/commissions', require('./modules/commissions/commissions.routes'));
 
+// Manufacturing Module (Phase C: خطط الإنتاج والمراحل)
+app.use('/api/manufacturing', require('./modules/manufacturing/manufacturing.routes'));
+
 // Settings Module
 app.use('/api/settings', require('./modules/settings/settings.routes'));
 

@@ -1,0 +1,837 @@
+// ============================================================
+// Phase C — استعلامات التصنيع: نفس جداول بلازور بلا أي مخطط جديد.
+// الخطة لأمر تنفيذ معتمد على فاتورة بيع غير ملغاة (LoadListAsync /
+// LoadFollowAsync في بلازور). لا أسعار ولا تكاليف في أي استعلام.
+// ============================================================
+
+const { sql, connectDB } = require('../../core/database');
+const logic = require('./manufacturing.logic');
+
+const PLAN_FROM = `
+  FROM ProductionPlans p
+  INNER JOIN ExecutionOrders o
+    ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
+  INNER JOIN Transactions t
+    ON t.TransactionID = o.TransactionId
+    AND t.TransactionType = 'Sale'
+    AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+  INNER JOIN Parties party ON party.PartyID = t.PartyID`;
+
+const PLAN_COLUMNS = `
+  p.PlanId AS planId,
+  p.ExecutionOrderId AS executionOrderId,
+  p.Status AS status,
+  p.CreatedBy AS createdBy,
+  p.CreatedAt AS createdAt,
+  p.SavedBy AS savedBy,
+  p.SavedAt AS savedAt,
+  o.DueDate AS deliveryDate,
+  o.PeriodDays AS periodDays,
+  o.PeerReviewStatus AS peerReviewStatus,
+  o.PeerReviewBy AS peerReviewBy,
+  t.TransactionID AS invoiceId,
+  t.ReferenceNumber AS invoiceNumber,
+  t.PartyID AS partyId,
+  party.PartyName AS clientName`;
+
+const STAGE_COLUMNS = `
+  s.StageId AS stageId,
+  s.PlanId AS planId,
+  s.StageName AS stageName,
+  s.StageKind AS stageKind,
+  s.SortOrder AS sortOrder,
+  s.Status AS status,
+  s.QualityStatus AS qualityStatus,
+  s.QualityBy AS qualityBy,
+  s.QualityAt AS qualityAt,
+  s.QualitySubstituteBy AS qualitySubstituteBy,
+  s.QualitySubstituteAt AS qualitySubstituteAt,
+  s.DurationDays AS durationDays,
+  s.PlannedStart AS plannedStart,
+  s.PlannedEnd AS plannedEnd,
+  s.ActualStart AS actualStart,
+  s.ActualEnd AS actualEnd,
+  s.WorkerUserId AS workerUserId,
+  s.WorkerName AS workerName,
+  s.QualityUserId AS qualityUserId,
+  s.QualityUserName AS qualityUserName,
+  s.Instructions AS instructions,
+  s.Note AS note,
+  s.DatesSetBy AS datesSetBy,
+  s.DatesSetAt AS datesSetAt,
+  s.ProductionApprovedBy AS productionApprovedBy,
+  s.ProductionApprovedAt AS productionApprovedAt,
+  s.FactoryApprovedBy AS factoryApprovedBy,
+  s.FactoryApprovedAt AS factoryApprovedAt,
+  s.ExecutionApprovedBy AS executionApprovedBy,
+  s.ExecutionApprovedAt AS executionApprovedAt`;
+
+// فحوص وجود الجداول/الأعمدة الاختيارية (سكربتات بلازور الإضافية)
+// تُخزَّن «موجود» فقط، كما في خدمات بلازور، حتى لا يعلق الغياب.
+const readyCache = new Map();
+
+async function tableReady(pool, table) {
+  const key = `t:${table}`;
+  if (readyCache.get(key)) return true;
+  const result = await pool.request()
+    .input('name', sql.NVarChar(128), `dbo.${table}`)
+    .query(`SELECT CASE WHEN OBJECT_ID(@name, N'U') IS NULL THEN 0 ELSE 1 END AS ok`);
+  const ok = result.recordset[0]?.ok === 1;
+  if (ok) readyCache.set(key, true);
+  return ok;
+}
+
+async function columnReady(pool, table, column) {
+  const key = `c:${table}.${column}`;
+  if (readyCache.get(key)) return true;
+  const result = await pool.request()
+    .input('table', sql.NVarChar(128), `dbo.${table}`)
+    .input('column', sql.NVarChar(128), column)
+    .query(`SELECT CASE WHEN COL_LENGTH(@table, @column) IS NULL THEN 0 ELSE 1 END AS ok`);
+  const ok = result.recordset[0]?.ok === 1;
+  if (ok) readyCache.set(key, true);
+  return ok;
+}
+
+async function usernameOfUser(pool, userId) {
+  if (!(Number(userId) > 0)) return null;
+  const result = await pool.request()
+    .input('userId', sql.Int, userId)
+    .query(`SELECT Username FROM Users WHERE UserID = @userId`);
+  return result.recordset[0]?.Username || null;
+}
+
+// ─── مقعدا مهندس التصميم/التنفيذ (JobOrderReviewService) ─────
+// المعيّن على العميل في JobOrderEngineers، وإلا أصحاب الدور في فرع
+// الصفقة (آخر عرض سعر مقبول). الأسماء لا الأدوار.
+async function assignedEngineerEmployee(pool, partyId, column) {
+  if (!(partyId > 0) || !(await tableReady(pool, 'JobOrderEngineers'))) return null;
+  const result = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT ${column} AS employeeId FROM dbo.JobOrderEngineers WHERE PartyId = @partyId`);
+  const id = result.recordset[0]?.employeeId;
+  return id == null ? null : Number(id);
+}
+
+async function dealBranch(pool, partyId) {
+  const quoteResult = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`
+      SELECT TOP 1 EmpId, CreatedBy, WarehouseID
+      FROM Quotations
+      WHERE PartyID = @partyId AND Status = 'Accepted'
+      ORDER BY QuotationID DESC`);
+  const quote = quoteResult.recordset[0];
+  if (!quote) return null;
+  if (quote.EmpId != null) {
+    const branch = await employeeBranch(pool, quote.EmpId);
+    if (branch != null) return branch;
+  }
+  if (quote.CreatedBy) {
+    const userResult = await pool.request()
+      .input('username', sql.NVarChar(100), quote.CreatedBy)
+      .query(`SELECT employeeID, DefaultBranchID FROM Users WHERE Username = @username`);
+    const user = userResult.recordset[0];
+    if (user?.employeeID != null) {
+      const branch = await employeeBranch(pool, user.employeeID);
+      if (branch != null) return branch;
+    }
+    if (user?.DefaultBranchID != null) return Number(user.DefaultBranchID);
+  }
+  if (quote.WarehouseID != null) {
+    const whResult = await pool.request()
+      .input('warehouseId', sql.Int, quote.WarehouseID)
+      .query(`SELECT BranchID FROM Warehouses WHERE WarehouseID = @warehouseId`);
+    const branch = whResult.recordset[0]?.BranchID;
+    return branch ? Number(branch) : null;
+  }
+  return null;
+}
+
+async function employeeBranch(pool, employeeId) {
+  const result = await pool.request()
+    .input('employeeId', sql.Int, employeeId)
+    .query(`SELECT BranchID FROM Employees WHERE EmployeeID = @employeeId`);
+  const branch = result.recordset[0]?.BranchID;
+  return branch == null ? null : Number(branch);
+}
+
+async function roleUsernamesInBranch(pool, role, branchId) {
+  const result = await pool.request().query(`
+    SELECT u.Username, u.Role, u.employeeID, u.DefaultBranchID, e.BranchID AS EmployeeBranchID
+    FROM Users u
+    LEFT JOIN Employees e ON e.EmployeeID = u.employeeID
+    WHERE (u.IsActive IS NULL OR u.IsActive = 1)
+      AND u.Username IS NOT NULL AND u.Role IS NOT NULL AND u.employeeID IS NOT NULL`);
+  const wanted = role.replace(/\s+/g, '').toLowerCase();
+  return result.recordset
+    .filter((u) => String(u.Role).replace(/\s+/g, '').toLowerCase() === wanted)
+    .filter((u) => {
+      if (branchId == null) return true;
+      const branch = u.EmployeeBranchID != null ? u.EmployeeBranchID : u.DefaultBranchID;
+      return branch != null && Number(branch) === Number(branchId);
+    })
+    .map((u) => u.Username)
+    .filter(Boolean)
+    .filter((name, i, arr) => arr.findIndex(
+      (n) => n.toLowerCase() === name.toLowerCase(),
+    ) === i);
+}
+
+// أسماء مستخدمي مقعد المهندس على عميل (Design/ExecutionReviewRecipientsAsync).
+async function engineerRecipients(pool, partyId, kind) {
+  if (!(partyId > 0)) return [];
+  const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
+  const role = kind === 'design' ? 'DesignEngineer' : 'ExecutionEngineer';
+  const assigned = await assignedEngineerEmployee(pool, partyId, column);
+  if (assigned != null) {
+    const result = await pool.request()
+      .input('employeeId', sql.Int, assigned)
+      .query(`
+        SELECT Username FROM Users
+        WHERE employeeID = @employeeId
+          AND (IsActive IS NULL OR IsActive = 1) AND Username IS NOT NULL`);
+    const username = result.recordset[0]?.Username;
+    return username ? [username] : [];
+  }
+  const branch = await dealBranch(pool, partyId);
+  if (branch == null) return [];
+  return roleUsernamesInBranch(pool, role, branch);
+}
+
+// هل المستخدم صاحب مقعد المهندس على هذا العميل؟ (الدور + المقعد،
+// كما IsDesignSenderAsync / IsExecutionSenderAsync في صفحة الخطة)
+async function isEngineerSeat(pool, auth, partyId, kind) {
+  const role = kind === 'design' ? 'DesignEngineer' : 'ExecutionEngineer';
+  const current = String(auth?.role || '').replace(/[\s_-]+/g, '').toLowerCase();
+  if (current !== role.toLowerCase()) return false;
+  const names = await engineerRecipients(pool, partyId, kind);
+  return names.some(
+    (name) => name.toLowerCase() === String(auth?.username || '').toLowerCase(),
+  );
+}
+
+// عملاء مقعد المهندس من قائمة (لقائمة الخطط بلا استعلام لكل خطة
+// في الحالة الشائعة: تعيين صريح؛ والفرع الاحتياطي عند غياب التعيين).
+async function engineerSeatParties(pool, auth, partyIds, kind) {
+  const result = new Set();
+  const role = kind === 'design' ? 'DesignEngineer' : 'ExecutionEngineer';
+  const current = String(auth?.role || '').replace(/[\s_-]+/g, '').toLowerCase();
+  if (current !== role.toLowerCase() || partyIds.length === 0) return result;
+  const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
+  const assigned = new Map();
+  if (await tableReady(pool, 'JobOrderEngineers')) {
+    const request = pool.request();
+    const names = partyIds.map((id, i) => {
+      request.input(`p${i}`, sql.Int, id);
+      return `@p${i}`;
+    });
+    const rows = await request.query(`
+      SELECT PartyId, ${column} AS employeeId
+      FROM dbo.JobOrderEngineers WHERE PartyId IN (${names.join(',')})`);
+    for (const row of rows.recordset) {
+      if (row.employeeId != null) assigned.set(Number(row.PartyId), Number(row.employeeId));
+    }
+  }
+  const myEmployeeId = Number(auth?.employeeId) || null;
+  if (myEmployeeId == null) return result;
+  let myBranch = await employeeBranch(pool, myEmployeeId);
+  if (myBranch == null) {
+    const userResult = await pool.request()
+      .input('userId', sql.Int, auth.userId)
+      .query(`SELECT DefaultBranchID FROM Users WHERE UserID = @userId`);
+    const preferred = userResult.recordset[0]?.DefaultBranchID;
+    myBranch = preferred == null ? null : Number(preferred);
+  }
+  for (const partyId of partyIds) {
+    if (assigned.has(partyId)) {
+      if (assigned.get(partyId) === myEmployeeId) result.add(partyId);
+    } else if (myBranch != null && await dealBranch(pool, partyId) === myBranch) {
+      result.add(partyId);
+    }
+  }
+  return result;
+}
+
+// ─── الخطط ───────────────────────────────────────────────────
+async function listPlans(auth) {
+  const pool = await connectDB();
+  const result = await pool.request()
+    .input('userId', sql.Int, auth.userId)
+    .query(`
+      SELECT ${PLAN_COLUMNS},
+        (SELECT TOP 1 a.Status FROM ProductionPlanMeetings m
+          INNER JOIN ProductionPlanAttendees a ON a.MeetingId = m.MeetingId
+          WHERE m.ExecutionOrderId = p.ExecutionOrderId AND a.UserId = @userId)
+          AS invitationStatus,
+        CASE WHEN EXISTS (
+          SELECT 1 FROM ProductionStages s
+          WHERE s.PlanId = p.PlanId
+            AND (s.WorkerUserId = @userId OR s.QualityUserId = @userId)
+        ) THEN 1 ELSE 0 END AS isStageAssigned
+      ${PLAN_FROM}
+      ORDER BY o.DueDate, p.PlanId`);
+  return result.recordset;
+}
+
+async function stagesOfPlans(pool, planIds) {
+  if (planIds.length === 0) return [];
+  const request = pool.request();
+  const names = planIds.map((id, i) => {
+    request.input(`id${i}`, sql.Int, id);
+    return `@id${i}`;
+  });
+  const result = await request.query(`
+    SELECT ${STAGE_COLUMNS}
+    FROM ProductionStages s
+    WHERE s.PlanId IN (${names.join(',')})
+    ORDER BY s.PlanId, s.SortOrder, s.StageId`);
+  return result.recordset;
+}
+
+async function getPlan(pool, planId) {
+  const result = await pool.request()
+    .input('planId', sql.Int, planId)
+    .query(`SELECT ${PLAN_COLUMNS} ${PLAN_FROM} WHERE p.PlanId = @planId`);
+  return result.recordset[0] || null;
+}
+
+async function getMeeting(pool, executionOrderId) {
+  const meetingResult = await pool.request()
+    .input('orderId', sql.Int, executionOrderId)
+    .query(`
+      SELECT MeetingId AS meetingId, ExecutionOrderId AS executionOrderId,
+             CreatedBy AS createdBy, CreatedAt AS createdAt, MeetingAt AS meetingAt
+      FROM ProductionPlanMeetings
+      WHERE ExecutionOrderId = @orderId`);
+  const meeting = meetingResult.recordset[0];
+  if (!meeting) return null;
+  const attendeesResult = await pool.request()
+    .input('meetingId', sql.Int, meeting.meetingId)
+    .query(`
+      SELECT AttendeeId AS attendeeId, UserId AS userId,
+             EmployeeName AS employeeName, Department AS department,
+             JobTitle AS jobTitle, Status AS status, Note AS note,
+             DecidedAt AS decidedAt
+      FROM ProductionPlanAttendees
+      WHERE MeetingId = @meetingId
+      ORDER BY AttendeeId`);
+  return { ...meeting, attendees: attendeesResult.recordset };
+}
+
+// سياق مرحلة واحدة مع خطتها وأمرها وعميلها (لكل إجراءات المرحلة).
+async function getStageContext(pool, stageId) {
+  const result = await pool.request()
+    .input('stageId', sql.Int, stageId)
+    .query(`
+      SELECT ${STAGE_COLUMNS},
+        p.Status AS planStatus,
+        p.ExecutionOrderId AS executionOrderId,
+        o.DueDate AS deliveryDate,
+        o.CreatedAt AS orderCreatedAt,
+        o.PeerReviewStatus AS peerReviewStatus,
+        o.PeerReviewBy AS peerReviewBy,
+        t.TransactionID AS invoiceId,
+        t.ReferenceNumber AS invoiceNumber,
+        t.PartyID AS partyId,
+        party.PartyName AS clientName
+      FROM ProductionStages s
+      INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId
+      INNER JOIN ExecutionOrders o
+        ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
+      INNER JOIN Transactions t
+        ON t.TransactionID = o.TransactionId
+        AND t.TransactionType = 'Sale'
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+      INNER JOIN Parties party ON party.PartyID = t.PartyID
+      WHERE s.StageId = @stageId`);
+  return result.recordset[0] || null;
+}
+
+// مشاركة المستخدم الشخصية في خطة (مدعو/مسؤول مرحلة أو جودة).
+async function planInvolvement(pool, plan, userId) {
+  const result = await pool.request()
+    .input('planId', sql.Int, plan.planId)
+    .input('orderId', sql.Int, plan.executionOrderId)
+    .input('userId', sql.Int, userId)
+    .query(`
+      SELECT
+        (SELECT TOP 1 a.Status FROM ProductionPlanMeetings m
+          INNER JOIN ProductionPlanAttendees a ON a.MeetingId = m.MeetingId
+          WHERE m.ExecutionOrderId = @orderId AND a.UserId = @userId)
+          AS invitationStatus,
+        CASE WHEN EXISTS (
+          SELECT 1 FROM ProductionStages s
+          WHERE s.PlanId = @planId
+            AND (s.WorkerUserId = @userId OR s.QualityUserId = @userId)
+        ) THEN 1 ELSE 0 END AS isStageAssigned`);
+  const row = result.recordset[0] || {};
+  return {
+    invitationStatus: row.invitationStatus || null,
+    isAttendee: Boolean(row.invitationStatus),
+    isStageAssigned: row.isStageAssigned === 1,
+  };
+}
+
+// ─── الفرعيتان والصور والخامات: عدّادات لكل مرحلة ────────────
+async function subStagesOfStages(pool, stageIds) {
+  if (stageIds.length === 0 || !(await tableReady(pool, 'ProductionCarpentrySubStages'))) {
+    return [];
+  }
+  const request = pool.request();
+  const names = stageIds.map((id, i) => {
+    request.input(`id${i}`, sql.Int, id);
+    return `@id${i}`;
+  });
+  const result = await request.query(`
+    SELECT SubStageId AS subStageId, StageId AS stageId, TypeCode AS typeCode,
+           PlannedStart AS plannedStart, PlannedEnd AS plannedEnd
+    FROM ProductionCarpentrySubStages
+    WHERE StageId IN (${names.join(',')})
+    ORDER BY StageId, PlannedStart, SubStageId`);
+  return result.recordset;
+}
+
+async function countsOfStages(pool, stageIds) {
+  const counts = new Map(stageIds.map((id) => [Number(id), { images: 0, materials: 0 }]));
+  if (stageIds.length === 0) return counts;
+  const bind = (request) => stageIds.map((id, i) => {
+    request.input(`id${i}`, sql.Int, id);
+    return `@id${i}`;
+  }).join(',');
+  if (await tableReady(pool, 'ProductionStageImages')) {
+    const request = pool.request();
+    const result = await request.query(`
+      SELECT StageId AS stageId, COUNT(*) AS c
+      FROM ProductionStageImages
+      WHERE StageId IN (${bind(request)})
+      GROUP BY StageId`);
+    for (const row of result.recordset) {
+      const entry = counts.get(Number(row.stageId));
+      if (entry) entry.images = Number(row.c) || 0;
+    }
+  }
+  if (await columnReady(pool, 'ProductionPlanMaterialRequests', 'StageId')) {
+    const request = pool.request();
+    const result = await request.query(`
+      SELECT StageId AS stageId, COUNT(*) AS c
+      FROM ProductionPlanMaterialRequests
+      WHERE StageId IN (${bind(request)})
+      GROUP BY StageId`);
+    for (const row of result.recordset) {
+      const entry = counts.get(Number(row.stageId));
+      if (entry) entry.materials = Number(row.c) || 0;
+    }
+  }
+  return counts;
+}
+
+async function pendingDateRequestStageIds(pool, stageIds) {
+  if (stageIds.length === 0) return new Set();
+  const request = pool.request();
+  const names = stageIds.map((id, i) => {
+    request.input(`id${i}`, sql.Int, id);
+    return `@id${i}`;
+  });
+  const result = await request.query(`
+    SELECT DISTINCT StageId AS stageId
+    FROM ProductionStageDateRequests
+    WHERE Status = 'Pending' AND StageId IN (${names.join(',')})`);
+  return new Set(result.recordset.map((r) => Number(r.stageId)));
+}
+
+// ─── متابعة المراحل وخطة القسم ───────────────────────────────
+// مصدر LoadFollowAsync: مراحل الخطط المحفوظة لأوامر معتمدة.
+async function followStages() {
+  const pool = await connectDB();
+  const result = await pool.request().query(`
+    SELECT ${STAGE_COLUMNS},
+      p.ExecutionOrderId AS executionOrderId,
+      p.Status AS planStatus,
+      o.DueDate AS deliveryDate,
+      t.PartyID AS partyId,
+      party.PartyName AS clientName
+    FROM ProductionStages s
+    INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId AND p.Status = 'Saved'
+    INNER JOIN ExecutionOrders o
+      ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
+    INNER JOIN Transactions t
+      ON t.TransactionID = o.TransactionId
+      AND t.TransactionType = 'Sale'
+      AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+    INNER JOIN Parties party ON party.PartyID = t.PartyID
+    ORDER BY CASE WHEN s.PlannedEnd IS NULL THEN 1 ELSE 0 END,
+             s.PlannedEnd, p.ExecutionOrderId, s.SortOrder, s.StageId`);
+  return result.recordset;
+}
+
+// ─── العينة والتسليم ─────────────────────────────────────────
+// لقطة العينة على أمر التنفيذ (ExecutionSampleService.GetByOrderAsync)
+// خلف حارس الأعمدة، وآخر دفعة قشرة ودهان من خطة الإنتاج.
+async function sampleState(pool, executionOrderId) {
+  let snapshot = null;
+  if (await columnReady(pool, 'ExecutionOrders', 'SampleRequired')) {
+    const hasImage = await columnReady(pool, 'ExecutionOrders', 'SampleImagePath');
+    const result = await pool.request()
+      .input('orderId', sql.Int, executionOrderId)
+      .query(`
+        SELECT SampleRequired, SampleNote, SampleDueAt, SampleDeliveredAt,
+               SampleResponsibleEmployeeId${hasImage ? ', SampleImagePath' : ''}
+        FROM ExecutionOrders WHERE ExecutionOrderId = @orderId`);
+    const row = result.recordset[0];
+    if (row) {
+      snapshot = {
+        required: row.SampleRequired === true || row.SampleRequired === 1,
+        note: row.SampleNote || null,
+        imagePath: hasImage ? (row.SampleImagePath || null) : null,
+        dueAt: logic.isoDateTime(row.SampleDueAt),
+        deliveredAt: logic.isoDateTime(row.SampleDeliveredAt),
+        responsibleEmployeeId: row.SampleResponsibleEmployeeId ?? null,
+      };
+    }
+  }
+  let batch = null;
+  if (await tableReady(pool, 'ProductionPlanSampleBatches')) {
+    const hasPaths = await columnReady(pool, 'ProductionPlanSampleBatches', 'VeneerImagePath');
+    const result = await pool.request()
+      .input('orderId', sql.Int, executionOrderId)
+      .query(`
+        SELECT TOP 1 BatchId AS batchId, SentAt AS sentAt, DueAt AS dueAt,
+               Status AS status, SentBy AS sentBy, DecidedAt AS decidedAt,
+               DecidedBy AS decidedBy, Note AS note
+               ${hasPaths ? ', VeneerImagePath AS veneerImagePath, PaintImagePath AS paintImagePath' : ''}
+        FROM ProductionPlanSampleBatches
+        WHERE ExecutionOrderId = @orderId
+        ORDER BY SentAt DESC, BatchId DESC`);
+    const row = result.recordset[0];
+    if (row) {
+      batch = {
+        batchId: row.batchId,
+        sentAt: logic.isoDateTime(row.sentAt),
+        dueAt: logic.isoDateTime(row.dueAt),
+        status: row.status,
+        sentBy: row.sentBy,
+        decidedAt: logic.isoDateTime(row.decidedAt),
+        decidedBy: row.decidedBy || null,
+        note: row.note || null,
+        veneerImagePath: row.veneerImagePath || null,
+        paintImagePath: row.paintImagePath || null,
+      };
+    }
+  }
+  if (!snapshot && !batch) return null;
+  return {
+    required: snapshot ? snapshot.required : true,
+    note: snapshot?.note || null,
+    imagePath: snapshot?.imagePath || null,
+    dueAt: snapshot?.dueAt || null,
+    deliveredAt: snapshot?.deliveredAt || null,
+    responsibleEmployeeId: snapshot?.responsibleEmployeeId ?? null,
+    batch,
+    statusText: logic.sampleStatusText(batch),
+  };
+}
+
+// دفعات تسليم العميل على الفاتورة (InvoiceDeliveries غير الملغاة،
+// وبنودها بالاسم والكمية فقط — بلا أسعار).
+async function deliveryState(pool, invoiceId, deliveryDate) {
+  const batches = [];
+  if (await tableReady(pool, 'InvoiceDeliveries')) {
+    const result = await pool.request()
+      .input('invoiceId', sql.Int, invoiceId)
+      .query(`
+        SELECT DeliveryId AS deliveryId, DeliveryDate AS deliveryDate,
+               DeliveryEmployeeName AS deliveryEmployeeName,
+               Notes AS notes, RecordedBy AS recordedBy,
+               RecordedAt AS recordedAt, CompletedInvoice AS completedInvoice
+        FROM InvoiceDeliveries
+        WHERE TransactionId = @invoiceId AND IsVoided = 0
+        ORDER BY DeliveryDate, DeliveryId`);
+    for (const row of result.recordset) {
+      batches.push({
+        deliveryId: row.deliveryId,
+        deliveryDate: logic.isoDate(row.deliveryDate),
+        deliveryEmployeeName: row.deliveryEmployeeName || null,
+        notes: row.notes || null,
+        recordedBy: row.recordedBy,
+        recordedAt: logic.isoDateTime(row.recordedAt),
+        completedInvoice: row.completedInvoice === true || row.completedInvoice === 1,
+        items: [],
+      });
+    }
+    if (batches.length > 0 && await tableReady(pool, 'InvoiceDeliveryItems')) {
+      const request = pool.request();
+      const names = batches.map((b, i) => {
+        request.input(`d${i}`, sql.Int, b.deliveryId);
+        return `@d${i}`;
+      });
+      const items = await request.query(`
+        SELECT idi.DeliveryId AS deliveryId, pr.ProductName AS productName,
+               idi.Quantity AS quantity, idi.AcceptedQty AS acceptedQuantity
+        FROM InvoiceDeliveryItems idi
+        INNER JOIN TransactionDetails td ON td.DetailID = idi.TransactionDetailId
+        INNER JOIN Products pr ON pr.ProductID = td.ProductID
+        WHERE idi.DeliveryId IN (${names.join(',')})
+        ORDER BY idi.DeliveryId, idi.DeliveryItemId`);
+      const byId = new Map(batches.map((b) => [Number(b.deliveryId), b]));
+      for (const item of items.recordset) {
+        byId.get(Number(item.deliveryId))?.items.push({
+          productName: item.productName,
+          quantity: Number(item.quantity),
+          acceptedQuantity: Number(item.acceptedQuantity),
+        });
+      }
+    }
+  }
+  return { deliveryDate: logic.isoDate(deliveryDate), batches };
+}
+
+// ─── صور المرحلة ─────────────────────────────────────────────
+// قطع المنتج كما GetPiecesAsync: بنود أمر التنفيذ ومكوناتها
+// (الخامات Material ليست قطعًا تُصوَّر).
+async function stagePieces(pool, executionOrderId) {
+  const linesResult = await pool.request()
+    .input('orderId', sql.Int, executionOrderId)
+    .query(`
+      SELECT ProductId AS productId, ProductName AS productName
+      FROM ExecutionOrderLines
+      WHERE ExecutionOrderId = @orderId
+      ORDER BY LineId`);
+  const lines = linesResult.recordset;
+  const productIds = [...new Set(lines.map((l) => Number(l.productId)))];
+  let components = [];
+  if (productIds.length > 0) {
+    const request = pool.request();
+    const names = productIds.map((id, i) => {
+      request.input(`p${i}`, sql.Int, id);
+      return `@p${i}`;
+    });
+    const hasKind = await columnReady(pool, 'ProductComponents', 'ComponentKind');
+    const result = await request.query(`
+      SELECT ComponentID AS componentId, ProductID AS productId,
+             ComponentName AS componentName, Quantity AS quantity
+             ${hasKind ? ', ComponentKind AS componentKind' : ''}
+      FROM ProductComponents
+      WHERE ProductID IN (${names.join(',')})
+      ORDER BY ComponentID`);
+    components = result.recordset.filter(
+      (c) => String(c.componentKind || '').toLowerCase() !== 'material',
+    );
+  }
+  const pieces = [];
+  for (const line of lines) {
+    const own = components.filter((c) => Number(c.productId) === Number(line.productId));
+    if (own.length === 0) {
+      pieces.push({
+        productId: Number(line.productId),
+        productName: line.productName,
+        componentId: null,
+        componentName: 'المنتج بالكامل',
+        quantity: 1,
+      });
+    } else {
+      for (const component of own) {
+        pieces.push({
+          productId: Number(line.productId),
+          productName: line.productName,
+          componentId: Number(component.componentId),
+          componentName: component.componentName,
+          quantity: Number(component.quantity),
+        });
+      }
+    }
+  }
+  return pieces;
+}
+
+async function stageImages(pool, stageId, imageKind) {
+  const result = await pool.request()
+    .input('stageId', sql.Int, stageId)
+    .input('kind', sql.NVarChar(20), imageKind)
+    .query(`
+      SELECT ImageId AS imageId, StageId AS stageId, ImageKind AS imageKind,
+             ProductId AS productId, ProductName AS productName,
+             ComponentId AS componentId, ComponentName AS componentName,
+             FileName AS fileName, OriginalFileName AS originalFileName,
+             FileSize AS fileSize, MimeType AS mimeType,
+             UploadedBy AS uploadedBy, UploadedAt AS uploadedAt
+      FROM ProductionStageImages
+      WHERE StageId = @stageId AND ImageKind = @kind
+      ORDER BY UploadedAt, ImageId`);
+  return result.recordset;
+}
+
+async function getImage(pool, imageId) {
+  const result = await pool.request()
+    .input('imageId', sql.Int, imageId)
+    .query(`
+      SELECT ImageId AS imageId, StageId AS stageId, ImageKind AS imageKind,
+             ProductId AS productId, ProductName AS productName,
+             ComponentId AS componentId, ComponentName AS componentName,
+             FileName AS fileName, OriginalFileName AS originalFileName,
+             FileSize AS fileSize, MimeType AS mimeType,
+             UploadedBy AS uploadedBy, UploadedAt AS uploadedAt
+      FROM ProductionStageImages
+      WHERE ImageId = @imageId`);
+  return result.recordset[0] || null;
+}
+
+// ─── طلبات تغيير التاريخ ─────────────────────────────────────
+async function listDateChangeRequests(status) {
+  const pool = await connectDB();
+  const request = pool.request();
+  let where = '';
+  if (status && status !== 'all') {
+    request.input('status', sql.NVarChar(20), status);
+    where = 'WHERE r.Status = @status';
+  }
+  const result = await request.query(`
+    SELECT r.RequestId AS requestId, r.StageId AS stageId,
+           s.StageName AS stageName, s.PlanId AS planId,
+           p.ExecutionOrderId AS executionOrderId,
+           party.PartyName AS clientName,
+           r.OldStart AS oldStart, r.OldEnd AS oldEnd,
+           r.NewStart AS newStart, r.NewEnd AS newEnd,
+           r.Reason AS reason, r.RequestedBy AS requestedBy,
+           r.RequestedAt AS requestedAt, r.Status AS status,
+           r.DecidedBy AS decidedBy, r.DecidedAt AS decidedAt
+    FROM ProductionStageDateRequests r
+    INNER JOIN ProductionStages s ON s.StageId = r.StageId
+    INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId
+    INNER JOIN ExecutionOrders o
+      ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
+    INNER JOIN Transactions t
+      ON t.TransactionID = o.TransactionId
+      AND t.TransactionType = 'Sale'
+      AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+    INNER JOIN Parties party ON party.PartyID = t.PartyID
+    ${where}
+    ORDER BY r.RequestedAt DESC, r.RequestId DESC`);
+  return result.recordset;
+}
+
+async function getDateChangeRequest(pool, requestId) {
+  const result = await pool.request()
+    .input('requestId', sql.Int, requestId)
+    .query(`
+      SELECT RequestId AS requestId, StageId AS stageId,
+             OldStart AS oldStart, OldEnd AS oldEnd,
+             NewStart AS newStart, NewEnd AS newEnd,
+             Reason AS reason, RequestedBy AS requestedBy,
+             RequestedAt AS requestedAt, Status AS status
+      FROM ProductionStageDateRequests
+      WHERE RequestId = @requestId`);
+  return result.recordset[0] || null;
+}
+
+// الحد الأقصى القياسي للمرحلة من الكتالوج (إن وُجد).
+async function standardDays(pool, stageName) {
+  if (!(await tableReady(pool, 'ProductionStageNames'))
+    || !(await columnReady(pool, 'ProductionStageNames', 'StandardDays'))) {
+    return null;
+  }
+  const result = await pool.request()
+    .input('name', sql.NVarChar(200), stageName)
+    .query(`
+      SELECT TOP 1 StandardDays AS standardDays
+      FROM ProductionStageNames WHERE Name = @name`);
+  const days = result.recordset[0]?.standardDays;
+  return days == null ? null : Number(days);
+}
+
+// طرق بدء مراحل خطة (أعمدة اختيارية خلف حارسها).
+async function startModes(pool, planId) {
+  const modes = new Map();
+  if (!(await columnReady(pool, 'ProductionStages', 'StartMode'))
+    || !(await columnReady(pool, 'ProductionStages', 'StartRefStageId'))) {
+    return modes;
+  }
+  const result = await pool.request()
+    .input('planId', sql.Int, planId)
+    .query(`
+      SELECT StageId AS stageId, StartMode AS mode, StartRefStageId AS refStageId
+      FROM ProductionStages
+      WHERE PlanId = @planId AND StartMode IS NOT NULL`);
+  for (const row of result.recordset) {
+    modes.set(Number(row.stageId), {
+      mode: row.mode || 'Manual',
+      refStageId: row.refStageId == null ? null : Number(row.refStageId),
+    });
+  }
+  return modes;
+}
+
+async function stageDependencies(pool, stageIds) {
+  if (stageIds.length === 0) return [];
+  const request = pool.request();
+  const names = stageIds.map((id, i) => {
+    request.input(`id${i}`, sql.Int, id);
+    return `@id${i}`;
+  });
+  const result = await request.query(`
+    SELECT StageId AS stageId, DependsOnStageId AS dependsOnStageId
+    FROM ProductionStageDependencies
+    WHERE StageId IN (${names.join(',')})
+       OR DependsOnStageId IN (${names.join(',')})`);
+  return result.recordset;
+}
+
+// ─── الخامات المتوقعة على مرحلة ──────────────────────────────
+const MATERIAL_COLUMNS = `
+  RequestId AS requestId, MeetingId AS meetingId,
+  MaterialName AS materialName, Quantity AS quantity, Unit AS unit,
+  OwnerUserId AS ownerUserId, OwnerName AS ownerName, Note AS note,
+  StageId AS stageId, SourceKey AS sourceKey,
+  CreatedBy AS createdBy, CreatedAt AS createdAt`;
+
+async function stageMaterials(pool, stageId) {
+  const result = await pool.request()
+    .input('stageId', sql.Int, stageId)
+    .query(`
+      SELECT ${MATERIAL_COLUMNS}
+      FROM ProductionPlanMaterialRequests
+      WHERE StageId = @stageId
+      ORDER BY RequestId`);
+  return result.recordset;
+}
+
+async function getMaterial(pool, requestId) {
+  const result = await pool.request()
+    .input('requestId', sql.Int, requestId)
+    .query(`
+      SELECT ${MATERIAL_COLUMNS}
+      FROM ProductionPlanMaterialRequests
+      WHERE RequestId = @requestId`);
+  return result.recordset[0] || null;
+}
+
+module.exports = {
+  tableReady,
+  columnReady,
+  usernameOfUser,
+  engineerRecipients,
+  isEngineerSeat,
+  engineerSeatParties,
+  listPlans,
+  stagesOfPlans,
+  getPlan,
+  getMeeting,
+  getStageContext,
+  planInvolvement,
+  subStagesOfStages,
+  countsOfStages,
+  pendingDateRequestStageIds,
+  followStages,
+  sampleState,
+  deliveryState,
+  stagePieces,
+  stageImages,
+  getImage,
+  listDateChangeRequests,
+  getDateChangeRequest,
+  standardDays,
+  startModes,
+  stageDependencies,
+  stageMaterials,
+  getMaterial,
+};
