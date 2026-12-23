@@ -57,85 +57,102 @@ function normalizeSqlTime(value) {
 // جلب كل المهام (شامل التعديلات الجديدة)
 async function getAllTasks(filters = {}) {
   const pool = await connectDB();
-  const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId, accessFrom } = filters;
+  const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId, accessFrom, completedLimit } = filters;
 
-  let query = `
-    SELECT 
+  // بناء الاستعلام الأساسي؛ extraWhere/top/order تختلف فقط عند تحديد
+  // سقف للمهام المكتملة (شاشة مهامي: المفتوحة كلها + أحدث المكتملة).
+  function buildQuery({ extraWhere = '', top = '', order = 't.DueDate ASC, t.Priority DESC' } = {}) {
+    let query = `
+    SELECT ${top}
       t.TaskID, t.OpportunityID, t.PartyID, t.AssignedTo,
       t.TaskTypeID, t.TaskDescription, t.DueDate, t.DueTime,
       t.Priority, t.Status, t.IsActive,
-      
-      -- بيانات العميل
       p.PartyName AS ClientName, p.Phone,
-      
-      -- بيانات الموظف المكلف بالمهمة (Assigned To)
       e.FullName AS AssignedToName,
-      
-      -- ✅ بيانات صاحب الفرصة (Opportunity Owner) - ده الجديد والمهم
       o.EmployeeID AS OpportunityOwnerID,
       empOwner.FullName AS OpportunityOwnerName,
-      
-      -- ✅ تاريخ آخر تواصل
       o.LastContactDate,
-      
       tt.TaskTypeName, tt.TaskTypeNameAr,
-      
-      -- حالة المهمة المحسوبة
-      CASE 
+      CASE
         WHEN t.Status = N'Completed' THEN N'Completed'
         WHEN CAST(t.DueDate AS DATE) < CAST(GETDATE() AS DATE) THEN N'Overdue'
         WHEN CAST(t.DueDate AS DATE) = CAST(GETDATE() AS DATE) THEN N'Today'
         WHEN CAST(t.DueDate AS DATE) = DATEADD(DAY, 1, CAST(GETDATE() AS DATE)) THEN N'Tomorrow'
         ELSE N'Upcoming'
       END AS TaskDueStatus
-
     FROM CRM_Tasks t
     LEFT JOIN Parties p ON t.PartyID = p.PartyID
     LEFT JOIN Employees e ON t.AssignedTo = e.EmployeeID
     LEFT JOIN TaskTypes tt ON t.TaskTypeID = tt.TaskTypeID
-    
-    -- ✅ الربط مع الفرص عشان نجيب بيانات المالك
     LEFT JOIN SalesOpportunities o ON t.OpportunityID = o.OpportunityID
-    
-    -- ✅ الربط مع جدول الموظفين تاني عشان نجيب اسم صاحب الفرصة
     LEFT JOIN Employees empOwner ON o.EmployeeID = empOwner.EmployeeID
-    
     WHERE t.IsActive = 1
   `;
-
-  const request = pool.request();
-
-  // 1. فلتر بصاحب الفرصة (لو مختارين من الفلتر فوق)
-  if (opportunityEmployeeId) {
-    query += ` AND o.EmployeeID = @opportunityEmployeeId`;
-    request.input('opportunityEmployeeId', sql.Int, opportunityEmployeeId);
-  } 
-  // 2. فلتر بالمكلف بالمهمة (لو مش مختارين فلتر، يبقى نجيب مهام الموظف الحالي)
-  else if (assignedTo) {
-    query += ` AND t.AssignedTo = @assignedTo`;
-    request.input('assignedTo', sql.Int, assignedTo);
-  }
-
-  // CRM-03: القطع الزمني من الجلسة — مرآة TaskService.GetTasksAsync
-  // (TaskService.cs:34-35: t.CreatedAt >= crmAccess على قائمة المهام).
-  if (accessFrom) {
-    const af = new Date(accessFrom);
-    if (!Number.isNaN(af.getTime())) {
-      query += ` AND t.CreatedAt >= @accessFrom`;
-      request.input('accessFrom', sql.DateTime, af);
+    const request = pool.request();
+    if (opportunityEmployeeId) {
+      query += ` AND o.EmployeeID = @opportunityEmployeeId`;
+      request.input('opportunityEmployeeId', sql.Int, opportunityEmployeeId);
+    } else if (assignedTo) {
+      query += ` AND t.AssignedTo = @assignedTo`;
+      request.input('assignedTo', sql.Int, assignedTo);
     }
+    if (accessFrom) {
+      const af = new Date(accessFrom);
+      if (!Number.isNaN(af.getTime())) {
+        query += ` AND t.CreatedAt >= @accessFrom`;
+        request.input('accessFrom', sql.DateTime, af);
+      }
+    }
+    if (status) {
+      query += ` AND t.Status = @status`;
+      request.input('status', sql.NVarChar(20), status);
+    }
+    query += extraWhere;
+    query += ` ORDER BY ${order}`;
+    return request.query(query);
   }
 
-  // باقي الفلاتر العادية
-  if (status) {
-    query += ` AND t.Status = @status`;
-    request.input('status', sql.NVarChar(20), status);
+  const cap = Number(completedLimit);
+  if (!status && Number.isInteger(cap) && cap > 0) {
+    // أداء شاشة مهامي: تاريخ المكتملة كاملًا كان يُرسل للهاتف في كل
+    // فتح. المفتوحة كلها كما هي، والمكتملة أحدث cap فقط، والعدد
+    // الكلي يعود في completedTotal لعدّاد التبويب ونسبة الإنجاز.
+    const [open, done, count] = await Promise.all([
+      buildQuery({ extraWhere: ` AND t.Status <> N'Completed'` }),
+      buildQuery({
+        extraWhere: ` AND t.Status = N'Completed'`,
+        // cap عدد صحيح محقق ومحدود في المتحكم — آمن داخل TOP.
+        top: `TOP (${cap})`,
+        order: 't.DueDate DESC',
+      }),
+      (async () => {
+        const request = pool.request();
+        let q = `SELECT COUNT(*) AS total FROM CRM_Tasks t
+          LEFT JOIN SalesOpportunities o ON t.OpportunityID = o.OpportunityID
+          WHERE t.IsActive = 1 AND t.Status = N'Completed'`;
+        if (opportunityEmployeeId) {
+          q += ` AND o.EmployeeID = @opportunityEmployeeId`;
+          request.input('opportunityEmployeeId', sql.Int, opportunityEmployeeId);
+        } else if (assignedTo) {
+          q += ` AND t.AssignedTo = @assignedTo`;
+          request.input('assignedTo', sql.Int, assignedTo);
+        }
+        if (accessFrom) {
+          const af = new Date(accessFrom);
+          if (!Number.isNaN(af.getTime())) {
+            q += ` AND t.CreatedAt >= @accessFrom`;
+            request.input('accessFrom', sql.DateTime, af);
+          }
+        }
+        return request.query(q);
+      })(),
+    ]);
+    const rows = [...open.recordset, ...done.recordset];
+    rows.completedTotal = count.recordset[0]?.total ?? done.recordset.length;
+    return rows;
   }
 
-  // ترتيب حسب التاريخ والأولوية
-  query += ` ORDER BY t.DueDate ASC, t.Priority DESC`;
-
-  const result = await request.query(query);
+  const result = await buildQuery();
   return result.recordset;
 }
 

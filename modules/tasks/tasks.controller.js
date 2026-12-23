@@ -1,3 +1,4 @@
+const zlib = require('zlib');
 const tasksQueries = require('./tasks.queries');
 const policy = require('../../shared/authorization.policy');
 const crmScope = require('../../shared/crm-scope');
@@ -65,15 +66,30 @@ function invalidTaskIdResponse(res) {
 async function getAll(req, res) {
   try {
     //const { assignedTo, status, priority, startDate, endDate } = req.query;
-    const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId } = req.query;
+    const { assignedTo, status, priority, startDate, endDate, opportunityEmployeeId, completedLimit } = req.query;
     const viewAll = policy.crm.tasks.canViewAll(req.auth);
+    const cap = Math.min(1000, Math.max(0, parseInt(completedLimit, 10) || 0));
     const tasks = await tasksQueries.getAllTasks({
       assignedTo: effectiveAssignedTo(req, assignedTo),
       status, priority, startDate, endDate,
       // فلتر صاحب الفرصة معامل نطاق من العميل — لمديري رؤية الكل فقط.
       opportunityEmployeeId: viewAll ? opportunityEmployeeId : undefined,
       accessFrom: crmScope.getCrmAccessFrom(req.auth),
+      completedLimit: cap || undefined,
     });
+    if (tasks.completedTotal != null) {
+      res.set('X-Completed-Total', String(tasks.completedTotal));
+    }
+    // قائمة المهام أكبر رد في التطبيق؛ ضغطها يختصر زمن الشبكة كثيرًا.
+    // Dart http يفك gzip تلقائيًا عند إعلان Accept-Encoding.
+    const body = JSON.stringify(tasks);
+    if (body.length > 32768 && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      const gz = await new Promise((resolve, reject) =>
+        zlib.gzip(body, (err, buf) => (err ? reject(err) : resolve(buf))));
+      res.set({ 'Content-Type': 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+      return res.send(gz);
+    }
     return res.json(tasks);
   } catch (err) {
     console.error('خطأ في جلب المهام:', err);
