@@ -128,7 +128,7 @@ const ORDER_SELECT = `
     mi.ReferenceNumber AS maintenanceInvoiceRef,
     CASE WHEN mi.TransactionID IS NULL THEN NULL
          ELSE mi.GrandTotal - mi.PaidAmount END AS maintenanceInvoiceRemaining,
-    plan.PlanId AS planId
+    pp.PlanId AS planId
   FROM DeliveryMaintenanceItems m
   INNER JOIN Transactions t ON t.TransactionID = m.TransactionId
   LEFT JOIN Parties party ON party.PartyID = m.PartyId
@@ -140,8 +140,8 @@ const ORDER_SELECT = `
   LEFT JOIN Employees responsible ON responsible.EmployeeID = m.ResponsibleEmployeeId
   LEFT JOIN AdditionalCharges ac ON ac.ChargeID = m.AdditionalChargeId
   LEFT JOIN Transactions mi ON mi.TransactionID = m.MaintenanceInvoiceId
-  LEFT JOIN ProductionPlans plan
-    ON plan.PlanKind = 'Maintenance' AND plan.MaintenanceId = m.MaintenanceId`;
+  LEFT JOIN ProductionPlans pp
+    ON pp.PlanKind = 'Maintenance' AND pp.MaintenanceId = m.MaintenanceId`;
 
 function decorateOrder(auth, row, costLines = []) {
   const order = { ...row };
