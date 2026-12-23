@@ -100,7 +100,10 @@ function mapRow(r) {
   };
 }
 
-async function getFollowUps(filters = {}) {
+// light: وضع داخلي للملخص فقط — نفس الاستعلامات والفلاتر وإزالة
+// التكرار والحد، لكن بأعمدة العدّ الأربعة وبلا وصلات الأسماء،
+// فتخرج الأعداد مطابقة تمامًا بكلفة أقل بكثير. لا يأتي من العميل.
+async function getFollowUps(filters = {}, light = false) {
   const pool = await connectDB();
   const scope = (filters.scope || 'all').toString().toLowerCase();
   const source = (filters.source || 'all').toString().toLowerCase();
@@ -115,6 +118,7 @@ async function getFollowUps(filters = {}) {
   const search = filters.search ? String(filters.search).trim() : '';
 
   const parts = [];
+  const jobs = [];
 
   // ═══════════════════════════════════════════════════════
   // A) Lead follow-ups  (Blazor TaskService lead merge)
@@ -143,13 +147,15 @@ async function getFollowUps(filters = {}) {
         OR ${normSql('i.Summary')} LIKE @qLead OR ${normSql('l.CampaignName')} LIKE @qLead OR ${normSql('l.City')} LIKE @qLead
       )`;
     }
-    try {
+    jobs.push((async () => {
+     try {
       const r = await req.query(`
         SELECT TOP (${limit})
           N'lead' AS ItemType,
           CAST(1 AS bit) AS IsLeadTask,
           i.LeadInteractionId AS ItemId,
           l.LeadId AS RelatedId,
+${light ? '' : `
           N'LeadsCRM' AS RelatedTable,
           N'crm/leads' AS FormName,
           l.FullName AS ClientName,
@@ -160,25 +166,27 @@ async function getFollowUps(filters = {}) {
           i.InteractionType AS SubType,
           l.LeadStatus AS StatusLabel,
           N'Normal' AS Priority,
-          i.NextFollowUpDate AS FollowUpDate,
           COALESCE(i.EmployeeId, l.AssignedEmployeeId) AS EmployeeId,
           COALESCE(ei.FullName, ea.FullName) AS EmployeeName,
           l.BestTimeToReach AS BestTimeToReach,
           l.CampaignName AS CampaignName,
           l.Platform AS Platform,
-          l.ProjectType AS Extra,
+          l.ProjectType AS Extra,`}
+          i.NextFollowUpDate AS FollowUpDate,
           i.CreatedAt AS CreatedAt
         FROM LeadInteractions i
         INNER JOIN LeadsCRM l ON l.LeadId = i.LeadId
-        LEFT JOIN Employees ei ON i.EmployeeId = ei.EmployeeID
-        LEFT JOIN Employees ea ON l.AssignedEmployeeId = ea.EmployeeID
+        ${light ? '' : `LEFT JOIN Employees ei ON i.EmployeeId = ei.EmployeeID
+        LEFT JOIN Employees ea ON l.AssignedEmployeeId = ea.EmployeeID`}
         ${where}
         ORDER BY i.NextFollowUpDate ASC
       `);
-      parts.push(...(r.recordset || []));
-    } catch (e) {
+      return r.recordset || [];
+     } catch (e) {
       console.error('followups/leads:', e.message);
-    }
+      return [];
+     }
+    })());
   }
 
   // ═══════════════════════════════════════════════════════
@@ -212,13 +220,15 @@ async function getFollowUps(filters = {}) {
         OR ${normSql('t.TaskDescription')} LIKE @qTask
       )`;
     }
-    try {
+    jobs.push((async () => {
+     try {
       const r = await req.query(`
         SELECT TOP (${limit})
           N'task' AS ItemType,
           CAST(0 AS bit) AS IsLeadTask,
           t.TaskID AS ItemId,
           t.OpportunityID AS RelatedId,
+${light ? '' : `
           N'CRM_Tasks' AS RelatedTable,
           N'frmDailyTasks' AS FormName,
           p.PartyName AS ClientName,
@@ -229,28 +239,35 @@ async function getFollowUps(filters = {}) {
           ISNULL(tt.TaskTypeNameAr, tt.TaskTypeName) AS SubType,
           t.Status AS StatusLabel,
           t.Priority AS Priority,
-          t.DueDate AS FollowUpDate,
           t.AssignedTo AS EmployeeId,
           e.FullName AS EmployeeName,
           NULL AS BestTimeToReach,
           NULL AS CampaignName,
           NULL AS Platform,
-          empOwner.FullName AS Extra,
+          empOwner.FullName AS Extra,`}
+          t.DueDate AS FollowUpDate,
           t.CreatedAt AS CreatedAt
         FROM CRM_Tasks t
         LEFT JOIN Parties p ON t.PartyID = p.PartyID
-        LEFT JOIN Employees e ON t.AssignedTo = e.EmployeeID
-        LEFT JOIN TaskTypes tt ON t.TaskTypeID = tt.TaskTypeID
+        ${light ? '' : 'LEFT JOIN Employees e ON t.AssignedTo = e.EmployeeID'}
+        ${light ? '' : 'LEFT JOIN TaskTypes tt ON t.TaskTypeID = tt.TaskTypeID'}
         LEFT JOIN SalesOpportunities o ON t.OpportunityID = o.OpportunityID
-        LEFT JOIN Employees empOwner ON o.EmployeeID = empOwner.EmployeeID
+        ${light ? '' : 'LEFT JOIN Employees empOwner ON o.EmployeeID = empOwner.EmployeeID'}
         ${where}
         ORDER BY t.DueDate ASC, t.Priority DESC
       `);
-      parts.push(...(r.recordset || []));
-    } catch (e) {
+      return r.recordset || [];
+     } catch (e) {
       console.error('followups/tasks:', e.message);
-    }
+      return [];
+     }
+    })());
   }
+
+  // مصدرا الليدات والمهام مستقلان: يعملان معًا بدل التتابع،
+  // والدمج بترتيب الليدات ثم المهام كما كان حتى لا يتغير
+  // سلوك إزالة التكرار أو الترتيب.
+  for (const rows of await Promise.all(jobs)) parts.push(...rows);
 
   // ═══════════════════════════════════════════════════════
   // C) Opportunity NextFollowUp — REMOVED to match Blazor TaskService
@@ -340,8 +357,8 @@ function buildSummary(items) {
 }
 
 async function getFollowUpSummary(filters = {}) {
-  // Full scan for KPIs (all buckets)
-  const data = await getFollowUps({ ...filters, scope: 'all', limit: 400 });
+  // عدّ فقط: نفس النطاق والحد وإزالة التكرار، بأعمدة خفيفة.
+  const data = await getFollowUps({ ...filters, scope: 'all', limit: 400 }, true);
   return data.summary;
 }
 

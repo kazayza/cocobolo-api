@@ -1,3 +1,4 @@
+const zlib = require('zlib');
 const followupsQueries = require('./followups.queries');
 const policy = require('../../shared/authorization.policy');
 const crmScope = require('../../shared/crm-scope');
@@ -18,6 +19,16 @@ function scopedFilters(req) {
 async function getAll(req, res) {
   try {
     const data = await followupsQueries.getFollowUps(scopedFilters(req));
+    // قائمة المتابعات تصل إلى ٢٠٠ عنصر؛ ضغطها يختصر زمن الشبكة
+    // كما في قائمة المهام. Dart http يفك gzip تلقائيًا.
+    const body = JSON.stringify(data);
+    if (body.length > 32768 && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+      const gz = await new Promise((resolve, reject) =>
+        zlib.gzip(body, (err, buf) => (err ? reject(err) : resolve(buf))));
+      res.set({ 'Content-Type': 'application/json; charset=utf-8',
+        'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+      return res.send(gz);
+    }
     return res.json(data);
   } catch (err) {
     console.error('followups.getAll:', err);
