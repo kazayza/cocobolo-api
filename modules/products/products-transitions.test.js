@@ -41,7 +41,7 @@ function dispatch(text, params) {
   if (sqlText.includes("OBJECT_ID('dbo.ProductPricingTransitions')")) {
     return { recordset: [{ ObjId: 101 }] };
   }
-  if (sqlText.includes("OBJECT_ID('dbo.AuditLogs')")) {
+  if (sqlText.includes("OBJECT_ID('dbo.Audit_Log')")) {
     return { recordset: [{ ObjId: 202 }] };
   }
   if (sqlText.includes('FROM ProductPricingTransitions WHERE TransitionID')) {
@@ -100,7 +100,7 @@ function dispatch(text, params) {
     });
     return { recordset: [], rowsAffected: [1] };
   }
-  if (sqlText.includes('INSERT INTO AuditLogs')) {
+  if (sqlText.includes('INSERT INTO [dbo].[Audit_Log]')) {
     DB.audit.push({
       ActionType: params.action,
       PrimaryKeyValue: params.key,

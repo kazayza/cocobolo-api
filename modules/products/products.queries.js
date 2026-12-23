@@ -1264,13 +1264,13 @@ async function getProductPriceChangeLog(productId) {
 async function getProductAuditLog(productId) {
   const pool = await connectDB();
   const tableCheck = await pool.request()
-    .query("SELECT OBJECT_ID('dbo.AuditLogs') AS ObjId");
+    .query("SELECT OBJECT_ID('dbo.Audit_Log') AS ObjId");
   if ((tableCheck.recordset[0]?.ObjId ?? null) == null) return [];
   const result = await pool.request()
     .input('key', sql.NVarChar(50), String(productId))
     .query(`
-      SELECT TOP 200 AuditId, ActionType, AccessUserName, LoginName, ActionDate, OldData, NewData
-      FROM AuditLogs
+      SELECT TOP 200 AuditID AS AuditId, ActionType, AccessUserName, LoginName, ActionDate, OldData, NewData
+      FROM [dbo].[Audit_Log]
       WHERE TableName = 'Products' AND PrimaryKeyValue = @key
       ORDER BY ActionDate DESC
     `);
@@ -1334,7 +1334,7 @@ async function writeProductTransitionAudit(productId, actionType, username, oldD
   try {
     const pool = await connectDB();
     const tableCheck = await pool.request()
-      .query("SELECT OBJECT_ID('dbo.AuditLogs') AS ObjId");
+      .query("SELECT OBJECT_ID('dbo.Audit_Log') AS ObjId");
     if ((tableCheck.recordset[0]?.ObjId ?? null) == null) return;
     await pool.request()
       .input('action', sql.NVarChar(100), actionType)
@@ -1343,7 +1343,7 @@ async function writeProductTransitionAudit(productId, actionType, username, oldD
       .input('oldData', sql.NVarChar(sql.MAX), oldData == null ? null : JSON.stringify(oldData))
       .input('newData', sql.NVarChar(sql.MAX), newData == null ? null : JSON.stringify(newData))
       .query(`
-        INSERT INTO AuditLogs
+        INSERT INTO [dbo].[Audit_Log]
           (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
            ActionDate, LoginName, AppName, AccessUserName)
         VALUES

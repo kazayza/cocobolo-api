@@ -455,7 +455,7 @@ async function loadProfit(pool, filter, parties) {
   const details = await rows(pool, `
     SELECT d.TransactionID AS transactionId, d.Quantity AS quantity,
            d.PricingTier AS pricingTier, d.Notes AS notes,
-           d.SelectedAlternativeId AS selectedAlternativeId,
+           d.SelectedAlternativeID AS selectedAlternativeId,
            p.ProductName AS productName,
            p.PurchasePrice AS purchasePrice,
            p.PurchasePriceCClass AS purchasePriceCClass,
@@ -466,7 +466,7 @@ async function loadProfit(pool, filter, parties) {
     FROM TransactionDetails d
     INNER JOIN Products p ON p.ProductID = d.ProductID
     LEFT JOIN ProductFactoryAlternatives alt
-      ON alt.AlternativeId = d.SelectedAlternativeId
+      ON alt.AlternativeID = d.SelectedAlternativeID
     WHERE d.TransactionID IN (${txIds})`);
 
   return { invoices, details, maintenanceCost, orderByTx };

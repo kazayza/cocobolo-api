@@ -479,21 +479,21 @@ async function resolveWorkingBranchTx(transaction, { employeeId, username, wareh
   if (employeeId) {
     const r = await transaction.request()
       .input('employeeId', sql.Int, employeeId)
-      .query(`SELECT BranchId FROM Employees WHERE EmployeeID = @employeeId`);
+      .query(`SELECT BranchID AS BranchId FROM Employees WHERE EmployeeID = @employeeId`);
     const b = r.recordset[0] && r.recordset[0].BranchId;
     if (b > 0) return b;
   }
   if (username) {
     const r = await transaction.request()
       .input('username', sql.NVarChar(50), username)
-      .query(`SELECT DefaultBranchId, EmployeeId FROM Users WHERE Username = @username`);
+      .query(`SELECT DefaultBranchID AS DefaultBranchId, employeeID AS EmployeeId FROM Users WHERE Username = @username`);
     const user = r.recordset[0];
     if (user) {
       if (user.DefaultBranchId > 0) return user.DefaultBranchId;
       if (user.EmployeeId > 0) {
         const r2 = await transaction.request()
           .input('employeeId', sql.Int, user.EmployeeId)
-          .query(`SELECT BranchId FROM Employees WHERE EmployeeID = @employeeId`);
+          .query(`SELECT BranchID AS BranchId FROM Employees WHERE EmployeeID = @employeeId`);
         const b = r2.recordset[0] && r2.recordset[0].BranchId;
         if (b > 0) return b;
       }
@@ -502,7 +502,7 @@ async function resolveWorkingBranchTx(transaction, { employeeId, username, wareh
   if (warehouseId) {
     const r = await transaction.request()
       .input('warehouseId', sql.Int, warehouseId)
-      .query(`SELECT BranchId FROM Warehouses WHERE WarehouseID = @warehouseId`);
+      .query(`SELECT BranchID AS BranchId FROM Warehouses WHERE WarehouseID = @warehouseId`);
     const b = r.recordset[0] && r.recordset[0].BranchId;
     if (b > 0) return b;
   }

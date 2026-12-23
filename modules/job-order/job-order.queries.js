@@ -622,7 +622,7 @@ async function executionLines(pool, orderId) {
   const result = await pool.request()
     .input('orderId', sql.Int, orderId)
     .query(`
-      SELECT LineId AS lineId, ProductId AS productId,
+      SELECT LineId AS lineId, ProductID AS productId,
              ProductName AS productName, AlternativeId AS alternativeId,
              AlternativeName AS alternativeName, Quantity AS quantity,
              PeriodDays AS periodDays, SpecSnapshot AS specSnapshot,

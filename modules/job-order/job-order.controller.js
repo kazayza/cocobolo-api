@@ -683,7 +683,7 @@ async function approveExecution(req, res) {
           .input('specSnapshot', sql.NVarChar(sql.MAX), line.specSnapshot)
           .input('componentSnapshot', sql.NVarChar(sql.MAX), line.componentSnapshot)
           .query(`INSERT INTO ExecutionOrderLines
-                    (ExecutionOrderId, ProductId, ProductName, AlternativeId,
+                    (ExecutionOrderId, ProductID, ProductName, AlternativeId,
                      AlternativeName, Quantity, PeriodDays, SpecSnapshot,
                      ComponentSnapshot)
                   VALUES (@orderId, @productId, @productName, @alternativeId,

@@ -278,9 +278,9 @@ async function buildCards(pool, products, auth) {
   const names = await userDisplayNames(pool);
   const notesByProduct = new Map();
   const notesResult = await pool.request().query(`
-    SELECT ProductId, ChangedBy, ChangedAt, ChangeReason
+    SELECT ProductID AS ProductId, ChangedBy, ChangedAt, ChangeReason
     FROM PriceHistory
-    WHERE ProductId IN (${inList(productIds)}) AND PriceType = 'FactoryInquiry'
+    WHERE ProductID IN (${inList(productIds)}) AND PriceType = 'FactoryInquiry'
     ORDER BY ChangedAt
   `);
   for (const row of notesResult.recordset || []) {
@@ -300,9 +300,9 @@ async function buildCards(pool, products, auth) {
   const changesByProduct = new Map();
   const refusalByProduct = new Map();
   const changesResult = await pool.request().query(`
-    SELECT ProductId, PriceType, ChangedBy, ChangedAt, ChangeReason
+    SELECT ProductID AS ProductId, PriceType, ChangedBy, ChangedAt, ChangeReason
     FROM PriceHistory
-    WHERE ProductId IN (${inList(productIds)})
+    WHERE ProductID IN (${inList(productIds)})
       AND PriceType IN ('JSPiece', 'JSStruct', 'JSNoPrice')
     ORDER BY ChangedAt
   `);
@@ -568,7 +568,7 @@ async function getPricing(productId) {
     .input('id', sql.Int, productId)
     .query(`
       SELECT ChangeReason FROM PriceHistory
-      WHERE ProductId = @id AND PriceType = 'FactoryInquiry' ORDER BY ChangedAt
+      WHERE ProductID = @id AND PriceType = 'FactoryInquiry' ORDER BY ChangedAt
     `);
   const notes = (notesResult.recordset || []).map((r) => {
     const parsed = logic.parseInquiry(r.ChangeReason);
@@ -630,8 +630,8 @@ async function insertHistory(request, row) {
     .input('customerId', sql.Int, row.customerId ?? null)
     .query(`
       INSERT INTO PriceHistory (
-        ProductId, PriceType, OldPrice, NewPrice,
-        ChangedBy, ChangedAt, ChangeReason, CustomerId
+        ProductID, PriceType, OldPrice, NewPrice,
+        ChangedBy, ChangedAt, ChangeReason, CustomerID
       ) VALUES (
         @productId, @priceType, @oldPrice, @newPrice,
         @changedBy, @changedAt, @changeReason, @customerId
@@ -783,7 +783,7 @@ async function closeChangeRequest(productId, username, customerId) {
     .input('id', sql.Int, productId)
     .query(`
       SELECT TOP 1 ChangeReason FROM PriceHistory
-      WHERE ProductId = @id AND PriceType = 'FactoryInquiry'
+      WHERE ProductID = @id AND PriceType = 'FactoryInquiry'
       ORDER BY ChangedAt DESC
     `);
   const last = result.recordset[0];
@@ -858,7 +858,7 @@ async function findChangeRequester(productId, createdBy) {
       .input('id', sql.Int, productId)
       .query(`
         SELECT TOP 1 ChangedBy FROM PriceHistory
-        WHERE ProductId = @id AND ${where}
+        WHERE ProductID = @id AND ${where}
         ORDER BY ChangedAt DESC
       `);
     const by = result.recordset[0]?.ChangedBy;

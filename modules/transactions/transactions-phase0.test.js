@@ -87,15 +87,15 @@ function executeQuery(rawText, p) {
     const u = s.users.find((x) => x.Username === p.username);
     return { recordset: u ? [{ employeeID: u.employeeID }] : [] };
   }
-  if (text.includes('SELECT DefaultBranchId, EmployeeId FROM Users')) {
+  if (text.includes('SELECT DefaultBranchID AS DefaultBranchId, employeeID AS EmployeeId FROM Users')) {
     const u = s.users.find((x) => x.Username === p.username);
     return { recordset: u ? [{ DefaultBranchId: u.DefaultBranchId, EmployeeId: u.EmployeeId }] : [] };
   }
-  if (text.includes('SELECT BranchId FROM Employees')) {
+  if (text.includes('SELECT BranchID AS BranchId FROM Employees')) {
     const e = s.employees.find((x) => x.EmployeeID === p.employeeId);
     return { recordset: e ? [{ BranchId: e.BranchId }] : [] };
   }
-  if (text.includes('SELECT BranchId FROM Warehouses')) {
+  if (text.includes('SELECT BranchID AS BranchId FROM Warehouses')) {
     const w = s.warehouses.find((x) => x.WarehouseID === p.warehouseId);
     return { recordset: w ? [{ BranchId: w.BranchId }] : [] };
   }

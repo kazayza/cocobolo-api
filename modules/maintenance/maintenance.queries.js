@@ -1652,7 +1652,7 @@ async function claimDueMarker(action, marker, username, newData) {
     .input('action', sql.NVarChar(100), action)
     .input('marker', sql.NVarChar(200), marker)
     .query(`
-      SELECT TOP 1 AuditId FROM [dbo].[Audit_Log]
+      SELECT TOP 1 AuditID FROM [dbo].[Audit_Log]
       WHERE TableName = 'DeliveryMaintenanceItems'
         AND ActionType = @action AND PrimaryKeyValue = @marker
     `);
