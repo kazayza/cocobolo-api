@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 const policy = require('../../shared/authorization.policy');
 // التفقيط بخوارزمية بلازور نفسها — مصدرها الوحيد وحدة المدفوعات
@@ -83,11 +84,11 @@ function normalizeType(value) {
 function buildWhere(request, filters = {}) {
   const clauses = ['1 = 1'];
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
     clauses.push(`(
-      p.PartyName LIKE @search OR p.Phone LIKE @search
-      OR c.ChargeDescription LIKE @search
-      OR linked.ReferenceNumber LIKE @search OR applied.ReferenceNumber LIKE @search
+      ${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search
+      OR ${normSql('c.ChargeDescription')} LIKE @search
+      OR ${normSql('linked.ReferenceNumber')} LIKE @search OR ${normSql('applied.ReferenceNumber')} LIKE @search
       OR CAST(c.ChargeID AS NVARCHAR(30)) LIKE @search
     )`);
   }
@@ -255,8 +256,8 @@ async function getLookups({ search = '', partyId = null, invoiceSearch = '' } = 
   const term = String(search || '').trim();
   let partiesWhere = '1 = 1';
   if (term) {
-    partiesRequest.input('search', sql.NVarChar(200), `%${term}%`);
-    partiesWhere = `(PartyName LIKE @search OR Phone LIKE @search OR Phone2 LIKE @search)`;
+    partiesRequest.input('search', sql.NVarChar(200), likePattern(term));
+    partiesWhere = `(${normSql('PartyName')} LIKE @search OR ${normSql('Phone')} LIKE @search OR ${normSql('Phone2')} LIKE @search)`;
   }
   const partiesResult = await partiesRequest.query(`
     SELECT TOP 40 PartyID, PartyName, Phone, Address
@@ -277,8 +278,8 @@ async function getLookups({ search = '', partyId = null, invoiceSearch = '' } = 
       .input('partyId', sql.Int, assertId(partyId, 'معرّف العميل'));
     let invoiceWhere = '';
     if (String(invoiceSearch || '').trim()) {
-      invoiceRequest.input('invoiceSearch', sql.NVarChar(200), `%${String(invoiceSearch).trim()}%`);
-      invoiceWhere = `AND (ReferenceNumber LIKE @invoiceSearch OR CAST(TransactionID AS NVARCHAR(30)) LIKE @invoiceSearch)`;
+      invoiceRequest.input('invoiceSearch', sql.NVarChar(200), likePattern(String(invoiceSearch).trim()));
+      invoiceWhere = `AND (${normSql('ReferenceNumber')} LIKE @invoiceSearch OR CAST(TransactionID AS NVARCHAR(30)) LIKE @invoiceSearch)`;
     }
     const invoiceResult = await invoiceRequest.query(`
       SELECT TOP 40 TransactionID, ReferenceNumber, TransactionDate,

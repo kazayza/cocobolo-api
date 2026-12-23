@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // تسجيل بصمة خام (BiometricLog)
 // تسجيل بصمة خام
@@ -486,8 +487,8 @@ async function getAllExemptions(filters = {}) {
   }
 
   if (filters.employeeName) {
-    request.input('employeeName', sql.NVarChar(200), `%${String(filters.employeeName).trim()}%`);
-    query += ` AND e.FullName LIKE @employeeName`;
+    request.input('employeeName', sql.NVarChar(200), likePattern(String(filters.employeeName).trim()));
+    query += ` AND ${normSql('e.FullName')} LIKE @employeeName`;
   }
 
   if (filters.employeeId) {
@@ -496,8 +497,8 @@ async function getAllExemptions(filters = {}) {
   }
 
   if (filters.reasonCode) {
-    request.input('reasonCode', sql.NVarChar(200), `%${String(filters.reasonCode).trim()}%`);
-    query += ` AND x.ReasonCode LIKE @reasonCode`;
+    request.input('reasonCode', sql.NVarChar(200), likePattern(String(filters.reasonCode).trim()));
+    query += ` AND ${normSql('x.ReasonCode')} LIKE @reasonCode`;
   }
 
   if (filters.isDeducted != null) {
@@ -772,8 +773,8 @@ async function getAdvancedReport(filters) {
 
   // 2️⃣ فلتر البحث بالاسم (للمدير)
   if (filters.employeeName) {
-    request.input('empName', sql.NVarChar(100), `%${filters.employeeName}%`); // % للبحث الجزئي
-    query += ` AND e.FullName LIKE @empName`;
+    request.input('empName', sql.NVarChar(100), likePattern(filters.employeeName)); // % للبحث الجزئي
+    query += ` AND ${normSql('e.FullName')} LIKE @empName`;
   }
 
   // 3️⃣ فلتر الموظف المحدد (لو موظف عادي، بنجيب بياناته هو بس)
@@ -1032,12 +1033,12 @@ async function getRawBiometricLogs({ dateFrom = null, dateTo = null, searchText 
   const text = searchText != null ? String(searchText).trim() : '';
   if (text) {
     const empResult = await pool.request()
-      .input('search', sql.NVarChar(200), `%${text}%`)
+      .input('search', sql.NVarChar(200), likePattern(text))
       .query(`
         SELECT BioEmployeeID
         FROM Employees
         WHERE BioEmployeeID IS NOT NULL
-          AND (FullName LIKE @search OR Department LIKE @search)
+          AND (${normSql('FullName')} LIKE @search OR ${normSql('Department')} LIKE @search)
       `);
     codes = empResult.recordset.map((r) => r.BioEmployeeID);
     if (codes.length === 0) {

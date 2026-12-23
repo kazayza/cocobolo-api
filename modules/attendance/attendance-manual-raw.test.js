@@ -4,6 +4,7 @@
 // التشغيل: node --test modules/attendance/attendance-manual-raw.test.js
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { normalizeForSearch } = require('../../shared/arabic-search');
 
 const state = { store: null, mainQueryCount: 0, txLog: [] };
 let nextAttendanceId;
@@ -82,9 +83,11 @@ function executeQuery(rawText, p) {
   }
   // بحث الموظفين للسجل الخام
   if (text.includes('BioEmployeeID IS NOT NULL')) {
-    const needle = String(p.search || '').replace(/%/g, '');
+    // الاستعلام الحقيقي يطبّع العمود بـ normSql والنمط بـ likePattern؛
+    // المحاكاة تطبّع الطرفين بنفس الدالة حتى تلتقي الصيغتان.
+    const needle = normalizeForSearch(String(p.search || '').replace(/%/g, ''));
     const rows = s.employees
-      .filter((e) => e.BioEmployeeID != null && (e.FullName.includes(needle) || e.Department.includes(needle)))
+      .filter((e) => e.BioEmployeeID != null && (normalizeForSearch(e.FullName).includes(needle) || normalizeForSearch(e.Department).includes(needle)))
       .map((e) => ({ BioEmployeeID: e.BioEmployeeID }));
     return { recordset: rows };
   }

@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // جلب شيفتات موظف
 async function getShiftsByEmployee(employeeId) {
@@ -53,7 +54,7 @@ async function createShift(data) {
   // 2. إضافة الشيفت الجديد + كود البصمة
   const result = await pool.request()
     .input('employeeId', sql.Int, data.employeeId)
-    .input('shiftType', sql.VarChar(20), data.shiftType)
+    .input('shiftType', sql.NVarChar(20), data.shiftType)
     .input('startTime', sql.VarChar(8), data.startTime)
     .input('endTime', sql.VarChar(8), data.endTime)
     .input('effectiveFrom', sql.DateTime, data.effectiveFrom)
@@ -125,7 +126,7 @@ async function updateShift(shiftId, data) {
 
   await pool.request()
     .input('id', sql.Int, shiftId)
-    .input('shiftType', sql.VarChar(20), data.shiftType)
+    .input('shiftType', sql.NVarChar(20), data.shiftType)
     .input('startTime', sql.VarChar(8), data.startTime)
     .input('endTime', sql.VarChar(8), data.endTime)
     .input('effectiveFrom', sql.DateTime, data.effectiveFrom)
@@ -257,14 +258,14 @@ async function searchShifts(filters) {
 
   // فلترة بنوع الشيفت
   if (filters.shiftType && filters.shiftType !== 'الكل') {
-    request.input('shiftType', sql.VarChar(20), filters.shiftType);
+    request.input('shiftType', sql.NVarChar(20), filters.shiftType);
     query += ` AND s.ShiftType = @shiftType`;
   }
 
   // فلترة باسم الموظف
   if (filters.employeeName) {
-    request.input('empName', sql.NVarChar(100), `%${filters.employeeName}%`);
-    query += ` AND e.FullName LIKE @empName`;
+    request.input('empName', sql.NVarChar(100), likePattern(filters.employeeName));
+    query += ` AND ${normSql('e.FullName')} LIKE @empName`;
   }
 
   query += ` ORDER BY s.EffectiveFrom DESC, e.FullName`;
@@ -327,6 +328,115 @@ async function getMySchedule(userId, year, month) {
 
 
 
+// Module K — تصدير الشيفتات: أعمدة ExportToExcelAsync في الويب
+// (م/الموظف/القسم/كود البصمة/النوع/البدء/الانتهاء/المدة/الراحة/
+// البدء/الانتهاء/الحالة) بفلاتر البحث نفسها.
+async function exportShifts(filters = {}) {
+  const pool = await connectDB();
+  const request = pool.request();
+  let query = `
+    SELECT s.EmployeeShiftID, e.FullName AS EmployeeName, e.Department,
+           s.BiometricCode, s.ShiftType,
+           FORMAT(CAST(s.StartTime AS DATETIME), 'HH:mm') AS StartTime,
+           FORMAT(CAST(s.EndTime AS DATETIME), 'HH:mm') AS EndTime,
+           s.OffDay1, s.OffDay2,
+           FORMAT(s.EffectiveFrom, 'yyyy/MM/dd') AS EffectiveFrom,
+           FORMAT(s.EffectiveTo, 'yyyy/MM/dd') AS EffectiveTo,
+           CASE WHEN s.EffectiveTo IS NULL
+                  OR CAST(s.EffectiveTo AS DATE) >= CAST(GETDATE() AS DATE)
+                THEN 1 ELSE 0 END AS IsActive
+    FROM EmployeeShifts s
+    JOIN Employees e ON s.EmployeeID = e.EmployeeID
+    WHERE 1=1
+  `;
+  if (filters.fromDate && filters.toDate) {
+    request.input('fromDate', sql.Date, filters.fromDate);
+    request.input('toDate', sql.Date, filters.toDate);
+    query += ` AND (s.EffectiveFrom <= @toDate
+      AND (s.EffectiveTo IS NULL OR s.EffectiveTo >= @fromDate))`;
+  }
+  if (filters.shiftType && filters.shiftType !== 'الكل') {
+    request.input('shiftType', sql.NVarChar(20), filters.shiftType);
+    query += ` AND s.ShiftType = @shiftType`;
+  }
+  if (filters.employeeName) {
+    request.input('empName', sql.NVarChar(100), `%${filters.employeeName}%`);
+    query += ` AND e.FullName LIKE @empName`;
+  }
+  if (filters.activeOnly === true || filters.activeOnly === 'true') {
+    query += ` AND (s.EffectiveTo IS NULL
+      OR CAST(s.EffectiveTo AS DATE) >= CAST(GETDATE() AS DATE))`;
+  }
+  query += ` ORDER BY e.FullName, s.EffectiveFrom DESC`;
+  const result = await request.query(query);
+  return result.recordset;
+}
+
+// Module K — استيراد الشيفتات: مرآة ImportFromExcelAsync
+// (موظف نشط بكود البصمة، إغلاق الساري السابق قبل الجديد بيوم،
+// تحذير لكل إغلاق). الصفوف محللة ومتحققة في shifts-hr.js.
+async function importShifts(parsedRows, username) {
+  const pool = await connectDB();
+  const employeesRes = await pool.request().query(`
+    SELECT EmployeeID, FullName, BioEmployeeID FROM Employees
+    WHERE Status = N'نشط' AND BioEmployeeID IS NOT NULL
+  `);
+  const byCode = new Map(
+    employeesRes.recordset.map((e) => [Number(e.BioEmployeeID), e]),
+  );
+  const result = { successCount: 0, errorCount: 0, errors: [], warnings: [] };
+  for (const row of parsedRows) {
+    const employee = byCode.get(row.biometricCode);
+    if (!employee) {
+      result.errors.push(`صف ${row.rowNumber}: لا يوجد موظف بكود البصمة (${row.biometricCode}).`);
+      continue;
+    }
+    const existingRes = await pool.request()
+      .input('employeeId', sql.Int, employee.EmployeeID)
+      .query(`
+        SELECT TOP 1 EmployeeShiftID FROM EmployeeShifts
+        WHERE EmployeeID = @employeeId
+          AND (EffectiveTo IS NULL OR CAST(EffectiveTo AS DATE) >= CAST(GETDATE() AS DATE))
+        ORDER BY EffectiveFrom DESC
+      `);
+    if (existingRes.recordset.length > 0) {
+      await pool.request()
+        .input('employeeId', sql.Int, employee.EmployeeID)
+        .input('effectiveFrom', sql.Date, row.effectiveFrom)
+        .query(`
+          UPDATE EmployeeShifts
+          SET EffectiveTo = DATEADD(DAY, -1, @effectiveFrom)
+          WHERE EmployeeID = @employeeId
+            AND (EffectiveTo IS NULL OR CAST(EffectiveTo AS DATE) >= CAST(GETDATE() AS DATE))
+        `);
+      result.warnings.push(`صف ${row.rowNumber}: تم إغلاق الشيفت السابق للموظف (${employee.FullName}).`);
+    }
+    if (row.isOvernight) {
+      result.warnings.push(`صف ${row.rowNumber}: شيفت ليلي غير آمن في حساب الحضور الحالي كما في الويب.`);
+    }
+    await pool.request()
+      .input('employeeId', sql.Int, employee.EmployeeID)
+      .input('biometricCode', sql.Int, row.biometricCode)
+      .input('shiftType', sql.NVarChar(20), row.shiftType)
+      .input('startTime', sql.VarChar(8), row.startTime)
+      .input('endTime', sql.VarChar(8), row.endTime)
+      .input('effectiveFrom', sql.Date, row.effectiveFrom)
+      .input('effectiveTo', sql.Date, row.effectiveTo)
+      .input('createdBy', sql.NVarChar(50), username)
+      .query(`
+        INSERT INTO EmployeeShifts
+          (EmployeeID, BiometricCode, ShiftType, StartTime, EndTime,
+           EffectiveFrom, EffectiveTo, CreatedBy, CreatedAt)
+        VALUES (@employeeId, @biometricCode, @shiftType,
+                CAST(@startTime AS TIME), CAST(@endTime AS TIME),
+                @effectiveFrom, @effectiveTo, @createdBy, GETDATE())
+      `);
+    result.successCount++;
+  }
+  result.errorCount = result.errors.length;
+  return result;
+}
+
 module.exports = {
   getShiftsByEmployee,
   getCurrentShift,
@@ -336,5 +446,7 @@ module.exports = {
   getShiftDeleteInfo,
   getEmployeesWithCurrentShift,
   searchShifts,
-  getMySchedule
+  getMySchedule,
+  exportShifts,
+  importShifts
 };

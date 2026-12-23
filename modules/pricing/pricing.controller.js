@@ -409,7 +409,15 @@ async function getPriceHistory(req, res) {
   try {
     const { id } = req.params;
     const history = await pricingQueries.getProductPriceHistory(id);
-    return res.json(history);
+    // صفوف سعر البيع لقائمة السماح الستة فقط (بوابة المسار مطالبة
+    // عرض قائمة الأسعار وحدها لا تكفي)؛ صفوف التكلفة تبقى.
+    const scoped = policy.products.canViewSalePrice(req.auth)
+      ? history
+      : history.filter((row) => {
+        const type = String(row.PriceType || '');
+        return !type.includes('SalePrice') && !type.endsWith('_Sale');
+      });
+    return res.json(scoped);
   } catch (err) {
     console.error('خطأ في جلب تاريخ الأسعار:', err);
     return errorResponse(res, 'فشل تحميل تاريخ الأسعار', 500, err.message);

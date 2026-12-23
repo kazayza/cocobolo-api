@@ -22,7 +22,11 @@ router.delete('/users/:id', controller.deleteUser);
 
 // ── الصلاحيات ───────────────────────────────────────────────
 router.get('/permissions', controller.listPermissions);
+router.post('/permissions', controller.createPermission);
+router.put('/permissions/:id', controller.updatePermission);
+router.delete('/permissions/:id', controller.deletePermission);
 router.get('/users/:id/permissions', controller.getUserPermissions);
 router.put('/users/:id/permissions', controller.saveUserPermissions);
+router.post('/users/:id/permissions/copy', controller.copyUserPermissions);
 
 module.exports = router;

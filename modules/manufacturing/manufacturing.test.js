@@ -1,7 +1,8 @@
-// اختبارات التصنيع (Phase C) — منطق نقي بلا قاعدة بيانات حية:
-// بوابات الأدوار، سلسلة الاعتمادات الأربعة، إنهاء المرحلة، تغيير
-// التاريخ وتسلسله، الخامات المتوقعة، مستقبلو الإشعارات ونصوصها،
-// خانات الصور وبصماتها، وحالة العينة.
+// اختبارات التصنيع — منطق نقي بلا قاعدة بيانات حية:
+// بوابات الأدوار، سلسلة الاعتمادات، بدء المرحلة وبوابة سابقاتها
+// وإنهاؤها وإبلاغ تعذرها، خطط الصيانة واعتماداتها الثلاثة،
+// العدّادات الموحدة، تغيير التاريخ وتسلسله، الخامات المتوقعة،
+// مستقبلو الإشعارات ونصوصها وروابطها، خانات الصور، وحالة العينة.
 // التشغيل: node --test modules/manufacturing/manufacturing.test.js
 
 const { test } = require('node:test');
@@ -185,18 +186,11 @@ test('الإنهاء لمسؤول المرحلة أو إدارة المصنع و
   );
 });
 
-test('إنهاء مرحلة لم تبدأ يشترط مواعيدها ومسؤوليها، وبلا مسؤول جودة لا إنهاء', () => {
+test('لا إنهاء لمرحلة لم تبدأ، وبلا مسؤول جودة لا إنهاء', () => {
   const pending = stage({ status: 'Pending', actualStart: null, actualEnd: null });
-  assert.equal(
-    logic.completeDecision(pending, { auth: auth('User', 7), planStatus: 'Saved' }).ok,
-    true,
-  );
-  assert.equal(
-    logic.completeDecision(
-      stage({ status: 'Pending', plannedStart: null, plannedEnd: null }),
-      { auth: auth('User', 7), planStatus: 'Saved' },
-    ).status,
-    409,
+  assert.deepEqual(
+    logic.completeDecision(pending, { auth: auth('User', 7), planStatus: 'Saved' }),
+    { ok: false, status: 409, message: 'المرحلة ليست جارية.' },
   );
   assert.equal(
     logic.completeDecision(
@@ -458,4 +452,347 @@ test('المرحلة الجارية في القائمة وحالة القسم', 
   assert.equal(logic.currentStageName([stage({ status: 'Done', qualityStatus: 'Approved', productionApprovedAt: 'x', factoryApprovedAt: 'x', executionApprovedAt: 'x' })]), null);
   assert.equal(logic.deptStateOf(stage({ status: 'Started', plannedEnd: '2026-12-01' }), new Date('2026-12-03')), 'late');
   assert.equal(logic.deptStateOf(stage(), new Date('2026-12-03')), 'waiting');
+});
+
+
+// ═══════════════ بدء المرحلة وبوابة السابقات ═══════════════
+
+const approvedStage = (overrides = {}) => stage({
+  status: 'Done',
+  qualityStatus: 'Approved',
+  productionApprovedAt: '2026-12-06',
+  factoryApprovedAt: '2026-12-06',
+  executionApprovedAt: '2026-12-06',
+  ...overrides,
+});
+
+test('البدء لمسؤول المرحلة أو المديرين، ودور المصنع العام وحده لا يحرّك مرحلة', () => {
+  const pending = stage({ status: 'Pending', actualStart: null, actualEnd: null });
+  const ctx = { planStatus: 'Saved', blockedReason: null };
+  assert.equal(logic.startDecision(pending, { ...ctx, auth: auth('User', 7) }).ok, true);
+  assert.equal(logic.startDecision(pending, { ...ctx, auth: auth('FactoryManager', 9) }).ok, true);
+  assert.equal(logic.startDecision(pending, { ...ctx, auth: auth('Admin', 9) }).ok, true);
+  assert.equal(logic.startDecision(pending, { ...ctx, auth: auth('factory', 9) }).status, 403);
+  assert.equal(logic.startDecision(pending, { ...ctx, auth: auth('User', 9) }).status, 403);
+  assert.equal(policy.manufacturing.canMove(auth('factory')), false);
+  assert.equal(
+    logic.startDecision(stage({ status: 'Started' }), { ...ctx, auth: auth('User', 7) }).message,
+    'المرحلة ليست بانتظار البدء.',
+  );
+  assert.equal(
+    logic.startDecision(
+      stage({ status: 'Pending', plannedStart: null, plannedEnd: null }),
+      { ...ctx, auth: auth('User', 7) },
+    ).message,
+    'المرحلة بلا مدد. مسئولها يكتب البداية والنهاية قبل البدء.',
+  );
+  assert.equal(
+    logic.startDecision(pending, {
+      ...ctx, auth: auth('User', 7), blockedReason: 'لا تبدأ «دهانات» قبل انتهاء واعتماد «نجارة» (لم تنتهِ بعد).',
+    }).status,
+    409,
+  );
+});
+
+test('بوابة التسلسل: لا بدء قبل انتهاء السابقة واكتمال اعتماداتها الأربعة', () => {
+  const carpentry = stage({
+    stageId: 1, stageName: 'نجارة', sortOrder: 1, status: 'Started', actualEnd: null,
+  });
+  const veneer = stage({
+    stageId: 2, stageName: 'قشرة', sortOrder: 2, status: 'Pending',
+    actualStart: null, actualEnd: null,
+  });
+  const reason = logic.startBlockReason(veneer, [carpentry, veneer], null, null, false);
+  assert.equal(reason, 'لا تبدأ «قشرة» قبل انتهاء واعتماد «نجارة» (لم تنتهِ بعد).');
+  const doneNoQuality = { ...carpentry, status: 'Done', qualityStatus: 'Pending' };
+  assert.match(
+    logic.startBlockReason(veneer, [doneNoQuality, veneer], null, null, false),
+    /انتهت وبانتظار اعتماد الجودة/,
+  );
+  const closed = approvedStage({ stageId: 1, stageName: 'نجارة', sortOrder: 1 });
+  assert.equal(logic.startBlockReason(veneer, [closed, veneer], null, null, false), null);
+  assert.deepEqual(
+    logic.gateState(veneer, [closed, veneer], null, null, false),
+    { canStart: true, blockedReason: null, blockers: [] },
+  );
+});
+
+test('الدهان والتنجيد متوازيان في الإنتاج، وما بعدهما ينتظرهما معًا', () => {
+  const paint = stage({
+    stageId: 5, stageName: 'دهان', sortOrder: 5, status: 'Started', actualEnd: null,
+  });
+  const upholstery = stage({
+    stageId: 6, stageName: 'تنجيد', sortOrder: 6, status: 'Pending',
+    actualStart: null, actualEnd: null,
+  });
+  const finishing = stage({
+    stageId: 7, stageName: 'تشطيب', sortOrder: 7, status: 'Pending',
+    actualStart: null, actualEnd: null,
+  });
+  const before = [1, 2, 3, 4].map((n) => approvedStage({
+    stageId: n, stageName: `مرحلة ${n}`, sortOrder: n,
+  }));
+  const plan = [...before, paint, upholstery, finishing];
+  assert.equal(logic.startBlockReason(upholstery, plan, null, null, false), null);
+  const blockers = logic.startBlockers(finishing, plan, null, null, false);
+  assert.deepEqual(blockers.map((b) => b.stageName), ['دهان', 'تنجيد']);
+});
+
+test('الاعتمادات الصريحة وطريقة البدء تحددان السابقات، والصيانة تسلسلية دائمًا', () => {
+  const a = stage({ stageId: 1, stageName: 'نجارة', sortOrder: 1, status: 'Started', actualEnd: null });
+  const b = approvedStage({ stageId: 2, stageName: 'قشرة', sortOrder: 2 });
+  const c = stage({
+    stageId: 3, stageName: 'دهان', sortOrder: 5, status: 'Pending',
+    actualStart: null, actualEnd: null,
+  });
+  // اعتماد صريح على القشرة: سابقاتها هي تمنع أيضًا بالتوسعة المتعدية
+  assert.match(
+    logic.startBlockReason(c, [a, b, c], new Map([[3, [2]]]), null, false),
+    /لا تبدأ «دهان» قبل انتهاء واعتماد «نجارة»/,
+  );
+  // اعتماد صريح على مرحلة معتمدة وحدها يفتح البوابة
+  const closedA = approvedStage({ stageId: 1, stageName: 'نجارة', sortOrder: 1 });
+  const runningB = stage({
+    stageId: 2, stageName: 'قشرة', sortOrder: 2, status: 'Started', actualEnd: null,
+  });
+  assert.equal(
+    logic.startBlockReason(c, [closedA, runningB, c], new Map([[3, [1]]]), null, false),
+    null,
+  );
+  // «مع» القشرة: ينتظر سابقاتها هي
+  const modes = new Map([[3, { mode: 'With', refStageId: 2 }]]);
+  assert.match(
+    logic.startBlockReason(c, [a, b, c], null, modes, false),
+    /لا تبدأ «دهان» قبل انتهاء واعتماد «نجارة»/,
+  );
+  // صيانة: ثلاث اعتمادات تكفي، والتسلسل بلا توازٍ دهان/تنجيد
+  const maintPaint = stage({
+    stageId: 5, stageName: 'دهان', sortOrder: 5, status: 'Done',
+    qualityStatus: 'Approved',
+    productionApprovedAt: '2026-12-20', factoryApprovedAt: '2026-12-20',
+    executionApprovedAt: null,
+  });
+  const maintUpholstery = stage({
+    stageId: 6, stageName: 'تنجيد', sortOrder: 6, status: 'Pending',
+    actualStart: null, actualEnd: null,
+  });
+  assert.equal(logic.fullyClosed(maintPaint, true), true);
+  assert.equal(logic.fullyClosed(maintPaint, false), false);
+  assert.equal(
+    logic.startBlockReason(maintUpholstery, [maintPaint, maintUpholstery], null, null, true),
+    null,
+  );
+  const runningPaint = { ...maintPaint, status: 'Started', qualityStatus: 'Pending' };
+  assert.match(
+    logic.startBlockReason(maintUpholstery, [runningPaint, maintUpholstery], null, null, true),
+    /لا تبدأ «تنجيد» قبل انتهاء واعتماد «دهان»/,
+  );
+});
+
+test('إبلاغ التعذر بنفس بوابة التحريك وبسبب مكتوب', () => {
+  const s = stage({ status: 'Started' });
+  assert.equal(
+    logic.unableDecision(s, { auth: auth('User', 7), planStatus: 'Saved', note: 'تأخر الخشب' }).ok,
+    true,
+  );
+  assert.equal(
+    logic.unableDecision(s, { auth: auth('User', 9), planStatus: 'Saved', note: 'x' }).status,
+    403,
+  );
+  assert.equal(
+    logic.unableDecision(s, { auth: auth('User', 7), planStatus: 'Saved', note: ' ' }).status,
+    400,
+  );
+});
+
+test('أزرار البدء والتعذر في البطاقة تعكس البوابة والصلاحية', () => {
+  const pending = stage({ status: 'Pending', actualStart: null, actualEnd: null });
+  const base = {
+    planStatus: 'Saved', isExecutionSeat: false, canViewPlan: true,
+    hasPendingDateRequest: false, canEditMaterialsStage: false,
+    isMaintenance: false, blockedReason: null,
+  };
+  const worker = logic.stageActions(pending, { ...base, auth: auth('User', 7) });
+  assert.equal(worker.canStart, true);
+  assert.equal(worker.canReportUnable, true);
+  assert.equal(worker.canComplete, false);
+  const blocked = logic.stageActions(pending, {
+    ...base, auth: auth('User', 7), blockedReason: 'لا تبدأ «دهانات» قبل انتهاء واعتماد «نجارة» (لم تنتهِ بعد).',
+  });
+  assert.equal(blocked.canStart, false);
+  assert.match(blocked.blockedReason, /لا تبدأ/);
+  const stranger = logic.stageActions(pending, { ...base, auth: auth('Sales', 9) });
+  assert.equal(stranger.canStart, false);
+  assert.equal(stranger.canReportUnable, false);
+});
+
+// ═══════════════ خطة الصيانة ═══════════════
+
+test('تمييز خطة الصيانة ورقمها ومتحمّل تكلفتها بلا مبالغ', () => {
+  assert.equal(logic.isMaintenancePlan({ planKind: 'Maintenance', maintenanceId: 2 }), true);
+  assert.equal(logic.isMaintenancePlan({ planKind: 'Production', executionOrderId: 92 }), false);
+  assert.equal(logic.planNumber({ planKind: 'Maintenance', maintenanceId: 2 }), 'صيانة #2');
+  assert.equal(logic.planNumber({ executionOrderId: 92 }), 'EXE-00092');
+  assert.equal(logic.costBearerName('Company'), 'على الشركة');
+  assert.equal(logic.costBearerName('Client'), 'على العميل');
+  assert.equal(logic.costBearerName(null), null);
+});
+
+test('اعتمادات الصيانة ثلاثة: لا تنفيذ، والأدمن يعتمد بدل المديرين', () => {
+  const s = stage();
+  const ctx = { isMaintenance: true, isExecutionSeat: true };
+  assert.equal(
+    logic.approvalDecision('execution', s, { ...ctx, auth: auth('ExecutionEngineer', 9) }).status,
+    403,
+  );
+  assert.equal(logic.approvalDecision('factory', s, { ...ctx, auth: auth('Admin', 9) }).ok, true);
+  assert.equal(logic.approvalDecision('production', s, { ...ctx, auth: auth('Admin', 9) }).ok, true);
+  assert.equal(
+    logic.approvalDecision('factory', s, { auth: auth('Admin', 9) }).status,
+    403,
+  );
+  const actions = logic.stageActions(s, {
+    auth: auth('Admin', 9), planStatus: 'Saved', isMaintenance: true,
+    isExecutionSeat: true, canViewPlan: true,
+    hasPendingDateRequest: false, canEditMaterialsStage: false,
+  });
+  assert.equal(actions.canApproveExecution, false);
+  assert.equal(actions.canApproveFactory, true);
+  assert.equal(actions.canRequestDateChange, false);
+});
+
+test('رؤية خطة الصيانة بأدوار المتابعة أو صلاحية العرض لشخص بعينه', () => {
+  assert.equal(policy.manufacturing.canViewMaintenancePlan(auth('DeliveryOfficer')), true);
+  assert.equal(policy.manufacturing.canViewMaintenancePlan(auth('Sales')), true);
+  assert.equal(policy.manufacturing.canViewMaintenancePlan(auth('Account')), false);
+  const granted = auth('HrOperation', 9);
+  granted.claims = new Set(['frmDeliveryMaintenance:View']);
+  assert.equal(policy.manufacturing.canViewMaintenancePlan(granted), true);
+  const planGranted = auth('HrOperation', 9);
+  planGranted.claims = new Set(['frm_ProductionPlans:View']);
+  assert.equal(policy.manufacturing.canViewAllPlans(planGranted), true);
+  assert.equal(policy.manufacturing.canViewAllPlans(auth('HrOperation', 9)), false);
+});
+
+// ═══════════════ العدّادات الموحدة ═══════════════
+
+test('عدّادات الخطة: المنجز منتهٍ معتمد بالكامل فقط والنسبة منه', () => {
+  const today = new Date('2026-12-22');
+  const stages = [
+    approvedStage({ stageId: 1, sortOrder: 1 }),
+    stage({ stageId: 2, sortOrder: 2 }), // منتهية بانتظار الجودة
+    stage({
+      stageId: 3, sortOrder: 3, status: 'Started', actualEnd: null,
+      plannedStart: '2026-12-20', plannedEnd: '2026-12-21',
+    }), // جارية متأخرة
+    stage({
+      stageId: 4, sortOrder: 4, status: 'Pending',
+      actualStart: null, actualEnd: null,
+      plannedStart: '2026-12-25', plannedEnd: '2026-12-27',
+    }),
+  ];
+  const counters = logic.planCounters(stages, false, today);
+  assert.equal(counters.stagesTotal, 4);
+  assert.equal(counters.stagesCompleted, 1);
+  assert.equal(counters.stagesAwaitingApproval, 1);
+  assert.equal(counters.stagesAwaitingQuality, 1);
+  assert.equal(counters.stagesRunning, 1);
+  assert.equal(counters.stagesLate, 1);
+  assert.equal(counters.progressPercent, 25);
+});
+
+test('عدّادات قائمة الخطط ومتابعة المراحل بتعريفات بلازور', () => {
+  const today = new Date('2026-12-22');
+  const summaries = [
+    {
+      isMaintenance: false, isFinished: false, isLate: true,
+      deliveryDate: '2026-12-25',
+      counters: { stagesRunning: 1, stagesAwaitingApproval: 0 },
+    },
+    {
+      isMaintenance: true, isFinished: false, isLate: false,
+      deliveryDate: '2026-12-28',
+      counters: { stagesRunning: 0, stagesAwaitingApproval: 2 },
+    },
+    {
+      isMaintenance: false, isFinished: true, isLate: false,
+      deliveryDate: '2026-12-23',
+      counters: { stagesRunning: 0, stagesAwaitingApproval: 0 },
+    },
+  ];
+  assert.deepEqual(logic.plansCounters(summaries, today), {
+    total: 3, maintenance: 1, running: 1, late: 1,
+    dueThisWeek: 2, awaitingApproval: 1, finished: 1,
+  });
+  const rows = [
+    stage({
+      stageId: 1, status: 'Started', actualEnd: null,
+      plannedStart: '2026-12-20', plannedEnd: '2026-12-21',
+    }),
+    stage({ stageId: 2 }), // بانتظار الجودة والمديرين
+    { ...approvedStage({ stageId: 3 }), isMaintenance: true },
+    stage({
+      stageId: 4, status: 'Pending', actualStart: null, actualEnd: null,
+      plannedStart: '2027-01-05', plannedEnd: '2027-01-07',
+    }),
+  ];
+  assert.deepEqual(logic.followCounters(rows, today), {
+    total: 2, everything: 4, late: 1, quality: 1,
+    managers: 1, running: 0, maintenance: 1,
+  });
+});
+
+// ═══════════════ إشعارات الصيانة والتعذر وروابطها ═══════════════
+
+test('إشعار إنهاء مرحلة الصيانة بنص الخدمة ورابط خطتها مباشرة', () => {
+  const notices = logic.notifyFinishStage({
+    isMaintenance: true, planId: 19, stageName: 'دهان',
+    qualityUsername: 'quality1', executionUsernames: ['exec1'],
+  });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].title, 'بانتظار الاعتماد');
+  assert.equal(
+    notices[0].message,
+    'مرحلة صيانة «دهان» انتهت وبانتظار اعتماد الجودة والمديرين.',
+  );
+  assert.deepEqual(notices[0].targets, ['ProductionManager', 'FactoryManager']);
+  assert.equal(notices[0].formName, 'factory/maintenance-plans');
+  assert.equal(notices[0].relatedTable, 'ProductionPlans');
+  assert.equal(notices[0].relatedId, 19);
+});
+
+test('إشعارات الإنتاج تفتح الخطة برقم أمر التنفيذ لا رقم المرحلة', () => {
+  const notices = logic.notifyFinishStage({
+    executionOrderId: 92, planId: 7, stageName: 'نجارة',
+    qualityUsername: 'quality1', executionUsernames: ['exec1'],
+  });
+  for (const notice of notices) {
+    assert.equal(notice.formName, 'factory/production-plans');
+    assert.equal(notice.relatedTable, 'ExecutionOrders');
+    assert.equal(notice.relatedId, 92);
+  }
+  const quality = logic.notifyQualityApproved({
+    executionOrderId: 92, planId: 7, stageName: 'نجارة',
+  });
+  assert.equal(quality[0].relatedId, 92);
+});
+
+test('إبلاغ التعذر لمدير الإنتاج وعمليات الموارد البشرية بنص بلازور', () => {
+  const notices = logic.notifyUnable({
+    executionOrderId: 92, planId: 7, stageName: 'نجارة', note: 'تأخر الخشب',
+  });
+  assert.equal(notices[0].title, 'طلب تعذر');
+  assert.equal(
+    notices[0].message,
+    'EXE-00092: نجارة — تأخر الخشب لا يغيّر تاريخ التنفيذ.',
+  );
+  assert.deepEqual(notices[0].targets, ['ProductionManager', 'HrOperation']);
+  assert.equal(notices[0].relatedId, 92);
+  const maintenance = logic.notifyUnable({
+    isMaintenance: true, maintenanceId: 2, planId: 19,
+    stageName: 'دهان', note: 'نقص الدهان',
+  });
+  assert.match(maintenance[0].message, /^صيانة #2: دهان/);
+  assert.equal(maintenance[0].formName, 'factory/maintenance-plans');
+  assert.equal(maintenance[0].relatedId, 19);
 });

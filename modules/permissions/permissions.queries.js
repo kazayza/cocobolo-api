@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // 1. إضافة طلب إذن جديد
 // 1. إضافة طلب إذن جديد (مع حساب المدة أوتوماتيك)
@@ -88,8 +89,8 @@ async function getPermissionsList(filters) {
   }
   
   if (filters.employeeName) {
-    request.input('empName', sql.NVarChar(100), `%${filters.employeeName}%`);
-    query += ` AND e.FullName LIKE @empName`;
+    request.input('empName', sql.NVarChar(100), likePattern(filters.employeeName));
+    query += ` AND ${normSql('e.FullName')} LIKE @empName`;
   }
 
   query += ` ORDER BY p.PermissionDate DESC, p.CreatedAt DESC`;

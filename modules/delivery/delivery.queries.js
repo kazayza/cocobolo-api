@@ -1,7 +1,9 @@
 const crypto = require('crypto');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 const { sql, connectDB } = require('../../core/database');
 const policy = require('../../shared/authorization.policy');
 const dates = require('../../shared/delivery-dates');
+const maintenanceLogic = require('../maintenance/maintenance.logic');
 
 const ACTION_PERMISSION_REQUEST = 'DeliveryPermissionRequest';
 const ACTION_PERMISSION_GRANTED = 'DeliveryPermissionGranted';
@@ -95,10 +97,10 @@ function buildWhere(request, filters = {}, { includeStatus = true } = {}) {
     clauses.push(`CAST(${dateColumn} AS DATE) <= @dateTo`);
   }
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
     clauses.push(`(
-      p.PartyName LIKE @search OR p.Phone LIKE @search OR p.Phone2 LIKE @search
-      OR t.ReferenceNumber LIKE @search
+      ${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search OR ${normSql('p.Phone2')} LIKE @search
+      OR ${normSql('t.ReferenceNumber')} LIKE @search
       OR CAST(t.TransactionID AS NVARCHAR(30)) LIKE @search
     )`);
   }
@@ -650,8 +652,8 @@ async function getDailySheetByLines(filters = {}, auth = null) {
   const candRequest = pool.request();
   let searchClause = '';
   if (filters.search && String(filters.search).trim()) {
-    candRequest.input('sheetSearch', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
-    searchClause = `AND (p.PartyName LIKE @sheetSearch OR p.Phone LIKE @sheetSearch OR t.ReferenceNumber LIKE @sheetSearch)`;
+    candRequest.input('sheetSearch', sql.NVarChar(200), likePattern(String(filters.search).trim()));
+    searchClause = `AND (${normSql('p.PartyName')} LIKE @sheetSearch OR ${normSql('p.Phone')} LIKE @sheetSearch OR ${normSql('t.ReferenceNumber')} LIKE @sheetSearch)`;
   }
   const candResult = await candRequest.query(`
     SELECT TOP 500 t.TransactionID, t.ReferenceNumber, t.TransactionDate, t.DueDate,
@@ -2103,34 +2105,12 @@ async function getHomeUpcomingDeliveries(auth) {
 
 
 // ════════════════════════════════════════════════════════════════════
-// Local role/claim predicates mirroring Blazor DeliveryPermissions.cs
-// for maintenance + schedule-change (shared policy file is not edited
-// by this cluster; these mirror exactly):
-//  CanViewMaintenance        DeliveryPermissions.cs — Admin/AccountManager/
-//                            ProductionManager/FactoryManager/DeliveryOfficer
-//                            or claim frmDeliveryMaintenance:View
-//  CanTransitionMaintenance  Admin/ProductionManager/FactoryManager or :Edit
-//  CanCloseByReplacement     transition roles + AccountManager
-//  CanCloseByCredit          Admin/AccountManager only (also gates Cancel)
-//  CanReclassifyMaintenance  Admin/AccountManager/ProductionManager
-//  CanSeeRepairCost          Admin/AccountManager/ProductionManager/FactoryManager
-//  CanRequestScheduleChange  DeliveryOfficer/ProductionManager ONLY (roles)
-//  CanDecideScheduleChange   Admin/GeneralManager/AccountManager
-//                            (DeliveryPermissions.cs — SAL-08)
+// بوابات الصيانة من مصدر واحد: modules/maintenance/maintenance.logic
+// (مرآة DeliveryPermissions.cs + MaintenanceStagePlanService في
+// بلازور 301b3e9، ومنها عرض HrManager/Sales وصلاحية العرض فقط).
+// طلبات تعديل المواعيد تبقى بوابتاها في الملف نفسه.
 // ════════════════════════════════════════════════════════════════════
-function _normRole(value) { return String(value || '').toLowerCase().replace(/[\s_-]+/g, ''); }
-function _isRole(auth, ...roles) { const c = _normRole(auth?.role); return roles.some((r) => c === _normRole(r)); }
-function _hasClaim(auth, claim) { return auth?.claims instanceof Set && auth.claims.has(claim); }
-const maintPerms = {
-  canView: (a) => _isRole(a, 'Admin', 'AccountManager', 'ProductionManager', 'FactoryManager', 'DeliveryOfficer') || _hasClaim(a, 'frmDeliveryMaintenance:View'),
-  canTransition: (a) => _isRole(a, 'Admin', 'ProductionManager', 'FactoryManager') || _hasClaim(a, 'frmDeliveryMaintenance:Edit'),
-  canCloseByReplacement: (a) => maintPerms.canTransition(a) || _isRole(a, 'AccountManager'),
-  canCloseByCredit: (a) => _isRole(a, 'Admin', 'AccountManager'),
-  canReclassify: (a) => _isRole(a, 'Admin', 'AccountManager', 'ProductionManager'),
-  canSeeRepairCost: (a) => _isRole(a, 'Admin', 'AccountManager', 'ProductionManager', 'FactoryManager'),
-  canRequestSchedule: (a) => _isRole(a, 'DeliveryOfficer', 'ProductionManager'),
-  canDecideSchedule: (a) => _isRole(a, 'Admin', 'GeneralManager', 'AccountManager'),
-};
+const maintPerms = maintenanceLogic.perms;
 const MAINT_TERMINAL = ['Redelivered', 'ClosedByReplacement', 'ClosedByCredit', 'Cancelled'];
 const MISSING_SCHEDULE_MSG = 'جداول طلبات تعديل المواعيد غير مهيأة بعد — برجاء تشغيل سكربت delivery-schedule-requests.sql أولًا.';
 function isMissingStorageError(error) {
@@ -2150,174 +2130,9 @@ async function insertAuditFor(transaction, { table, key, action, username, oldDa
     `);
 }
 
-// ── Item 5 (Pkg2): delivery maintenance queue — mirror of Blazor
-// DeliveryMaintenanceService.GetQueueAsync (Services/DeliveryMaintenanceService.cs:55):
-// non-voided, in-loop only unless includeTerminal, ordered in-loop first
-// (oldest first) then terminal by ClosedAt desc, cap 500. Repair cost is
-// nulled for roles outside CanSeeRepairCost; charge amount is nulled for
-// users without CanSeeAmounts (app amount rule).
-async function getMaintenanceQueue(filters = {}, auth = null) {
-  const pool = await connectDB();
-  try {
-    const request = pool.request();
-    const clauses = ['m.IsVoided = 0'];
-    if (!filters.includeTerminal) {
-      clauses.push(`m.Status IN (${MAINTENANCE_IN_LOOP.map((x) => `N'${x}'`).join(', ')})`);
-    }
-    if (filters.status) { request.input('mStatus', sql.NVarChar(30), String(filters.status)); clauses.push('m.Status = @mStatus'); }
-    if (filters.reasonClass) { request.input('mReason', sql.NVarChar(30), String(filters.reasonClass)); clauses.push('m.ReasonClass = @mReason'); }
-    if (filters.search && String(filters.search).trim()) {
-      request.input('mSearch', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
-      clauses.push('(t.ReferenceNumber LIKE @mSearch OR p.PartyName LIKE @mSearch OR pr.ProductName LIKE @mSearch)');
-    }
-    const result = await request.query(`
-      SELECT TOP 1000 m.MaintenanceId, m.DeliveryItemId, m.DeliveryId, m.TransactionId, m.TransactionDetailId,
-             m.Quantity, m.ReasonClass, m.IssueDescription, m.Status, m.Billable, m.AdditionalChargeId,
-             m.RepairCost, m.RepairCostNotes, m.HandledByEmployeeId, m.CreatedAt, m.StartedAt, m.ReadyAt,
-             m.ClosedAt, m.StatusBy, m.ResolutionNotes, m.IsVoided,
-             t.ReferenceNumber AS TransactionRef, p.PartyName,
-             pr.ProductName, e.FullName AS HandledByEmployeeName,
-             ac.Status AS ChargeStatus, ac.ChargeAmount
-      FROM DeliveryMaintenanceItems m
-      INNER JOIN Transactions t ON t.TransactionID = m.TransactionId
-      LEFT JOIN Parties p ON p.PartyID = t.PartyID
-      LEFT JOIN TransactionDetails td ON td.DetailID = m.TransactionDetailId
-      LEFT JOIN Products pr ON pr.ProductID = td.ProductID
-      LEFT JOIN Employees e ON e.EmployeeID = m.HandledByEmployeeId
-      LEFT JOIN AdditionalCharges ac ON ac.ChargeID = m.AdditionalChargeId
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY m.CreatedAt
-    `);
-    const canCost = auth ? maintPerms.canSeeRepairCost(auth) : false;
-    const canAmounts = auth ? policy.delivery.canSeeAmounts(auth) : false;
-    const rows = result.recordset.map((r) => {
-      const copy = { ...r };
-      if (!canCost) { copy.RepairCost = null; copy.RepairCostNotes = null; }
-      if (!canAmounts) copy.ChargeAmount = null;
-      copy.IsTerminal = MAINT_TERMINAL.includes(copy.Status);
-      copy.IsInLoop = MAINTENANCE_IN_LOOP.includes(copy.Status);
-      copy.AgeDays = copy.CreatedAt ? Math.max(0, Math.floor((dates.todayOnly() - dates.dateOnly(copy.CreatedAt)) / 86400000)) : 0;
-      return copy;
-    });
-    rows.sort((a, b) => {
-      const ta = a.IsTerminal ? 1 : 0; const tb = b.IsTerminal ? 1 : 0;
-      if (ta !== tb) return ta - tb;
-      if (!a.IsTerminal) return new Date(a.CreatedAt) - new Date(b.CreatedAt);
-      return new Date(b.ClosedAt || 0) - new Date(a.ClosedAt || 0);
-    });
-    return rows.slice(0, 500);
-  } catch (error) {
-    if (isMissingStorageError(error)) return [];
-    throw error;
-  }
-}
-
-// Mirror of DeliveryMaintenanceService transitions (StartAsync:214,
-// MarkReadyAsync:237, MarkUnrepairableAsync:268, CloseByReplacementAsync:288,
-// CloseByCreditAsync:312, CancelAsync:359, ReclassifyAsync:383).
-async function transitionMaintenance(maintenanceId, action, data = {}, auth) {
-  const id = assertId(maintenanceId, 'معرّف سجل الصيانة');
-  const username = auth?.username || 'System';
-  const pool = await connectDB();
-  const transaction = new sql.Transaction(pool);
-  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-  const factory = () => transaction.request();
-  try {
-    const cur = await factory().input('mid', sql.Int, id).query(`
-      SELECT MaintenanceId, TransactionId, TransactionDetailId, Quantity, ReasonClass, Status, Billable, IsVoided
-      FROM DeliveryMaintenanceItems WITH (UPDLOCK, HOLDLOCK) WHERE MaintenanceId = @mid
-    `);
-    const rec = cur.recordset[0];
-    if (!rec) throw Object.assign(new Error('سجل الصيانة غير موجود.'), { statusCode: 404 });
-    if (rec.IsVoided) throw Object.assign(new Error('سجل الصيانة ملغي.'), { statusCode: 409 });
-    if (MAINT_TERMINAL.includes(rec.Status)) {
-      throw Object.assign(new Error(`سجل الصيانة منتهٍ بحالة «${rec.Status}» — لا انتقالات بعدها.`), { statusCode: 409 });
-    }
-    const oldStatus = rec.Status;
-    const oldClass = rec.ReasonClass;
-    let newStatus = oldStatus;
-    let auditAction = 'MaintenanceStatusChanged';
-    const sets = ['StatusBy = @user'];
-    const req = factory();
-    req.input('mid', sql.Int, id).input('user', sql.NVarChar(100), username);
-
-    if (action === 'start') {
-      if (!maintPerms.canTransition(auth)) throw Object.assign(new Error('بدء الصيانة متاح لمدير الإنتاج ومدير المصنع والمدير.'), { statusCode: 403 });
-      if (oldStatus !== 'Pending') throw Object.assign(new Error('بدء الصيانة من حالة «بانتظار الصيانة» فقط.'), { statusCode: 409 });
-      newStatus = 'InProgress'; sets.push('Status = @newStatus', 'StartedAt = GETDATE()');
-      if (data.handledByEmployeeId) { req.input('handledBy', sql.Int, assertId(data.handledByEmployeeId, 'معرّف العامل')); sets.push('HandledByEmployeeId = @handledBy'); }
-    } else if (action === 'ready') {
-      if (!maintPerms.canTransition(auth)) throw Object.assign(new Error('تعليم الجاهزية متاح لمدير الإنتاج ومدير المصنع والمدير.'), { statusCode: 403 });
-      if (!['Pending', 'InProgress'].includes(oldStatus)) throw Object.assign(new Error('الجاهزية من «بانتظار الصيانة» أو «قيد الصيانة» فقط.'), { statusCode: 409 });
-      if (data.repairCost != null) {
-        if (!maintPerms.canSeeRepairCost(auth)) throw Object.assign(new Error('إدخال تكلفة الإصلاح متاح لأدوار الإدارة والحسابات والإنتاج والمصنع فقط.'), { statusCode: 403 });
-        if (num(data.repairCost) < 0) throw Object.assign(new Error('تكلفة الإصلاح لا يمكن أن تكون سالبة.'), { statusCode: 400 });
-        req.input('repairCost', sql.Decimal(18, 2), num(data.repairCost)); sets.push('RepairCost = @repairCost');
-      }
-      if (data.repairCostNotes) { req.input('repairNotes', sql.NVarChar(500), String(data.repairCostNotes).slice(0, 500)); sets.push('RepairCostNotes = @repairNotes'); }
-      if (data.handledByEmployeeId) { req.input('handledBy', sql.Int, assertId(data.handledByEmployeeId, 'معرّف العامل')); sets.push('HandledByEmployeeId = @handledBy'); }
-      newStatus = 'ReadyForRedelivery'; sets.push('Status = @newStatus', 'ReadyAt = GETDATE()');
-    } else if (action === 'unrepairable') {
-      if (!maintPerms.canTransition(auth)) throw Object.assign(new Error('تعليم التعذّر متاح لمدير الإنتاج ومدير المصنع والمدير.'), { statusCode: 403 });
-      newStatus = 'Unrepairable'; sets.push('Status = @newStatus');
-      if (data.notes) { req.input('resNotes', sql.NVarChar(500), String(data.notes).slice(0, 500)); sets.push('ResolutionNotes = @resNotes'); }
-    } else if (action === 'close-replacement') {
-      if (!maintPerms.canCloseByReplacement(auth)) throw Object.assign(new Error('الإغلاق باستبدال متاح للمصنع/الإنتاج/المدير ومدير الحسابات.'), { statusCode: 403 });
-      if (oldStatus !== 'Unrepairable') throw Object.assign(new Error('الإغلاق باستبدال يأتي بعد تعليم «تعذّر إصلاحه» (قرار لكل حالة — D11).'), { statusCode: 409 });
-      newStatus = 'ClosedByReplacement'; sets.push('Status = @newStatus', 'ClosedAt = GETDATE()'); auditAction = 'MaintenanceClosed';
-      if (data.notes) { req.input('resNotes', sql.NVarChar(500), String(data.notes).slice(0, 500)); sets.push('ResolutionNotes = @resNotes'); }
-    } else if (action === 'close-credit') {
-      if (!maintPerms.canCloseByCredit(auth)) throw Object.assign(new Error('الإغلاق بردّ نهائي/رصيد متاح للمدير ومدير الحسابات فقط (قرار مالي الأثر).'), { statusCode: 403 });
-      if (oldStatus !== 'Unrepairable') throw Object.assign(new Error('الإغلاق بردّ نهائي يأتي بعد تعليم «تعذّر إصلاحه» (قرار لكل حالة — D11).'), { statusCode: 409 });
-      newStatus = 'ClosedByCredit'; sets.push('Status = @newStatus', 'ClosedAt = GETDATE()'); auditAction = 'MaintenanceClosed';
-      if (data.notes) { req.input('resNotes', sql.NVarChar(500), String(data.notes).slice(0, 500)); sets.push('ResolutionNotes = @resNotes'); }
-    } else if (action === 'cancel') {
-      if (!maintPerms.canCloseByCredit(auth)) throw Object.assign(new Error('إلغاء طلب الصيانة متاح للمدير ومدير الحسابات.'), { statusCode: 403 });
-      const reason = String(data.reason || '').trim();
-      if (!reason) throw Object.assign(new Error('سبب الإلغاء إلزامي.'), { statusCode: 400 });
-      newStatus = 'Cancelled'; sets.push('Status = @newStatus', 'ClosedAt = GETDATE()');
-      req.input('resNotes', sql.NVarChar(500), reason.slice(0, 500)); sets.push('ResolutionNotes = @resNotes');
-    } else if (action === 'reclassify') {
-      if (!maintPerms.canReclassify(auth)) throw Object.assign(new Error('إعادة تصنيف العيب متاحة للمدير ومدير الحسابات ومدير الإنتاج فقط (D12).'), { statusCode: 403 });
-      const reason = String(data.reason || '').trim();
-      if (!reason) throw Object.assign(new Error('سبب إعادة التصنيف إلزامي — التصنيف يوزّع المسؤولية بين المصنع وعمالة التسليم.'), { statusCode: 400 });
-      const newClass = String(data.newClass || data.reasonClass || '');
-      if (!['ManufacturingDefect', 'HandlingDamage', 'CustomerModification'].includes(newClass)) throw Object.assign(new Error('تصنيف غير معروف.'), { statusCode: 400 });
-      if (oldClass === newClass) throw Object.assign(new Error('السجل مصنّف بهذا التصنيف أصلًا.'), { statusCode: 409 });
-      req.input('newClass', sql.NVarChar(30), newClass);
-      req.input('billable', sql.Bit, newClass === 'CustomerModification' ? 1 : 0);
-      sets.push('ReasonClass = @newClass', 'Billable = @billable');
-      await req.query(`UPDATE DeliveryMaintenanceItems SET ${sets.join(', ')} WHERE MaintenanceId = @mid`);
-      // D12: before/after audit with mandatory reason
-      await insertAuditFor(transaction, {
-        table: 'DeliveryMaintenanceItems', key: id, action: 'MaintenanceReclassified', username,
-        oldData: { ReasonClass: oldClass },
-        newData: { ReasonClass: newClass, Reason: reason, TransactionId: rec.TransactionId, Quantity: rec.Quantity },
-      });
-      await transaction.commit();
-      return { success: true, message: `أُعيد تصنيف الرجوع من «${oldClass}» إلى «${newClass}» ووثّق السبب في التدقيق.`, MaintenanceId: id, TransactionId: rec.TransactionId, Status: oldStatus, ReasonClass: newClass };
-    } else {
-      throw Object.assign(new Error('إجراء صيانة غير معروف.'), { statusCode: 400 });
-    }
-
-    req.input('newStatus', sql.NVarChar(30), newStatus);
-    await req.query(`UPDATE DeliveryMaintenanceItems SET ${sets.join(', ')} WHERE MaintenanceId = @mid`);
-    if (action === 'close-credit') {
-      await recomputeDeliveryProjection(factory, rec.TransactionId);
-    }
-    await insertAuditFor(transaction, {
-      table: 'DeliveryMaintenanceItems', key: id, action: auditAction, username,
-      oldData: { Status: oldStatus },
-      newData: { Status: newStatus, Quantity: rec.Quantity, ReasonClass: rec.ReasonClass, TransactionId: rec.TransactionId },
-    });
-    await transaction.commit();
-    return { success: true, message: 'تم تحديث سجل الصيانة.', MaintenanceId: id, TransactionId: rec.TransactionId, Status: newStatus, PreviousStatus: oldStatus };
-  } catch (error) {
-    try { await transaction.rollback(); } catch (_) {}
-    if (isMissingStorageError(error)) throw Object.assign(new Error('تخزين نتائج التسليم غير مهيأ بعد — برجاء تشغيل سكربت delivery-outcomes.sql.'), { statusCode: 400 });
-    throw error;
-  }
-}
+// طابور الصيانة وانتقالاته انتقلا إلى modules/maintenance
+// (النموذج الجديد كاملًا)؛ مسارات /api/delivery/maintenance
+// القديمة تفوّض إليه في delivery.routes بلا تكرار منطق.
 
 // ── Item 6 (Pkg2): schedule-change requests — mirror of Blazor patch
 // delivery-schedule-requests (SalesDeliveryStatusService Create/Decide/
@@ -2767,8 +2582,7 @@ module.exports = {
   getUpcomingDeliveries,
   getHomeUpcomingDeliveries,
   maintPerms,
-  getMaintenanceQueue,
-  transitionMaintenance,
+  recomputeDeliveryProjection,
   getScheduleChangeRequests,
   createScheduleChangeRequest,
   withdrawScheduleChangeRequest,

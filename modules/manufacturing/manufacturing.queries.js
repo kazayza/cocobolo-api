@@ -1,38 +1,106 @@
 // ============================================================
-// Phase C — استعلامات التصنيع: نفس جداول بلازور بلا أي مخطط جديد.
-// الخطة لأمر تنفيذ معتمد على فاتورة بيع غير ملغاة (LoadListAsync /
-// LoadFollowAsync في بلازور). لا أسعار ولا تكاليف في أي استعلام.
+// استعلامات التصنيع: نفس جداول بلازور بلا أي مخطط جديد.
+// خطة الإنتاج لأمر تنفيذ معتمد على فاتورة بيع غير ملغاة، وخطة
+// الصيانة (PlanKind = Maintenance) لأمر صيانة غير ملغي في جداول
+// ProductionPlans وProductionStages وDeliveryMaintenanceItems —
+// بلا فاتورة ولا أمر تنفيذ وهمي. لا أسعار ولا تكاليف في أي استعلام.
 // ============================================================
 
 const { sql, connectDB } = require('../../core/database');
 const logic = require('./manufacturing.logic');
 
-const PLAN_FROM = `
-  FROM ProductionPlans p
-  INNER JOIN ExecutionOrders o
-    ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
-  INNER JOIN Transactions t
-    ON t.TransactionID = o.TransactionId
-    AND t.TransactionType = 'Sale'
-    AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
-  INNER JOIN Parties party ON party.PartyID = t.PartyID`;
+// أعمدة خطة موحدة للنوعين. قبل سكربت خطة الصيانة (غياب عمودي
+// PlanKind/MaintenanceId) تبقى خطط الإنتاج وحدها كما كانت، وتُعرض
+// حقول الصيانة فارغة — لا خطأ ولا صفوف مخترعة.
+async function planSelect(pool) {
+  const select = await planSelectInner(pool);
+  return { ...select, from: `FROM ProductionPlans p ${select.joins}` };
+}
 
-const PLAN_COLUMNS = `
-  p.PlanId AS planId,
-  p.ExecutionOrderId AS executionOrderId,
-  p.Status AS status,
-  p.CreatedBy AS createdBy,
-  p.CreatedAt AS createdAt,
-  p.SavedBy AS savedBy,
-  p.SavedAt AS savedAt,
-  o.DueDate AS deliveryDate,
-  o.PeriodDays AS periodDays,
-  o.PeerReviewStatus AS peerReviewStatus,
-  o.PeerReviewBy AS peerReviewBy,
-  t.TransactionID AS invoiceId,
-  t.ReferenceNumber AS invoiceNumber,
-  t.PartyID AS partyId,
-  party.PartyName AS clientName`;
+async function planSelectInner(pool) {
+  const maintenance = await columnReady(pool, 'ProductionPlans', 'PlanKind')
+    && await columnReady(pool, 'ProductionPlans', 'MaintenanceId');
+  if (!maintenance) {
+    return {
+      maintenance: false,
+      columns: `
+        p.PlanId AS planId,
+        'Production' AS planKind,
+        CAST(NULL AS int) AS maintenanceId,
+        p.ExecutionOrderId AS executionOrderId,
+        p.Status AS status,
+        p.CreatedBy AS createdBy,
+        p.CreatedAt AS createdAt,
+        p.SavedBy AS savedBy,
+        p.SavedAt AS savedAt,
+        o.DueDate AS deliveryDate,
+        o.PeriodDays AS periodDays,
+        o.PeerReviewStatus AS peerReviewStatus,
+        o.PeerReviewBy AS peerReviewBy,
+        t.TransactionID AS invoiceId,
+        t.ReferenceNumber AS invoiceNumber,
+        t.PartyID AS partyId,
+        party.PartyName AS clientName,
+        CAST(NULL AS nvarchar(1000)) AS issueDescription,
+        CAST(NULL AS nvarchar(20)) AS costBearer,
+        CAST(NULL AS nvarchar(50)) AS maintenanceStatus`,
+      joins: `
+        INNER JOIN ExecutionOrders o
+          ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
+        INNER JOIN Transactions t
+          ON t.TransactionID = o.TransactionId
+          AND t.TransactionType = 'Sale'
+          AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+        INNER JOIN Parties party ON party.PartyID = t.PartyID`,
+      valid: '1 = 1',
+    };
+  }
+  const isMaint = "p.PlanKind = 'Maintenance'";
+  return {
+    maintenance: true,
+    columns: `
+      p.PlanId AS planId,
+      p.PlanKind AS planKind,
+      p.MaintenanceId AS maintenanceId,
+      CASE WHEN ${isMaint} THEN NULL ELSE p.ExecutionOrderId END
+        AS executionOrderId,
+      p.Status AS status,
+      p.CreatedBy AS createdBy,
+      p.CreatedAt AS createdAt,
+      p.SavedBy AS savedBy,
+      p.SavedAt AS savedAt,
+      CASE WHEN ${isMaint} THEN m.DueDate ELSE o.DueDate END AS deliveryDate,
+      o.PeriodDays AS periodDays,
+      o.PeerReviewStatus AS peerReviewStatus,
+      o.PeerReviewBy AS peerReviewBy,
+      CASE WHEN ${isMaint} THEN NULL ELSE t.TransactionID END AS invoiceId,
+      CASE WHEN ${isMaint} THEN NULL ELSE t.ReferenceNumber END
+        AS invoiceNumber,
+      CASE WHEN ${isMaint} THEN m.PartyId ELSE t.PartyID END AS partyId,
+      party.PartyName AS clientName,
+      m.IssueDescription AS issueDescription,
+      m.CostBearer AS costBearer,
+      m.Status AS maintenanceStatus`,
+    joins: `
+      LEFT JOIN ExecutionOrders o
+        ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
+        AND NOT (${isMaint})
+      LEFT JOIN Transactions t
+        ON t.TransactionID = o.TransactionId
+        AND t.TransactionType = 'Sale'
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+      LEFT JOIN DeliveryMaintenanceItems m
+        ON ${isMaint} AND m.MaintenanceId = p.MaintenanceId
+        AND m.IsVoided = 0
+      LEFT JOIN Parties party
+        ON party.PartyID = CASE WHEN ${isMaint} THEN m.PartyId ELSE t.PartyID END`,
+    // خطة صيانة بأمر صيانة قائم، أو خطة إنتاج بأمر معتمد وفاتورة
+    // بيع غير ملغاة — غير ذلك لا يظهر في أي سطح.
+    valid: `((${isMaint}) AND m.MaintenanceId IS NOT NULL)
+      OR (NOT (${isMaint}) AND o.ExecutionOrderId IS NOT NULL
+        AND t.TransactionID IS NOT NULL)`,
+  };
+}
 
 const STAGE_COLUMNS = `
   s.StageId AS stageId,
@@ -256,21 +324,28 @@ async function engineerSeatParties(pool, auth, partyIds, kind) {
 // ─── الخطط ───────────────────────────────────────────────────
 async function listPlans(auth) {
   const pool = await connectDB();
+  const select = await planSelect(pool);
   const result = await pool.request()
     .input('userId', sql.Int, auth.userId)
     .query(`
-      SELECT ${PLAN_COLUMNS},
-        (SELECT TOP 1 a.Status FROM ProductionPlanMeetings m
-          INNER JOIN ProductionPlanAttendees a ON a.MeetingId = m.MeetingId
-          WHERE m.ExecutionOrderId = p.ExecutionOrderId AND a.UserId = @userId)
+      SELECT ${select.columns},
+        (SELECT TOP 1 a.Status FROM ProductionPlanMeetings mtg
+          INNER JOIN ProductionPlanAttendees a ON a.MeetingId = mtg.MeetingId
+          WHERE mtg.ExecutionOrderId = p.ExecutionOrderId AND a.UserId = @userId)
           AS invitationStatus,
         CASE WHEN EXISTS (
-          SELECT 1 FROM ProductionStages s
-          WHERE s.PlanId = p.PlanId
-            AND (s.WorkerUserId = @userId OR s.QualityUserId = @userId)
+          SELECT 1 FROM ProductionStages st
+          WHERE st.PlanId = p.PlanId
+            AND (st.WorkerUserId = @userId OR st.QualityUserId = @userId)
         ) THEN 1 ELSE 0 END AS isStageAssigned
-      ${PLAN_FROM}
-      ORDER BY o.DueDate, p.PlanId`);
+      ${select.from}
+      WHERE ${select.valid}
+        ${select.maintenance
+          ? "AND (p.PlanKind <> 'Maintenance' OR p.Status = 'Saved')"
+          : ''}
+      ORDER BY ${select.maintenance
+        ? "CASE WHEN p.PlanKind = 'Maintenance' THEN m.DueDate ELSE o.DueDate END"
+        : 'o.DueDate'}, p.PlanId`);
   return result.recordset;
 }
 
@@ -290,9 +365,12 @@ async function stagesOfPlans(pool, planIds) {
 }
 
 async function getPlan(pool, planId) {
+  const select = await planSelect(pool);
   const result = await pool.request()
     .input('planId', sql.Int, planId)
-    .query(`SELECT ${PLAN_COLUMNS} ${PLAN_FROM} WHERE p.PlanId = @planId`);
+    .query(`
+      SELECT ${select.columns} ${select.from}
+      WHERE p.PlanId = @planId AND ${select.valid}`);
   return result.recordset[0] || null;
 }
 
@@ -319,13 +397,33 @@ async function getMeeting(pool, executionOrderId) {
   return { ...meeting, attendees: attendeesResult.recordset };
 }
 
-// سياق مرحلة واحدة مع خطتها وأمرها وعميلها (لكل إجراءات المرحلة).
+// سياق مرحلة واحدة مع خطتها ونوعها وعميلها (لكل إجراءات المرحلة).
+// خطة الصيانة بلا أمر تنفيذ ولا فاتورة: الحقول المقابلة فارغة.
 async function getStageContext(pool, stageId) {
-  const result = await pool.request()
-    .input('stageId', sql.Int, stageId)
-    .query(`
-      SELECT ${STAGE_COLUMNS},
+  const select = await planSelect(pool);
+  const planFields = select.maintenance ? `
         p.Status AS planStatus,
+        p.PlanKind AS planKind,
+        p.MaintenanceId AS maintenanceId,
+        CASE WHEN p.PlanKind = 'Maintenance' THEN NULL
+             ELSE p.ExecutionOrderId END AS executionOrderId,
+        CASE WHEN p.PlanKind = 'Maintenance' THEN m.DueDate
+             ELSE o.DueDate END AS deliveryDate,
+        o.CreatedAt AS orderCreatedAt,
+        o.PeerReviewStatus AS peerReviewStatus,
+        o.PeerReviewBy AS peerReviewBy,
+        CASE WHEN p.PlanKind = 'Maintenance' THEN NULL
+             ELSE t.TransactionID END AS invoiceId,
+        CASE WHEN p.PlanKind = 'Maintenance' THEN NULL
+             ELSE t.ReferenceNumber END AS invoiceNumber,
+        CASE WHEN p.PlanKind = 'Maintenance' THEN m.PartyId
+             ELSE t.PartyID END AS partyId,
+        party.PartyName AS clientName,
+        m.IssueDescription AS issueDescription,
+        m.CostBearer AS costBearer` : `
+        p.Status AS planStatus,
+        'Production' AS planKind,
+        CAST(NULL AS int) AS maintenanceId,
         p.ExecutionOrderId AS executionOrderId,
         o.DueDate AS deliveryDate,
         o.CreatedAt AS orderCreatedAt,
@@ -334,17 +432,17 @@ async function getStageContext(pool, stageId) {
         t.TransactionID AS invoiceId,
         t.ReferenceNumber AS invoiceNumber,
         t.PartyID AS partyId,
-        party.PartyName AS clientName
+        party.PartyName AS clientName,
+        CAST(NULL AS nvarchar(1000)) AS issueDescription,
+        CAST(NULL AS nvarchar(20)) AS costBearer`;
+  const result = await pool.request()
+    .input('stageId', sql.Int, stageId)
+    .query(`
+      SELECT ${STAGE_COLUMNS}, ${planFields}
       FROM ProductionStages s
       INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId
-      INNER JOIN ExecutionOrders o
-        ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
-      INNER JOIN Transactions t
-        ON t.TransactionID = o.TransactionId
-        AND t.TransactionType = 'Sale'
-        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
-      INNER JOIN Parties party ON party.PartyID = t.PartyID
-      WHERE s.StageId = @stageId`);
+      ${select.joins}
+      WHERE s.StageId = @stageId AND ${select.valid}`);
   return result.recordset[0] || null;
 }
 
@@ -441,27 +539,39 @@ async function pendingDateRequestStageIds(pool, stageIds) {
 }
 
 // ─── متابعة المراحل وخطة القسم ───────────────────────────────
-// مصدر LoadFollowAsync: مراحل الخطط المحفوظة لأوامر معتمدة.
+// مصدر LoadFollowAsync: مراحل الخطط المحفوظة — إنتاجًا وصيانة —
+// في متابعة واحدة، والصيانة بعلامتها وبلا مبالغ.
 async function followStages() {
   const pool = await connectDB();
-  const result = await pool.request().query(`
-    SELECT ${STAGE_COLUMNS},
+  const select = await planSelect(pool);
+  const planFields = select.maintenance ? `
+      p.PlanKind AS planKind,
+      p.MaintenanceId AS maintenanceId,
+      CASE WHEN p.PlanKind = 'Maintenance' THEN NULL
+           ELSE p.ExecutionOrderId END AS executionOrderId,
+      p.Status AS planStatus,
+      CASE WHEN p.PlanKind = 'Maintenance' THEN m.DueDate
+           ELSE o.DueDate END AS deliveryDate,
+      CASE WHEN p.PlanKind = 'Maintenance' THEN m.PartyId
+           ELSE t.PartyID END AS partyId,
+      party.PartyName AS clientName,
+      m.IssueDescription AS issueDescription` : `
+      'Production' AS planKind,
+      CAST(NULL AS int) AS maintenanceId,
       p.ExecutionOrderId AS executionOrderId,
       p.Status AS planStatus,
       o.DueDate AS deliveryDate,
       t.PartyID AS partyId,
-      party.PartyName AS clientName
+      party.PartyName AS clientName,
+      CAST(NULL AS nvarchar(1000)) AS issueDescription`;
+  const result = await pool.request().query(`
+    SELECT ${STAGE_COLUMNS}, ${planFields}
     FROM ProductionStages s
     INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId AND p.Status = 'Saved'
-    INNER JOIN ExecutionOrders o
-      ON o.ExecutionOrderId = p.ExecutionOrderId AND o.Status = 'Approved'
-    INNER JOIN Transactions t
-      ON t.TransactionID = o.TransactionId
-      AND t.TransactionType = 'Sale'
-      AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
-    INNER JOIN Parties party ON party.PartyID = t.PartyID
+    ${select.joins}
+    WHERE ${select.valid}
     ORDER BY CASE WHEN s.PlannedEnd IS NULL THEN 1 ELSE 0 END,
-             s.PlannedEnd, p.ExecutionOrderId, s.SortOrder, s.StageId`);
+             s.PlannedEnd, p.PlanId, s.SortOrder, s.StageId`);
   return result.recordset;
 }
 
@@ -644,6 +754,28 @@ async function stagePieces(pool, executionOrderId) {
   return pieces;
 }
 
+// خانة صورة مرحلة الصيانة: منتج أمر الصيانة نفسه إن سُجّل،
+// «المنتج بالكامل» — بلا بنود أمر تنفيذ وهمية.
+async function maintenancePiece(pool, maintenanceId) {
+  if (!(Number(maintenanceId) > 0)) return [];
+  const result = await pool.request()
+    .input('maintenanceId', sql.Int, maintenanceId)
+    .query(`
+      SELECT m.ProductId AS productId, pr.ProductName AS productName
+      FROM DeliveryMaintenanceItems m
+      LEFT JOIN Products pr ON pr.ProductID = m.ProductId
+      WHERE m.MaintenanceId = @maintenanceId AND m.IsVoided = 0`);
+  const row = result.recordset[0];
+  if (!row || !(Number(row.productId) > 0)) return [];
+  return [{
+    productId: Number(row.productId),
+    productName: row.productName || 'منتج الصيانة',
+    componentId: null,
+    componentName: 'المنتج بالكامل',
+    quantity: 1,
+  }];
+}
+
 async function stageImages(pool, stageId, imageKind) {
   const result = await pool.request()
     .input('stageId', sql.Int, stageId)
@@ -776,6 +908,47 @@ async function stageDependencies(pool, stageIds) {
   return result.recordset;
 }
 
+// اعتماديات مراحل خطة واحدة خريطةً لبوابة البدء (مرحلة ← سابقاتها).
+async function dependenciesByStage(pool, stageIds) {
+  const map = new Map();
+  const rows = await stageDependencies(pool, stageIds);
+  const wanted = new Set(stageIds.map(Number));
+  for (const row of rows) {
+    if (!wanted.has(Number(row.stageId))) continue;
+    const list = map.get(Number(row.stageId)) || [];
+    list.push(Number(row.dependsOnStageId));
+    map.set(Number(row.stageId), list);
+  }
+  return map;
+}
+
+// تعذرات مفتوحة على مراحل (ProductionExcuses غير المغلقة) للعرض
+// على بطاقة المرحلة كما في صفحة الخطة.
+async function openExcusesOfStages(pool, stageIds) {
+  const byStage = new Map();
+  if (stageIds.length === 0 || !(await tableReady(pool, 'ProductionExcuses'))) {
+    return byStage;
+  }
+  const request = pool.request();
+  const names = stageIds.map((id, i) => {
+    request.input(`id${i}`, sql.Int, id);
+    return `@id${i}`;
+  });
+  const result = await request.query(`
+    SELECT ExcuseId AS excuseId, StageId AS stageId, Note AS note,
+           RequestedBy AS requestedBy, RequestedAt AS requestedAt,
+           Status AS status
+    FROM ProductionExcuses
+    WHERE StageId IN (${names.join(',')}) AND Status <> 'Closed'
+    ORDER BY RequestedAt DESC, ExcuseId DESC`);
+  for (const row of result.recordset) {
+    const list = byStage.get(Number(row.stageId)) || [];
+    list.push(row);
+    byStage.set(Number(row.stageId), list);
+  }
+  return byStage;
+}
+
 // ─── الخامات المتوقعة على مرحلة ──────────────────────────────
 const MATERIAL_COLUMNS = `
   RequestId AS requestId, MeetingId AS meetingId,
@@ -825,6 +998,7 @@ module.exports = {
   sampleState,
   deliveryState,
   stagePieces,
+  maintenancePiece,
   stageImages,
   getImage,
   listDateChangeRequests,
@@ -832,6 +1006,8 @@ module.exports = {
   standardDays,
   startModes,
   stageDependencies,
+  dependenciesByStage,
+  openExcusesOfStages,
   stageMaterials,
   getMaterial,
 };

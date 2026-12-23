@@ -40,7 +40,9 @@ router.post('/stages/:stageId/images', uploadImageMiddleware, controller.uploadI
 router.delete('/stages/:stageId/images/:imageId', controller.deleteImage);
 router.get('/images/:imageId/content', controller.imageContent);
 
-// إنهاء مرحلة واعتمادها وطلب تغيير تاريخها
+// بدء مرحلة وإنهاؤها وإبلاغ تعذرها واعتمادها وطلب تغيير تاريخها
+router.post('/stages/:stageId/start', controller.startStage);
+router.post('/stages/:stageId/unable', controller.reportUnable);
 router.post('/stages/:stageId/complete', controller.completeStage);
 router.post('/stages/:stageId/approve', controller.approveStage);
 router.post('/stages/:stageId/date-change', controller.requestDateChange);

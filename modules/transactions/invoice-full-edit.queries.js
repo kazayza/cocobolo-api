@@ -259,6 +259,19 @@ async function getEditModel(transactionId, auth) {
     }
   }
 
+  // سعر بيع المنتج المقترح في بنود الفاتورة لقائمة السماح الستة
+  // فقط — المصنع يرى فاتورة الشراء ولا يرى بيع منتجاتها أبدًا.
+  if (!policy.products.canViewSalePrice(auth)) {
+    for (const detail of details) {
+      delete detail.SuggestedSalePriceCClass;
+      delete detail.SuggestedSalePrice;
+      delete detail.SuggestedSalePriceElite;
+      delete detail.AlternativeSalePriceCClass;
+      delete detail.AlternativeSalePricePremium;
+      delete detail.AlternativeSalePriceElite;
+    }
+  }
+
   const canProfit = policy.invoices.canViewProfit(auth) && header.TransactionType === 'Sale';
   let profit = null;
   if (canProfit) {

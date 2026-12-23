@@ -211,6 +211,9 @@ async function listPermissions(req, res) {
       description: p.Description,
       category: p.Category,
       formName: p.FormName,
+      usersCount: p.UsersCount || 0,
+      createdBy: p.CreatedBy || null,
+      createdAt: p.CreatedAt || null,
     }));
 
     return successResponse(res, safePermissions, 'تم جلب الصلاحيات بنجاح');
@@ -286,6 +289,69 @@ async function saveUserPermissions(req, res) {
   }
 }
 
+// ═══════════════════════════════════════════════════════════
+// كتالوج الصلاحيات: إنشاء/تعديل/حذف صف + نسخ بين المستخدمين
+// ═══════════════════════════════════════════════════════════
+async function createPermission(req, res) {
+  try {
+    const result = await adminUsersQueries.savePermission(
+      0, req.body || {}, req.auth?.username,
+    );
+    return successResponse(res, result, result.message, 201);
+  } catch (err) {
+    return errorResponse(res, err.statusCode ? err.message : 'تعذر الحفظ',
+      err.statusCode || 500, err.message);
+  }
+}
+
+async function updatePermission(req, res) {
+  try {
+    const result = await adminUsersQueries.savePermission(
+      req.params.id, req.body || {}, req.auth?.username,
+    );
+    return successResponse(res, result, result.message);
+  } catch (err) {
+    return errorResponse(res, err.statusCode ? err.message : 'تعذر الحفظ',
+      err.statusCode || 500, err.message);
+  }
+}
+
+async function deletePermission(req, res) {
+  try {
+    const result = await adminUsersQueries.deletePermission(req.params.id);
+    return successResponse(res, result, result.message);
+  } catch (err) {
+    return errorResponse(res, err.statusCode ? err.message : 'تعذر الحذف',
+      err.statusCode || 500, err.message);
+  }
+}
+
+// POST /api/admin/users/:id/permissions/copy  { sourceUserId }
+async function copyUserPermissions(req, res) {
+  try {
+    const targetId = parseInt(req.params.id, 10);
+    const sourceId = parseInt(req.body?.sourceUserId, 10);
+    if (!targetId || !sourceId) {
+      return errorResponse(res, 'معرّف مستخدم غير صالح', 400);
+    }
+    if (targetId === sourceId) {
+      return errorResponse(res, 'اختر مستخدمًا آخر للنسخ منه', 400);
+    }
+    const [target, source] = await Promise.all([
+      adminUsersQueries.getUserById(targetId),
+      adminUsersQueries.getUserById(sourceId),
+    ]);
+    if (!target || !source) return notFoundResponse(res, 'المستخدم غير موجود');
+    const result = await adminUsersQueries.copyUserPermissions(
+      sourceId, targetId, req.auth?.username || 'System',
+    );
+    return successResponse(res, result, result.message);
+  } catch (err) {
+    console.error('❌ copyUserPermissions:', err.message);
+    return errorResponse(res, 'تعذر نسخ الصلاحيات', 500, err.message);
+  }
+}
+
 module.exports = {
   listUsers,
   getUser,
@@ -295,4 +361,8 @@ module.exports = {
   listPermissions,
   getUserPermissions,
   saveUserPermissions,
+  createPermission,
+  updatePermission,
+  deletePermission,
+  copyUserPermissions,
 };

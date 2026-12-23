@@ -1,6 +1,11 @@
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
 const shiftsController = require('./shifts.controller');
+const uploadShifts = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
 const { authenticate, requirePolicy } = require('../../core/auth.middleware');
 const policies = require('../../shared/authorization.policy');
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
@@ -9,6 +14,7 @@ const policies = require('../../shared/authorization.policy');
 const canCreateShift = requirePolicy(policies.shifts.canCreate, 'غير مصرح لك بإضافة وردية');
 const canEditShift = requirePolicy(policies.shifts.canEdit, 'غير مصرح لك بتعديل وردية');
 const canDeleteShift = requirePolicy(policies.shifts.canDelete, 'غير مصرح لك بحذف وردية');
+const canExportShifts = requirePolicy(policies.shifts.canExport, 'غير مصرح لك بتصدير الورديات');
 router.use(authenticate);
 
 // ===================================
@@ -18,6 +24,11 @@ router.use(authenticate);
 router.get('/status', shiftsController.getEmployeesShiftsStatus);
 
 router.get('/search', shiftsController.search);
+
+// Module K — تصدير/قالب/استيراد Excel (الاستيراد ببوابة الإنشاء)
+router.get('/export', canExportShifts, shiftsController.exportExcel);
+router.get('/import-template', shiftsController.importTemplate);
+router.post('/import', canCreateShift, uploadShifts.single('file'), shiftsController.importExcel);
 
 // جلب جدول الموظف (للتقويم)
 // GET /api/shifts/my-schedule/:userId?year=2025&month=2

@@ -1,4 +1,9 @@
 const { sql, connectDB } = require('../../core/database');
+const {
+  NO_BRANCH, NO_BRANCH_NAME, parseBranchKey, effectiveBranchKey,
+  computeNet, absenceLateDeductions, validateBranchSelection, buildBranchProgress,
+} = require('./payroll-branch');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // جلب كل المرتبات — مطابق 100% لـ PayrollService.GetPayrollsAsync في البلازور
 // يستثني دفعات خارج الراتب ([OFFPAYROLL]) ويستخدم نفس الفلتر: PayrollMonth / MonthFrom-To / BranchId عبر Employee
@@ -10,17 +15,20 @@ async function getPayrollByMonth(payrollMonth, extra = {}) {
     request.input('payrollMonth', sql.Char(7), String(payrollMonth).trim());
     where += ` AND p.PayrollMonth = @payrollMonth`;
   }
-  if (extra.branchId) {
-    request.input('branchId', sql.Int, parseInt(extra.branchId, 10));
-    where += ` AND e.BranchID = @branchId`;
+  // Module K: فلتر الفرع على اللقطة أولًا (p.BranchID) ثم فرع
+  // الموظف الحالي للصفوف القديمة غير المختومة؛ صفر = «بدون فرع».
+  const branchKey = parseBranchKey(extra.branchId);
+  if (branchKey !== null && !Number.isNaN(branchKey)) {
+    request.input('branchId', sql.Int, branchKey);
+    where += ` AND COALESCE(p.BranchID, e.BranchID, 0) = @branchId`;
   }
   if (extra.paymentStatus) {
     request.input('paymentStatus', sql.NVarChar(30), extra.paymentStatus);
     where += ` AND p.PaymentStatus = @paymentStatus`;
   }
   if (extra.searchText) {
-    request.input('searchText', sql.NVarChar(100), `%${extra.searchText}%`);
-    where += ` AND (e.FullName LIKE @searchText OR e.Department LIKE @searchText OR e.JobTitle LIKE @searchText)`;
+    request.input('searchText', sql.NVarChar(100), likePattern(extra.searchText));
+    where += ` AND (${normSql('e.FullName')} LIKE @searchText OR ${normSql('e.Department')} LIKE @searchText OR ${normSql('e.JobTitle')} LIKE @searchText)`;
   }
   const result = await request.query(`
       SELECT 
@@ -32,12 +40,15 @@ async function getPayrollByMonth(payrollMonth, extra = {}) {
         ISNULL(p.AbsenceDeduction,0)+ISNULL(p.LateDeduction,0)+ISNULL(p.LoanDeduction,0)+ISNULL(p.PenaltyDeduction,0) AS TotalDeductions,
         p.NetSalary,
         p.PaymentStatus, p.PaymentDate, p.Notes,
-        p.WorkingDaysInMonth, p.PresentDays, p.AbsenceDays, p.LateMinutesTotal,
-        e.FullName AS EmployeeName, e.Department, e.JobTitle, e.BranchID,
-        b.BranchNameAr AS BranchName
+        p.WorkingDaysInMonth, p.PresentDays, p.AbsenceDays, p.LateMinutesTotal, p.IsManualAttendance,
+        e.FullName AS EmployeeName, e.Department, e.JobTitle,
+        COALESCE(p.BranchID, e.BranchID, 0) AS BranchID,
+        p.BranchID AS PayrollBranchID, e.BranchID AS EmployeeBranchID,
+        CASE WHEN COALESCE(p.BranchID, e.BranchID, 0) = 0 THEN N'بدون فرع'
+             ELSE b.BranchNameAr END AS BranchName
       FROM Payroll p
       INNER JOIN Employees e ON p.EmployeeID = e.EmployeeID
-      LEFT JOIN Branches b ON e.BranchID = b.BranchID
+      LEFT JOIN Branches b ON COALESCE(p.BranchID, e.BranchID) = b.BranchID
       ${where}
       ORDER BY p.PayrollMonth DESC, e.FullName
     `);
@@ -58,7 +69,7 @@ async function getPayrollMonths() {
 }
 
 // إحصائيات الرواتب — مطابقة لـ PayrollService.GetStatsAsync (تستثني OffPayroll)
-async function getPayrollStats(month) {
+async function getPayrollStats(month, branchId = null) {
   const pool = await connectDB();
   const request = pool.request();
   let where = `WHERE (Notes IS NULL OR CHARINDEX(N'[OFFPAYROLL]', Notes) = 0)`;
@@ -66,15 +77,22 @@ async function getPayrollStats(month) {
     request.input('month', sql.Char(7), month);
     where += ` AND PayrollMonth = @month`;
   }
+  const branchKey = parseBranchKey(branchId);
+  const branchJoin = branchKey !== null && !Number.isNaN(branchKey)
+    ? ' INNER JOIN Employees e ON Payroll.EmployeeID = e.EmployeeID' : '';
+  if (branchJoin) {
+    request.input('branchId', sql.Int, branchKey);
+    where += ` AND COALESCE(Payroll.BranchID, e.BranchID, 0) = @branchId`;
+  }
   const result = await request.query(`
-      SELECT 
+      SELECT
         COUNT(*) AS TotalCount,
         ISNULL(SUM(NetSalary),0) AS TotalNetThisMonth,
         SUM(CASE WHEN PaymentStatus=N'قيد المراجعة' THEN 1 ELSE 0 END) AS ReviewCount,
         SUM(CASE WHEN PaymentStatus=N'معتمد' THEN 1 ELSE 0 END) AS ApprovedCount,
         SUM(CASE WHEN PaymentStatus=N'مدفوع' THEN 1 ELSE 0 END) AS PaidCount,
         SUM(CASE WHEN PaymentStatus NOT IN (N'مدفوع',N'ملغي') THEN 1 ELSE 0 END) AS PendingCount
-      FROM Payroll ${where}
+      FROM Payroll${branchJoin} ${where}
     `);
   // إضافات منفصلة — تعريف بلازور (GetStatsAsync): مجموع بنود
   // PayrollDetails المنفصلة (PaymentType='Separate') على رواتب
@@ -83,6 +101,7 @@ async function getPayrollStats(month) {
   // صفر أصلًا، فكان الرقم خاطئًا في الاتجاهين.
   const offReq = pool.request();
   if (month && month !== 'all') offReq.input('month2', sql.Char(7), month);
+  if (branchJoin) offReq.input('branchId2', sql.Int, branchKey);
   const off = await offReq.query(`
     SELECT ISNULL(SUM(d.Amount),0) AS TotalSeparateBonuses
     FROM PayrollDetails d
@@ -90,6 +109,7 @@ async function getPayrollStats(month) {
     WHERE d.PaymentType = 'Separate'
       AND (p.Notes IS NULL OR CHARINDEX(N'[OFFPAYROLL]', p.Notes) = 0)
       ${month && month !== 'all' ? 'AND p.PayrollMonth = @month2' : ''}
+      ${branchJoin ? 'AND COALESCE(p.BranchID, (SELECT e2.BranchID FROM Employees e2 WHERE e2.EmployeeID = p.EmployeeID), 0) = @branchId2' : ''}
   `);
   const stats = result.recordset[0] || {};
   stats.TotalSeparateBonuses = off.recordset[0]?.TotalSeparateBonuses || 0;
@@ -321,7 +341,21 @@ function isPayrollReviewer(auth) {
 
 function assertPayrollReviewer(auth) {
   if (!isPayrollReviewer(auth)) {
-    throw payrollError('ليس لديك صلاحية اعتماد/صرف الرواتب', 403);
+    throw payrollError('ليس لديك صلاحية اعتماد الرواتب؛ الاعتماد للأدمن ومدير الحسابات فقط', 403);
+  }
+}
+
+// Module K — الصرف أوسع من الاعتماد بخطوة واحدة: Admin و
+// AccountManager والمحاسب (Account/Accountant) — CanPayPayroll.
+function isPayrollPayer(auth) {
+  const role = normRole(auth?.role);
+  return role === 'admin' || role === 'accountmanager'
+    || role === 'account' || role === 'accountant';
+}
+
+function assertPayrollPayer(auth) {
+  if (!isPayrollPayer(auth)) {
+    throw payrollError('ليس لديك صلاحية صرف الرواتب؛ الصرف للأدمن ومدير الحسابات والمحاسب', 403);
   }
 }
 
@@ -461,18 +495,15 @@ async function getAttendance(pool, employeeId, month) {
 async function calculateOne(pool, employeeId, month) {
   const empRes = await pool.request()
     .input('employeeId', sql.Int, employeeId)
-    .query(`SELECT EmployeeID, FullName, Department, CurrentSalaryBase FROM Employees WHERE EmployeeID = @employeeId`);
+    .query(`SELECT EmployeeID, FullName, Department, BranchID, CurrentSalaryBase FROM Employees WHERE EmployeeID = @employeeId`);
   const emp = empRes.recordset[0];
   if (!emp) throw payrollError(`الموظف ${employeeId} غير موجود`, 404);
 
   const basic = Number(emp.CurrentSalaryBase || 0);
   const att = await getAttendance(pool, employeeId, month);
   const workDays = att.workDays > 0 ? att.workDays : await getWorkingDays(pool, employeeId, month);
-  const dayRate = workDays > 0 ? basic / workDays : 0;
-  const minRate = workDays > 0 ? basic / workDays / 8 / 60 : 0;
-  const absDays = Math.max(0, workDays - att.presentDays);
-  const absDed = round2(dayRate * absDays);
-  const lateDed = round2(minRate * att.lateMinutes);
+  const { absenceDays: absDays, absenceDeduction: absDed, lateDeduction: lateDed } =
+    absenceLateDeductions({ basic, workDays, presentDays: att.presentDays, lateMinutes: att.lateMinutes });
 
   const loanRes = await pool.request()
     .input('employeeId', sql.Int, employeeId)
@@ -530,13 +561,21 @@ async function calculateOne(pool, employeeId, month) {
     `);
   const existing = existingRes.recordset[0] || null;
 
-  // صافي بلازور (PayrollDto): الأساسي + الحافز − (غياب + تأخير + سلف + جزاءات)
-  const totalDeductions = round2(absDed + lateDed + loanDeduction + penaltyDeduction);
+  // صافي بلازور (PayrollDto): الأساسي + مكافآت داخل الراتب
+  // − (غياب + تأخير + سلف + جزاءات). المكافأة اليدوية تُضاف عند
+  // الحفظ من شاشة المعالجة؛ الحساب الآلي يبدأ بها صفرًا.
+  const { gross, totalDeductions, net } = computeNet({
+    basic, bonusInPayroll: 0, absence: absDed, late: lateDed,
+    loan: loanDeduction, penalty: penaltyDeduction,
+  });
   return {
     EmployeeID: employeeId,
     EmployeeName: emp.FullName,
     Department: emp.Department,
+    BranchID: effectiveBranchKey(null, emp.BranchID),
+    BranchName: effectiveBranchKey(null, emp.BranchID) === NO_BRANCH ? NO_BRANCH_NAME : null,
     BasicSalary: basic,
+    BonusInPayroll: 0,
     WorkingDaysInMonth: workDays,
     PresentDays: att.presentDays,
     AbsenceDays: absDays,
@@ -548,20 +587,26 @@ async function calculateOne(pool, employeeId, month) {
     LoanItems: loanItems,
     PenaltyDeduction: penaltyDeduction,
     PenaltyItems: penaltyItems,
-    GrossSalary: basic,
+    GrossSalary: gross,
     TotalDeductions: totalDeductions,
-    NetSalary: round2(basic - totalDeductions),
+    NetSalary: net,
     HasExistingPayroll: existing != null,
     ExistingPayrollID: existing?.PayrollID ?? null,
     Warning: existing ? `راتب مسجل (${existing.PaymentStatus})` : null,
   };
 }
 
-async function calculateMonth(month) {
+async function calculateMonth(month, branchKey = null) {
   const pool = await connectDB();
-  const idsRes = await pool.request().query(`
+  const request = pool.request();
+  let branchWhere = '';
+  if (branchKey !== null && branchKey !== undefined) {
+    request.input('branchId', sql.Int, branchKey);
+    branchWhere = ' AND COALESCE(BranchID, 0) = @branchId';
+  }
+  const idsRes = await request.query(`
     SELECT EmployeeID FROM Employees
-    WHERE Status = N'نشط' OR Status = 'Active'
+    WHERE (Status = N'نشط' OR Status = 'Active')${branchWhere}
     ORDER BY Department, FullName
   `);
   const results = [];
@@ -577,9 +622,58 @@ async function calculateMonth(month) {
 
 // SaveOnlyAsync:395 — حفظ جماعي كتشغيل PendingReview، مع تخطي
 // المسجل سابقًا وصفر الأساسي، وتفاصيل غياب/تأخير/سلف/جزاءات — معاملة واحدة.
-async function saveRun(month, username) {
-  const calculations = await calculateMonth(month);
-  const selected = calculations.filter((c) => !c.HasExistingPayroll && !c.Warning?.startsWith('خطأ'));
+// Module K: الفرع إلزامي (صفر = «بدون فرع»)، وitems اختيارية
+// لتحديد المختارين ومكافأة داخل الراتب لكل موظف كما في شاشة
+// معالجة الويب: [{employeeId, bonusInPayroll, bonusDescription}].
+// بلا items يُحفظ كل نشطي الفرع غير المسجلين كما كان.
+async function saveRun(month, username, branchKey = null, items = null) {
+  if (branchKey === null || branchKey === undefined || Number.isNaN(branchKey)) {
+    throw payrollError('اختر الفرع أولًا قبل معالجة المرتبات.');
+  }
+  const pool0 = await connectDB();
+  let branchName = NO_BRANCH_NAME;
+  if (branchKey > 0) {
+    const branchRes = await pool0.request()
+      .input('branchId', sql.Int, branchKey)
+      .query('SELECT BranchNameAr FROM Branches WHERE BranchID = @branchId');
+    if (!branchRes.recordset[0]) throw payrollError('الفرع المختار غير موجود.');
+    branchName = branchRes.recordset[0].BranchNameAr;
+  }
+  const bonusByEmployee = new Map();
+  let selectedIds = null;
+  if (Array.isArray(items) && items.length > 0) {
+    selectedIds = [];
+    for (const item of items) {
+      const employeeId = Number(item?.employeeId ?? item?.EmployeeID);
+      if (!Number.isInteger(employeeId) || employeeId <= 0) {
+        throw payrollError('يوجد موظف غير صالح في قائمة المعالجة.');
+      }
+      const bonus = Number(item?.bonusInPayroll ?? item?.BonusInPayroll ?? 0);
+      if (!Number.isFinite(bonus) || bonus < 0) {
+        throw payrollError('قيمة مكافأة داخل الراتب غير صالحة.');
+      }
+      selectedIds.push(employeeId);
+      bonusByEmployee.set(employeeId, {
+        amount: round2(bonus),
+        description: String(item?.bonusDescription || 'مكافأة داخل الراتب').slice(0, 255),
+      });
+    }
+    // تحقق خادمي كالويب: كل مختار من فرع الكشف وإلا رُفض الكل
+    const empRes = await pool0.request().query(
+      `SELECT EmployeeID, BranchID FROM Employees
+       WHERE EmployeeID IN (${selectedIds.join(',')})`,
+    );
+    const byId = {};
+    for (const row of empRes.recordset) byId[row.EmployeeID] = row.BranchID;
+    const branchError = validateBranchSelection(
+      selectedIds, byId, branchKey, { [branchKey]: branchName },
+    );
+    if (branchError) throw payrollError(branchError);
+  }
+  const calculations = await calculateMonth(month, branchKey);
+  const selected = calculations.filter((c) => !c.HasExistingPayroll
+    && !c.Warning?.startsWith('خطأ')
+    && (selectedIds === null || selectedIds.includes(c.EmployeeID)));
   if (selected.length === 0) throw payrollError('لم يتم اختيار أي موظف');
 
   const pool = await connectDB();
@@ -590,10 +684,11 @@ async function saveRun(month, username) {
       .input('month', sql.Char(7), month)
       .input('notes', sql.NVarChar(500), `تم إنشاء كشف الرواتب وإرساله للمراجعة بواسطة ${username}`)
       .input('createdBy', sql.NVarChar(50), username)
+      .input('branchId', sql.Int, branchKey)
       .query(`
-        INSERT INTO PayrollRuns (PayrollMonth, Status, Notes, CreatedBy, CreatedAt)
+        INSERT INTO PayrollRuns (PayrollMonth, Status, Notes, CreatedBy, CreatedAt, BranchID)
         OUTPUT INSERTED.RunID
-        VALUES (@month, 'PendingReview', @notes, @createdBy, GETDATE())
+        VALUES (@month, 'PendingReview', @notes, @createdBy, GETDATE(), @branchId)
       `);
     const runId = runRes.recordset[0].RunID;
 
@@ -604,13 +699,18 @@ async function saveRun(month, username) {
 
     for (const calc of selected) {
       if (!calc.BasicSalary) continue; // صفر الأساسي يُتخطى كما في بلازور
-      const netVal = round2(calc.BasicSalary - calc.TotalDeductions);
+      const bonus = bonusByEmployee.get(calc.EmployeeID)?.amount || 0;
+      const { gross: grossVal, net: netVal } = computeNet({
+        basic: calc.BasicSalary, bonusInPayroll: bonus,
+        absence: calc.AbsenceDeduction, late: calc.LateDeduction,
+        loan: calc.LoanDeduction, penalty: calc.PenaltyDeduction || 0,
+      });
 
       const payrollRes = await new sql.Request(transaction)
         .input('employeeId', sql.Int, calc.EmployeeID)
         .input('month', sql.Char(7), month)
         .input('basicSalary', sql.Decimal(18, 2), calc.BasicSalary)
-        .input('bonusInPayroll', sql.Decimal(18, 2), 0)
+        .input('bonusInPayroll', sql.Decimal(18, 2), bonus)
         .input('allowances', sql.Decimal(18, 2), 0)
         .input('deductions', sql.Decimal(18, 2), calc.TotalDeductions)
         .input('absenceDeduction', sql.Decimal(18, 2), calc.AbsenceDeduction)
@@ -624,6 +724,7 @@ async function saveRun(month, username) {
         .input('isManual', sql.Bit, calc.IsManualAttendance)
         .input('status', sql.NVarChar(20), PAYROLL_STATUS.PendingReview)
         .input('runId', sql.Int, runId)
+        .input('branchId', sql.Int, branchKey)
         .input('createdBy', sql.NVarChar(50), username)
         .query(`
           INSERT INTO Payroll (
@@ -631,7 +732,7 @@ async function saveRun(month, username) {
             Allowances, Deductions, AbsenceDeduction, LateDeduction,
             LoanDeduction, PenaltyDeduction, WorkingDaysInMonth,
             PresentDays, AbsenceDays, LateMinutesTotal, IsManualAttendance,
-            PaymentStatus, PayrollRunID, CreatedBy, CreatedAt
+            PaymentStatus, PayrollRunID, BranchID, CreatedBy, CreatedAt
           )
           OUTPUT INSERTED.PayrollID
           VALUES (
@@ -639,12 +740,19 @@ async function saveRun(month, username) {
             @allowances, @deductions, @absenceDeduction, @lateDeduction,
             @loanDeduction, @penaltyDeduction, @workingDays,
             @presentDays, @absenceDays, @lateMinutes, @isManual,
-            @status, @runId, @createdBy, GETDATE()
+            @status, @runId, @branchId, @createdBy, GETDATE()
           )
         `);
       const payrollId = payrollRes.recordset[0].PayrollID;
 
       const details = [];
+      if (bonus > 0) {
+        details.push({
+          type: 'BonusInPayroll',
+          description: bonusByEmployee.get(calc.EmployeeID)?.description || 'مكافأة داخل الراتب',
+          amount: bonus, isDeduction: 0,
+        });
+      }
       if (calc.AbsenceDeduction > 0) {
         details.push({ type: 'AbsenceDeduction', description: `خصم غياب ${calc.AbsenceDays} يوم`, amount: calc.AbsenceDeduction });
       }
@@ -666,10 +774,11 @@ async function saveRun(month, username) {
           .input('detailType', sql.NVarChar(50), d.type)
           .input('description', sql.NVarChar(255), d.description)
           .input('amount', sql.Decimal(18, 2), d.amount)
+          .input('isDeduction', sql.Bit, d.isDeduction === 0 ? 0 : 1)
           .input('createdBy', sql.NVarChar(50), username)
           .query(`
             INSERT INTO PayrollDetails (PayrollID, DetailType, DetailDescription, Amount, IsDeduction, PaymentType, CreatedBy, CreatedAt)
-            VALUES (@payrollId, @detailType, @description, @amount, 1, 'InPayroll', @createdBy, GETDATE())
+            VALUES (@payrollId, @detailType, @description, @amount, @isDeduction, 'InPayroll', @createdBy, GETDATE())
           `);
       }
 
@@ -687,7 +796,7 @@ async function saveRun(month, username) {
           `);
       }
 
-      sumGross += calc.BasicSalary;
+      sumGross += grossVal;
       sumDed += calc.TotalDeductions;
       sumNet += netVal;
       count++;
@@ -709,7 +818,10 @@ async function saveRun(month, username) {
       `);
 
     await transaction.commit();
-    return { runId, count, totalGross: round2(sumGross), totalDeductions: round2(sumDed), totalNet: round2(sumNet) };
+    return {
+      runId, count, branchId: branchKey, branchName,
+      totalGross: round2(sumGross), totalDeductions: round2(sumDed), totalNet: round2(sumNet),
+    };
   } catch (err) {
     try { await transaction.rollback(); } catch (_) {}
     throw err;
@@ -717,21 +829,28 @@ async function saveRun(month, username) {
 }
 
 // GetRunsAsync:1203 — تستثني تشغيلات خارج الراتب
-async function getRuns(month = null) {
+async function getRuns(month = null, branchId = null) {
   const pool = await connectDB();
   const request = pool.request();
   let query = `
-    SELECT RunID, PayrollMonth, Status, TotalEmployees, TotalGross,
-           TotalDeductions, TotalNet, CashBoxID, ProcessedBy, ProcessedAt,
-           CreatedBy, CreatedAt
-    FROM PayrollRuns
-    WHERE (Notes IS NULL OR CHARINDEX(N'[OFFPAYROLL]', Notes) = 0)
+    SELECT r.RunID, r.PayrollMonth, r.Status, r.TotalEmployees, r.TotalGross,
+           r.TotalDeductions, r.TotalNet, r.CashBoxID, r.ProcessedBy, r.ProcessedAt,
+           r.CreatedBy, r.CreatedAt, r.BranchID,
+           CASE WHEN r.BranchID = 0 THEN N'بدون فرع' ELSE b.BranchNameAr END AS BranchName
+    FROM PayrollRuns r
+    LEFT JOIN Branches b ON r.BranchID = b.BranchID
+    WHERE (r.Notes IS NULL OR CHARINDEX(N'[OFFPAYROLL]', r.Notes) = 0)
   `;
   if (month) {
     request.input('month', sql.Char(7), month);
-    query += ` AND PayrollMonth = @month`;
+    query += ` AND r.PayrollMonth = @month`;
   }
-  query += ` ORDER BY CreatedAt DESC`;
+  const branchKey = parseBranchKey(branchId);
+  if (branchKey !== null && !Number.isNaN(branchKey)) {
+    request.input('branchId', sql.Int, branchKey);
+    query += ` AND r.BranchID = @branchId`;
+  }
+  query += ` ORDER BY r.CreatedAt DESC`;
   const result = await request.query(query);
   return result.recordset.map((r) => ({
     RunID: r.RunID,
@@ -746,7 +865,50 @@ async function getRuns(month = null) {
     ProcessedAt: r.ProcessedAt,
     CreatedBy: r.CreatedBy,
     CreatedAt: r.CreatedAt,
+    BranchID: r.BranchID ?? null,
+    BranchName: r.BranchName ?? null,
   }));
+}
+
+// فروع الرواتب: الفروع النشطة + مجموعة «بدون فرع» الصريحة
+async function getPayrollBranches() {
+  const pool = await connectDB();
+  const result = await pool.request().query(`
+    SELECT BranchID, BranchNameAr FROM Branches
+    WHERE IsActive = 1 ORDER BY BranchNameAr
+  `);
+  return [
+    ...result.recordset.map((r) => ({ BranchID: r.BranchID, BranchName: r.BranchNameAr })),
+    { BranchID: NO_BRANCH, BranchName: NO_BRANCH_NAME },
+  ];
+}
+
+// لوحة تقدم الشهر فرعًا فرعًا — مرآة GetBranchProgressAsync
+async function getBranchProgress(month) {
+  const pool = await connectDB();
+  const branchesRes = await pool.request().query(`
+    SELECT BranchID, BranchNameAr FROM Branches
+    WHERE IsActive = 1 ORDER BY BranchNameAr
+  `);
+  const activeRes = await pool.request().query(`
+    SELECT BranchID FROM Employees
+    WHERE Status = N'نشط' OR Status = 'Active'
+  `);
+  const rowsRes = await pool.request()
+    .input('month', sql.Char(7), month)
+    .query(`
+      SELECT p.BranchID, e.BranchID AS EmployeeBranchID, p.PaymentStatus,
+             p.NetSalary, p.BasicSalary, p.PayrollRunID
+      FROM Payroll p
+      INNER JOIN Employees e ON p.EmployeeID = e.EmployeeID
+      WHERE p.PayrollMonth = @month
+        AND (p.Notes IS NULL OR CHARINDEX(N'[OFFPAYROLL]', p.Notes) = 0)
+    `);
+  return buildBranchProgress({
+    branches: branchesRes.recordset,
+    activeEmployeeBranchIds: activeRes.recordset.map((r) => r.BranchID),
+    payrollRows: rowsRes.recordset,
+  });
 }
 
 // رصيد خزينة — مرآة GetCashBalanceAsync: الرصيد الافتتاحي + قبض − صرف
@@ -964,7 +1126,7 @@ async function deductLoanInstallments(makeRequest, payroll, username) {
 // Payroll للصافي + حركة لكل بند منفصل؛ خصم أقساط السلف؛ حالة
 // التشغيل — كل ذلك في معاملة واحدة.
 async function payPayroll(payrollId, cashBoxId, auth) {
-  assertPayrollReviewer(auth);
+  assertPayrollPayer(auth);
   if (!cashBoxId) throw payrollError('اختيار الخزينة مطلوب');
   const pool = await connectDB();
   const transaction = new sql.Transaction(pool);
@@ -1097,5 +1259,8 @@ module.exports = {
   rejectPayroll,
   cancelPayroll,
   payPayroll,
-  isPayrollReviewer
+  isPayrollReviewer,
+  isPayrollPayer,
+  getPayrollBranches,
+  getBranchProgress
 };

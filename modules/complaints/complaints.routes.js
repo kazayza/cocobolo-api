@@ -1,7 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const complaintsController = require('./complaints.controller');
-const { authenticate } = require('../../core/auth.middleware');
+const { authenticate, requirePolicy } = require('../../core/auth.middleware');
+const { misc } = require('../../shared/authorization.policy');
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
 router.use(authenticate);
 
@@ -11,6 +12,22 @@ router.use(authenticate);
 
 // ✅ مسارات ثابتة
 router.get('/types', complaintsController.getTypes);
+// إدارة الأنواع والتصدير — قبل مسارات /:id حتى لا يبتلعها.
+router.get('/types/all',
+  requirePolicy(misc.canManageComplaintTypes, 'إدارة أنواع الشكاوى غير مصرح بها'),
+  complaintsController.getAllTypes);
+router.post('/types',
+  requirePolicy(misc.canManageComplaintTypes, 'إدارة أنواع الشكاوى غير مصرح بها'),
+  complaintsController.createType);
+router.put('/types/:id',
+  requirePolicy(misc.canManageComplaintTypes, 'إدارة أنواع الشكاوى غير مصرح بها'),
+  complaintsController.updateType);
+router.delete('/types/:id',
+  requirePolicy(misc.canManageComplaintTypes, 'إدارة أنواع الشكاوى غير مصرح بها'),
+  complaintsController.deleteType);
+router.get('/export',
+  requirePolicy(misc.canExportComplaints, 'تصدير الشكاوى غير مصرح به'),
+  complaintsController.exportComplaints);
 router.get('/stats', complaintsController.getStats);
 router.get('/', complaintsController.getAll);
 

@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 const intValue = (value, fallback = 0) => {
   const parsed = Number(value);
@@ -36,10 +37,10 @@ function buildWhere(request, filters = {}, options = {}) {
     clauses.push(`t.DueDate >= CAST(GETDATE() AS DATE) AND t.DueDate < DATEADD(DAY, 7, CAST(GETDATE() AS DATE))`);
   }
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
     clauses.push(`(
-      t.ReferenceNumber LIKE @search OR p.PartyName LIKE @search
-      OR p.Phone LIKE @search OR CAST(t.TransactionID AS NVARCHAR(30)) LIKE @search
+      ${normSql('t.ReferenceNumber')} LIKE @search OR ${normSql('p.PartyName')} LIKE @search
+      OR ${normSql('p.Phone')} LIKE @search OR CAST(t.TransactionID AS NVARCHAR(30)) LIKE @search
     )`);
   }
   if (options.excludeProtectedAccountManager) {

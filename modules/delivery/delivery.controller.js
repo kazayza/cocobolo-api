@@ -1,4 +1,5 @@
 const queries = require('./delivery.queries');
+const maintenanceController = require('../maintenance/maintenance.controller');
 const notifications = require('../notifications/notifications.queries');
 const policy = require('../../shared/authorization.policy');
 const dates = require('../../shared/delivery-dates');
@@ -395,41 +396,17 @@ async function voidEvent(req, res) {
 }
 
 
-// ── Item 5 (Pkg2): delivery maintenance queue + transitions ──────────
+// ── صيانة التسليمات: تفويض لوحدة الصيانة (النموذج الجديد) ────
+// المسارات القديمة تبقى للتوافق، والمنطق واحد في
+// modules/maintenance بلا تكرار.
 async function getMaintenanceQueue(req, res) {
-  try {
-    const rows = await queries.getMaintenanceQueue({
-      status: req.query.status,
-      reasonClass: req.query.reasonClass,
-      search: req.query.search,
-      includeTerminal: req.query.includeTerminal === 'true' || req.query.includeTerminal === '1',
-    }, req.auth);
-    return res.json({ success: true, data: { rows, capabilities: capabilities(req.auth) } });
-  } catch (error) {
-    console.error('delivery.getMaintenanceQueue:', error);
-    return errorResponse(res, 'فشل تحميل قائمة صيانة التسليمات', error.statusCode || 500, error.message);
-  }
+  return maintenanceController.listOrders(req, res);
 }
 
 function maintenanceTransition(action) {
   return async (req, res) => {
-    try {
-      const row = await queries.transitionMaintenance(req.params.maintenanceId, action, req.body || {}, req.auth);
-      if (action === 'ready') {
-        await notifyRoles({
-          title: '🔧 بند جاهز لإعادة التسليم',
-          message: `سجل صيانة #${row.MaintenanceId} (فاتورة #${row.TransactionID}) أصبح جاهزًا لإعادة التسليم بواسطة ${req.auth.username}`,
-          createdBy: req.auth.username,
-          formName: 'delivery-maintenance',
-          relatedTable: 'Transactions',
-          relatedId: row.TransactionID,
-        }, ['DeliveryOfficer']);
-      }
-      return res.json({ success: true, message: row.message, data: row });
-    } catch (error) {
-      console.error(`delivery.maintenance.${action}:`, error);
-      return errorResponse(res, error.message || 'فشل تحديث سجل الصيانة', error.statusCode || 500, error.code || error.message);
-    }
+    req.params.id = req.params.maintenanceId;
+    return maintenanceController.transition(action)(req, res);
   };
 }
 

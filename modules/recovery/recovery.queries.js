@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern, containsArabic } = require('../../shared/arabic-search');
 
 // ═══════════════════════════════════════════════════════════
 // Constants - مطابق لبلازور CrmStages + RecoveryService
@@ -127,9 +128,9 @@ async function getQueue(filters = {}, pageIndex = 1, pageSize = 12, username = n
 
   // Search by client name or phone
   if (SearchText && String(SearchText).trim() !== '') {
-    const search = `%${String(SearchText).trim()}%`;
+    const search = likePattern(SearchText);
     request.input('search', sql.NVarChar(200), search);
-    whereClauses.push(`(p.PartyName LIKE @search OR p.Phone LIKE @search OR p.Phone2 LIKE @search)`);
+    whereClauses.push(`(${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search OR ${normSql('p.Phone2')} LIKE @search)`);
   }
 
   if (Kind === 'lost') {
@@ -1186,9 +1187,7 @@ async function getRecoveryReport(filters = {}, pageIndex = 1, pageSize = 50) {
       if (!matches) return false;
     }
     if (SearchText && SearchText.trim() !== '') {
-      const s = SearchText.trim().toLowerCase();
-      const phone = (r.Phone || '').toLowerCase();
-      if (!(r.ClientName.toLowerCase().includes(s) || phone.includes(s))) return false;
+      if (!(containsArabic(r.ClientName, SearchText) || containsArabic(r.Phone, SearchText))) return false;
     }
     return true;
   });

@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 let recoveryQueries;
 try {
   recoveryQueries = require('../recovery/recovery.queries');
@@ -233,8 +234,8 @@ async function getAllOpportunities(filters = {}) {
 
   // 🔍 فلتر البحث
   if (search && search.trim() !== '') {
-    query += ` AND (p.PartyName LIKE @search OR p.Phone LIKE @search OR o.InterestedProduct LIKE @search)`;
-    request.input('search', sql.NVarChar, `%${search}%`);
+    query += ` AND (${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search OR ${normSql('o.InterestedProduct')} LIKE @search)`;
+    request.input('search', sql.NVarChar, likePattern(search));
   }
 
   // 🎯 فلتر المرحلة
@@ -793,8 +794,8 @@ async function getTotalOpportunitiesCount(filters = {}) {
   const request = pool.request();
 
   if (search && search.trim() !== '') {
-    query += ` AND (p.PartyName LIKE @search OR p.Phone LIKE @search OR o.InterestedProduct LIKE @search)`;
-    request.input('search', sql.NVarChar, `%${search}%`);
+    query += ` AND (${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search OR ${normSql('o.InterestedProduct')} LIKE @search)`;
+    request.input('search', sql.NVarChar, likePattern(search));
   }
 
   if (stageId && stageId !== '0') {
@@ -1473,8 +1474,8 @@ async function getKanbanBoard(filters = {}) {
     req.input('dateTo', sql.Date, dateTo);
   }
   if (search && String(search).trim()) {
-    where += ' AND (p.PartyName LIKE @search OR p.Phone LIKE @search OR o.InterestedProduct LIKE @search)';
-    req.input('search', sql.NVarChar(200), `%${String(search).trim()}%`);
+    where += ` AND (${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search OR ${normSql('o.InterestedProduct')} LIKE @search)`;
+    req.input('search', sql.NVarChar(200), likePattern(String(search).trim()));
   }
 
   const oppsRes = await req.query(`

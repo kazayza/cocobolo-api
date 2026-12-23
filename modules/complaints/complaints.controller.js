@@ -333,6 +333,124 @@ async function rate(req, res) {
 }
 
 // ===================================
+// إدارة أنواع الشكاوى + التصدير — مرآة بلازور
+// (ComplaintPermissions: الأنواع Admin/SalesManager/
+// GeneralManager، والتصدير يضيف AccountManager).
+// ===================================
+async function getAllTypes(req, res) {
+  try {
+    return res.json(await complaintsQueries.getAllComplaintTypes());
+  } catch (err) {
+    console.error('خطأ في جلب أنواع الشكاوى:', err);
+    return errorResponse(res, 'فشل تحميل أنواع الشكاوى', 500, err.message);
+  }
+}
+
+async function createType(req, res) {
+  try {
+    const result = await complaintsQueries.saveComplaintType(0, req.body || {});
+    return successResponse(res, result, result.message, 201);
+  } catch (err) {
+    return errorResponse(res, err.statusCode ? err.message : 'تعذر حفظ النوع',
+      err.statusCode || 500, err.message);
+  }
+}
+
+async function updateType(req, res) {
+  try {
+    const result = await complaintsQueries.saveComplaintType(
+      req.params.id, req.body || {},
+    );
+    return successResponse(res, result, result.message);
+  } catch (err) {
+    return errorResponse(res, err.statusCode ? err.message : 'تعذر حفظ النوع',
+      err.statusCode || 500, err.message);
+  }
+}
+
+async function deleteType(req, res) {
+  try {
+    const result = await complaintsQueries.deleteComplaintType(req.params.id);
+    return successResponse(res, result, result.message);
+  } catch (err) {
+    return errorResponse(res, err.statusCode ? err.message : 'تعذر حذف النوع',
+      err.statusCode || 500, err.message);
+  }
+}
+
+const PRIORITY_TEXT = {
+  1: 'عالية جداً 🔥', 2: 'عالية 🔴', 3: 'متوسطة 🟡', 4: 'منخفضة 🟢',
+};
+const STATUS_TEXT = {
+  1: 'جديدة', 2: 'قيد الحل', 3: 'انتظار العميل',
+  4: 'تم الحل ✅', 5: 'مرفوضة ❌', 6: 'مصعدة ⚠️',
+};
+
+function csvCell(value) {
+  const text = value == null ? '' : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function csvDate(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+}
+
+// أعمدة ExportToExcelAsync في بلازور نفسها؛ الـ API بلا xlsx
+// فالناتج CSV بـUTF-8 BOM يفتح في Excel مباشرة.
+function buildComplaintsCsv(rows) {
+  const headers = ['رقم', 'التاريخ', 'العميل', 'الهاتف', 'النوع', 'الموضوع',
+    'الأولوية', 'الحالة', 'المُسند إليه', 'تاريخ الحل', 'أيام مفتوحة', 'تقييم'];
+  const lines = [headers.map(csvCell).join(',')];
+  for (const c of rows) {
+    lines.push([
+      c.ComplaintID,
+      csvDate(c.ComplaintDate),
+      c.ClientName || '',
+      c.ClientPhone || '',
+      c.ComplaintType || '',
+      c.Subject || '',
+      PRIORITY_TEXT[c.Priority] || 'غير محدد',
+      STATUS_TEXT[c.Status] || 'غير معروف',
+      c.EmployeeName || '—',
+      csvDate(c.SolvedDate),
+      c.DaysOpen ?? 0,
+      c.SatisfactionLevel ?? '',
+    ].map(csvCell).join(','));
+  }
+  return Buffer.from(`\uFEFF${lines.join('\r\n')}`, 'utf8');
+}
+
+async function exportComplaints(req, res) {
+  try {
+    const filters = {
+      status: req.query.status,
+      priority: req.query.priority,
+      typeId: req.query.typeId,
+      assignedTo: req.query.assignedTo,
+      escalated: req.query.escalated,
+      search: req.query.search,
+      dateFrom: req.query.dateFrom,
+      dateTo: req.query.dateTo,
+      openOnly: req.query.openOnly,
+      partyId: req.query.partyId,
+    };
+    const rows = await complaintsQueries.getAllComplaints(filters);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition',
+      'attachment; filename="complaints-export.csv"');
+    res.setHeader('X-Export-Count', String(rows.length));
+    return res.send(buildComplaintsCsv(rows));
+  } catch (err) {
+    console.error('خطأ في تصدير الشكاوى:', err);
+    return errorResponse(res, 'فشل تصدير الشكاوى', 500, err.message);
+  }
+}
+
+// ===================================
 // تصدير الدوال
 // ===================================
 module.exports = {
@@ -342,6 +460,12 @@ module.exports = {
   update,
   remove,
   getTypes,
+  getAllTypes,
+  createType,
+  updateType,
+  deleteType,
+  exportComplaints,
+  buildComplaintsCsv,
   escalate,
   getStats,
   assign,

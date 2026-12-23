@@ -1,6 +1,11 @@
 const shiftsQueries = require('./shifts.queries');
 const { successResponse, errorResponse } = require('../../shared/response.helper');
 const policies = require('../../shared/authorization.policy');
+const { buildXlsx } = require('../../shared/hr-excel');
+const {
+  normalizeShiftType, validateShiftTimes, parseShiftImportFile,
+  shiftTemplateRows, offDaysDisplay, durationDisplay,
+} = require('./shifts-hr');
 
 // دالة مساعدة لتوقيت مصر
 function getEgyptTime() {
@@ -49,6 +54,15 @@ async function create(req, res) {
       return errorResponse(res, 'البيانات ناقصة', 400);
     }
 
+    // Module K: أوقات حرة — شيفت يبدأ ظهرًا (12:00) يدخل؛ النوع
+    // بمفردات الويب وإملائه المخزن، والليلي بتحذير صريح.
+    const normalizedType = normalizeShiftType(shiftType);
+    if (!normalizedType) {
+      return errorResponse(res, 'نوع الشيفت يجب أن يكون (صباحى) أو (مسائى) أو (عمل يومى).', 400);
+    }
+    const times = validateShiftTimes(startTime, endTime);
+    if (!times.ok) return errorResponse(res, times.message, 400);
+
     // أيام الراحة الأسبوعية: اختيارية عند الإنشاء، وتُتحقق عند حضورها.
     // إشارة المسح (−1) عند الإنشاء تُعامل كغياب: تُكتب NULL من value.
     const offDay1 = normalizeOffDay(req.body.offDay1);
@@ -62,6 +76,9 @@ async function create(req, res) {
 
     const shiftId = await shiftsQueries.createShift({
       ...req.body,
+      shiftType: normalizedType,
+      startTime: times.startTime,
+      endTime: times.endTime,
       offDay1: offDay1.value,
       offDay2: offDay2.value,
       createdBy: req.auth.username,
@@ -71,6 +88,8 @@ async function create(req, res) {
     return res.json({
       success: true,
       shiftId,
+      isOvernight: times.isOvernight,
+      warning: times.warning,
       message: 'تم إضافة الشيفت وتحديث المواعيد بنجاح'
     });
 
@@ -89,6 +108,12 @@ async function update(req, res) {
     if (!shiftType || !startTime || !endTime || !effectiveFrom) {
       return errorResponse(res, 'البيانات ناقصة', 400);
     }
+    const normalizedType = normalizeShiftType(shiftType);
+    if (!normalizedType) {
+      return errorResponse(res, 'نوع الشيفت يجب أن يكون (صباحى) أو (مسائى) أو (عمل يومى).', 400);
+    }
+    const times = validateShiftTimes(startTime, endTime);
+    if (!times.ok) return errorResponse(res, times.message, 400);
 
     // نفس تحقق أيام الراحة المطبق عند الإنشاء؛ الغياب (null) يحفظ
     // القيمة القائمة عبر ISNULL في الاستعلام كما كان، وإشارة المسح
@@ -100,9 +125,9 @@ async function update(req, res) {
     }
 
     await shiftsQueries.updateShift(parseInt(id, 10), {
-      shiftType,
-      startTime,
-      endTime,
+      shiftType: normalizedType,
+      startTime: times.startTime,
+      endTime: times.endTime,
       effectiveFrom,
       effectiveTo: req.body.effectiveTo || null,
       offDay1: offDay1.value,
@@ -112,7 +137,10 @@ async function update(req, res) {
       biometricCode: req.body.biometricCode ?? null,
     });
 
-    return res.json({ success: true, message: 'تم تعديل الشيفت بنجاح.' });
+    return res.json({
+      success: true, message: 'تم تعديل الشيفت بنجاح.',
+      isOvernight: times.isOvernight, warning: times.warning,
+    });
   } catch (err) {
     console.error(err);
     return errorResponse(res, err.message || 'فشل تعديل الشيفت', err.statusCode || 500, err.message);
@@ -184,6 +212,69 @@ async function getMySchedule(req, res) {
 
 
 
+// Module K — تصدير Excel بفلاتر البحث نفسها
+// GET /api/shifts/export?fromDate=&toDate=&shiftType=&employeeName=
+async function exportExcel(req, res) {
+  try {
+    const rows = await shiftsQueries.exportShifts({
+      fromDate: req.query.fromDate,
+      toDate: req.query.toDate,
+      shiftType: normalizeShiftType(req.query.shiftType) || req.query.shiftType,
+      employeeName: req.query.employeeName,
+      activeOnly: req.query.activeOnly,
+    });
+    const headers = ['م', 'اسم الموظف', 'القسم', 'كود البصمة', 'نوع الشيفت', 'وقت البدء', 'وقت الانتهاء', 'المدة', 'أيام الراحة', 'تاريخ البدء', 'تاريخ الانتهاء', 'الحالة'];
+    const body = rows.map((r, i) => [
+      i + 1, r.EmployeeName, r.Department || '', r.BiometricCode ?? '',
+      r.ShiftType, r.StartTime, r.EndTime,
+      durationDisplay(r.StartTime, r.EndTime),
+      offDaysDisplay(r.OffDay1, r.OffDay2),
+      r.EffectiveFrom, r.EffectiveTo || 'مستمر',
+      r.IsActive ? 'نشط' : 'منتهي',
+    ]);
+    const buffer = buildXlsx([headers, ...body], { sheetName: 'شيفتات الموظفين' });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="employee-shifts.xlsx"');
+    return res.send(buffer);
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, 'فشل تصدير الشيفتات', 500, err.message);
+  }
+}
+
+// قالب الاستيراد — GET /api/shifts/import-template
+async function importTemplate(req, res) {
+  const today = new Date().toISOString().slice(0, 10).replace(/-/g, '/');
+  const buffer = buildXlsx(shiftTemplateRows(today), { sheetName: 'قالب الاستيراد' });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', 'attachment; filename="shifts_import_template.xlsx"');
+  return res.send(buffer);
+}
+
+// استيراد Excel — POST /api/shifts/import (multipart: file)
+async function importExcel(req, res) {
+  try {
+    if (!req.file) return errorResponse(res, 'اختر ملف Excel أولًا', 400);
+    const parsed = parseShiftImportFile(req.file.buffer, req.file.originalname);
+    const imported = await shiftsQueries.importShifts(parsed.rows, req.auth.username);
+    const errors = [...parsed.errors, ...imported.errors];
+    return res.json({
+      success: true,
+      message: `تم استيراد ${imported.successCount} شيفت بنجاح`,
+      data: {
+        totalRows: parsed.totalRows,
+        successCount: imported.successCount,
+        errorCount: errors.length,
+        errors,
+        warnings: imported.warnings,
+      },
+    });
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, err.message || 'فشل استيراد الشيفتات', err.statusCode || 500, err.message);
+  }
+}
+
 module.exports = {
   getByEmployee,
   create,
@@ -192,5 +283,8 @@ module.exports = {
   getEmployeesShiftsStatus,
   search,
   getMySchedule,
-  normalizeOffDay
+  normalizeOffDay,
+  exportExcel,
+  importTemplate,
+  importExcel
 };

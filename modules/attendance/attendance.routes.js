@@ -1,7 +1,21 @@
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
 const attendanceController = require('./attendance.controller');
-const { authenticate } = require('../../core/auth.middleware');
+const { authenticate, requirePolicy } = require('../../core/auth.middleware');
+const { attendance: attendancePolicy } = require('../../shared/authorization.policy');
+
+// رفع ملف بصمة: ذاكرة فقط، حد الويب نفسه 10MB
+const uploadBiometric = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
+const canImportBiometric = requirePolicy(
+  attendancePolicy.canImportBiometric, 'ليس لديك صلاحية استيراد ملفات البصمة',
+);
+const canViewMonthlyReport = requirePolicy(
+  attendancePolicy.canViewMonthlyReport, 'غير مصرح لك بعرض تقرير الحضور الشهري',
+);
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
 router.use(authenticate);
 
@@ -51,5 +65,17 @@ router.get('/manual-daily/day', attendanceController.getManualDay);
 router.post('/manual-daily', attendanceController.createManualDaily);
 router.put('/manual-daily/:id', attendanceController.updateManualDaily);
 router.delete('/manual-daily/:id', attendanceController.deleteManualDaily);
+
+// Module K — معالجة البصمة (استيراد/قالب/معاينة/تشغيل) ببوابة
+// BiometricImportPage في الويب، والتقرير الشهري وتصديره،
+// وشاشتا الذات «حضوري» و«إعفاءاتي» (الهوية من التوكن فقط).
+router.post('/biometric/import', canImportBiometric, uploadBiometric.single('file'), attendanceController.importBiometric);
+router.get('/biometric/template', canImportBiometric, attendanceController.biometricTemplate);
+router.post('/biometric/preview', canImportBiometric, attendanceController.previewBiometricProcess);
+router.post('/biometric/process', canImportBiometric, attendanceController.processBiometric);
+router.get('/monthly-report', canViewMonthlyReport, attendanceController.getMonthlyReport);
+router.get('/monthly-report/export', canViewMonthlyReport, attendanceController.exportMonthlyReport);
+router.get('/my', attendanceController.getMyAttendance);
+router.get('/my-exemptions', attendanceController.getMyExemptions);
 
 module.exports = router;

@@ -1,9 +1,17 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 const { escapeLike } = require('./clients-export');
+
+// مورّدو خامات المصنع المميّزون مخفيون عمّن لا يرى فواتير شراء
+// الخامات (المعرض والمبيعات) في القوائم والبحث والتصدير والتفاصيل
+// — مرآة PartyService.HideMaterialsSuppliers في بلازور. الافتراضي
+// الإخفاء، والمتحكم يمرر false لأصحاب الرؤية فقط.
+const HIDE_MATERIALS_SUPPLIERS = 'ISNULL(IsMaterialsSupplier, 0) = 0';
+const HIDE_MATERIALS_SUPPLIERS_P = 'ISNULL(p.IsMaterialsSupplier, 0) = 0';
 
 // جلب كل العملاء
 // جلب كل العملاء
-async function getAllClients() {
+async function getAllClients(hideMaterialsSuppliers = true) {
   const pool = await connectDB();
   const result = await pool.request()
     .query(`
@@ -14,52 +22,58 @@ async function getAllClients() {
         ReferralSourceID, ReferralSourceClient,
         CreatedBy, CreatedAt
       FROM Parties 
-      WHERE PartyType = 1 AND IsActive = 1 
+      WHERE PartyType = 1 AND IsActive = 1
+        ${hideMaterialsSuppliers ? `AND ${HIDE_MATERIALS_SUPPLIERS}` : ''}
       ORDER BY CreatedAt DESC
     `);
   return result.recordset;
 }
 
 // جلب قائمة العملاء (مختصرة)
-async function getClientsList() {
+async function getClientsList(hideMaterialsSuppliers = true) {
   const pool = await connectDB();
   const result = await pool.request()
     .query(`
       SELECT PartyID, PartyName, Phone
       FROM Parties 
       WHERE PartyType = 1 AND IsActive = 1
+        ${hideMaterialsSuppliers ? `AND ${HIDE_MATERIALS_SUPPLIERS}` : ''}
       ORDER BY PartyName
     `);
   return result.recordset;
 }
 
 // البحث عن عميل
-async function searchClients(searchTerm) {
+async function searchClients(searchTerm, hideMaterialsSuppliers = true) {
   const pool = await connectDB();
   const result = await pool.request()
-    .input('search', sql.NVarChar, `%${searchTerm}%`)
+    .input('search', sql.NVarChar, likePattern(searchTerm))
     .query(`
       SELECT TOP 20 
         PartyID, PartyName, Phone, Phone2, Address
       FROM Parties 
       WHERE IsActive = 1 
         AND PartyType = 1
-        AND (PartyName LIKE @search OR Phone LIKE @search OR Phone2 LIKE @search)
+        ${hideMaterialsSuppliers ? `AND ${HIDE_MATERIALS_SUPPLIERS}` : ''}
+        AND (${normSql('PartyName')} LIKE @search OR ${normSql('Phone')} LIKE @search OR ${normSql('Phone2')} LIKE @search)
       ORDER BY PartyName
     `);
   return result.recordset;
 }
 
 // ملخص العملاء
-async function getClientsSummary() {
+async function getClientsSummary(hideMaterialsSuppliers = true) {
   const pool = await connectDB();
   const result = await pool.request()
     .query(`
       SELECT 
-        (SELECT COUNT(*) FROM Parties WHERE PartyType = 1 AND IsActive = 1) as totalClients,
-        (SELECT COUNT(*) FROM Parties WHERE PartyType = 1 AND IsActive = 1 
+        (SELECT COUNT(*) FROM Parties WHERE PartyType = 1 AND IsActive = 1
+          ${hideMaterialsSuppliers ? `AND ${HIDE_MATERIALS_SUPPLIERS}` : ''}) as totalClients,
+        (SELECT COUNT(*) FROM Parties WHERE PartyType = 1 AND IsActive = 1
+          ${hideMaterialsSuppliers ? `AND ${HIDE_MATERIALS_SUPPLIERS}` : ''}
          AND CAST(CreatedAt AS DATE) = CAST(GETDATE() AS DATE)) as newToday,
-        (SELECT COUNT(*) FROM Parties WHERE PartyType = 1 AND IsActive = 1 
+        (SELECT COUNT(*) FROM Parties WHERE PartyType = 1 AND IsActive = 1
+          ${hideMaterialsSuppliers ? `AND ${HIDE_MATERIALS_SUPPLIERS}` : ''}
          AND MONTH(CreatedAt) = MONTH(GETDATE()) AND YEAR(CreatedAt) = YEAR(GETDATE())) as newThisMonth
     `);
   return result.recordset[0];
@@ -69,7 +83,7 @@ async function getClientsSummary() {
 // (لا يوجد عمود Governorate: المحافظة هي City وتُعرض «المدينة» في
 // بلازور، والمنطقة هي Area) + أسماء النوع/المرحلة/المصدر + جهات
 // الاتصال كاملة من PartyContacts كما في PartyService.
-async function getClientById(id) {
+async function getClientById(id, hideMaterialsSuppliers = true) {
   const pool = await connectDB();
   const result = await pool.request()
     .input('id', sql.Int, id)
@@ -96,6 +110,7 @@ async function getClientById(id) {
       LEFT JOIN ContactSources cs ON p.ContactSourceID = cs.SourceID
       LEFT JOIN Parties parent ON p.ParentPartyID = parent.PartyID
       WHERE p.PartyID = @id
+        ${hideMaterialsSuppliers ? `AND ${HIDE_MATERIALS_SUPPLIERS_P}` : ''}
     `);
   const client = result.recordset[0] || null;
   if (!client) return null;
@@ -435,33 +450,34 @@ async function getClientAdvances(partyId, { unappliedOnly = false } = {}) {
 // بحث بلازور فرعان (رقمي/بريد مقابل عربي)؛ هنا اتحاد حقول
 // الفرعين في شرط واحد — أوسع قليلًا ولا يُسقط نتيجة بلازور.
 // ============================================================
-async function getClientsForExport(filter) {
+async function getClientsForExport(filter, hideMaterialsSuppliers = true) {
   const pool = await connectDB();
   const request = pool.request();
   const where = ['1 = 1'];
+  if (hideMaterialsSuppliers) where.push(HIDE_MATERIALS_SUPPLIERS_P);
 
   if (filter.partyType != null) {
     request.input('partyType', sql.Int, filter.partyType);
     where.push('p.PartyType = @partyType');
   }
   if (filter.search) {
-    request.input('search', sql.NVarChar, `%${escapeLike(filter.search)}%`);
+    request.input('search', sql.NVarChar, likePattern(filter.search));
     where.push(`(
-      p.PartyName LIKE @search ESCAPE '\\'
-      OR p.ContactPerson LIKE @search ESCAPE '\\'
-      OR p.City LIKE @search ESCAPE '\\'
-      OR p.JobTitle LIKE @search ESCAPE '\\'
-      OR p.Phone LIKE @search ESCAPE '\\'
-      OR p.Phone2 LIKE @search ESCAPE '\\'
-      OR p.Email LIKE @search ESCAPE '\\'
-      OR p.NationalID LIKE @search ESCAPE '\\'
-      OR p.TaxNumber LIKE @search ESCAPE '\\'
+      ${normSql('p.PartyName')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.ContactPerson')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.City')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.JobTitle')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.Phone')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.Phone2')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.Email')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.NationalID')} LIKE @search ESCAPE '\\'
+      OR ${normSql('p.TaxNumber')} LIKE @search ESCAPE '\\'
       OR EXISTS (
         SELECT 1 FROM PartyContacts c
         WHERE c.PartyID = p.PartyID AND c.IsActive = 1
-          AND (c.ContactName LIKE @search ESCAPE '\\'
-            OR c.Phone LIKE @search ESCAPE '\\'
-            OR c.Email LIKE @search ESCAPE '\\')
+          AND (${normSql('c.ContactName')} LIKE @search ESCAPE '\\'
+            OR ${normSql('c.Phone')} LIKE @search ESCAPE '\\'
+            OR ${normSql('c.Email')} LIKE @search ESCAPE '\\')
       )
     )`);
   }
@@ -521,10 +537,149 @@ async function getClientsForExport(filter) {
   return result.recordset;
 }
 
+// ============================================================
+// سلف العملاء — كتابة بمرآة InvoiceService.AddCustomerAdvanceAsync
+// وDeleteCustomerAdvanceAsync في بلازور وصفحة CustomerAdvances:
+// الوصف من «رسوم معاينة/عربون/دفعة مقدمة»، النوع Inspection
+// لرسوم المعاينة وAdvance لغيرها، حالة Paid، وحركة قبض في
+// الخزينة الافتراضية. الحذف يرفض المطبقة على فاتورة، ويحذف
+// حركة الخزينة المرتبطة (انحراف مقصود عن بلازور الذي يتركها —
+// مرآة حذف AdditionalCharges القائم في الـ API).
+// ============================================================
+const ADVANCE_DESCRIPTIONS = ['رسوم معاينة', 'عربون', 'دفعة مقدمة'];
+
+function advanceError(message, statusCode = 400) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+async function insertAdvanceAudit(transaction, action, chargeId, username, oldData, newData) {
+  await transaction.request()
+    .input('action', sql.NVarChar(100), action)
+    .input('key', sql.NVarChar(200), String(chargeId))
+    .input('username', sql.NVarChar(100), username)
+    .input('oldData', sql.NVarChar(sql.MAX), oldData == null ? null : JSON.stringify(oldData))
+    .input('newData', sql.NVarChar(sql.MAX), newData == null ? null : JSON.stringify(newData))
+    .query(`
+      INSERT INTO [dbo].[Audit_Log]
+        (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
+         ActionDate, LoginName, AppName, AccessUserName)
+      VALUES
+        (N'AdditionalCharges', @action, @key, @oldData, @newData,
+         GETDATE(), @username, N'COCOBOLO Flutter', @username)
+    `);
+}
+
+async function addClientAdvance(partyId, { amount, description, notes } = {}, username) {
+  const value = Number(amount);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw advanceError('المبلغ يجب أن يكون أكبر من صفر.');
+  }
+  const desc = String(description || '').trim();
+  if (!ADVANCE_DESCRIPTIONS.includes(desc)) {
+    throw advanceError('وصف الدفعة يجب أن يكون: رسوم معاينة أو عربون أو دفعة مقدمة.');
+  }
+  const chargeType = desc === 'رسوم معاينة' ? 'Inspection' : 'Advance';
+  const pool = await connectDB();
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  try {
+    const party = await transaction.request()
+      .input('partyId', sql.Int, partyId)
+      .query('SELECT PartyName FROM Parties WHERE PartyID = @partyId');
+    if (!party.recordset[0]) throw advanceError('العميل غير موجود.');
+    const partyName = party.recordset[0].PartyName;
+
+    const inserted = await transaction.request()
+      .input('partyId', sql.Int, partyId)
+      .input('type', sql.NVarChar(50), chargeType)
+      .input('description', sql.NVarChar(255), desc)
+      .input('amount', sql.Decimal(18, 2), value)
+      .input('notes', sql.NVarChar(255), String(notes || '').trim() || null)
+      .input('username', sql.NVarChar(100), username || 'System')
+      .query(`
+        INSERT INTO AdditionalCharges
+          (PartyID, TransactionID, ChargeType, ChargeDescription,
+           ChargeAmount, Status, Notes, CreatedBy, CreatedAt)
+        OUTPUT INSERTED.ChargeID
+        VALUES
+          (@partyId, NULL, @type, @description,
+           @amount, N'Paid', @notes, @username, GETDATE())
+      `);
+    const chargeId = inserted.recordset[0].ChargeID;
+
+    const cashBox = await transaction.request().query(`
+      SELECT TOP 1 CashBoxID FROM CashBoxes
+      WHERE ISNULL(IsActive, 1) = 1
+      ORDER BY ISNULL(IsDefault, 0) DESC, CashBoxID
+    `);
+    const cashBoxId = cashBox.recordset[0]?.CashBoxID || 1;
+    await transaction.request()
+      .input('cashBoxId', sql.Int, cashBoxId)
+      .input('chargeId', sql.Int, chargeId)
+      .input('amount', sql.Decimal(18, 2), value)
+      .input('notes', sql.NVarChar(500),
+        `تحصيل ${value.toFixed(2)} ج - ${desc} - ${partyName}`)
+      .input('username', sql.NVarChar(100), username || 'System')
+      .query(`
+        INSERT INTO CashboxTransactions
+          (CashBoxID, ReferenceID, ReferenceType, TransactionType,
+           Amount, TransactionDate, Notes, CreatedBy, CreatedAt)
+        VALUES
+          (@cashBoxId, @chargeId, N'Charge', N'قبض',
+           @amount, GETDATE(), @notes, @username, GETDATE())
+      `);
+    await insertAdvanceAudit(transaction, 'Insert', chargeId, username || 'System', null, {
+      PartyID: partyId, ChargeType: chargeType, ChargeDescription: desc,
+      ChargeAmount: value, Status: 'Paid', CashBoxID: cashBoxId,
+    });
+    await transaction.commit();
+    return { chargeId, message: 'تم تسجيل الدفعة المقدمة بنجاح.' };
+  } catch (error) {
+    try { await transaction.rollback(); } catch (_) {}
+    throw error;
+  }
+}
+
+async function deleteClientAdvance(partyId, chargeId, username) {
+  const pool = await connectDB();
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  try {
+    const found = await transaction.request()
+      .input('chargeId', sql.Int, chargeId)
+      .input('partyId', sql.Int, partyId)
+      .query(`SELECT * FROM AdditionalCharges WITH (UPDLOCK, HOLDLOCK)
+              WHERE ChargeID = @chargeId AND PartyID = @partyId`);
+    const charge = found.recordset[0];
+    if (!charge) throw advanceError('الدفعة غير موجودة.', 404);
+    if (charge.TransactionID != null) {
+      throw advanceError('لا يمكن حذف دفعة تم تطبيقها على فاتورة.', 409);
+    }
+    await transaction.request()
+      .input('chargeId', sql.Int, chargeId)
+      .query(`
+        DELETE FROM CashboxTransactions
+        WHERE ReferenceID = @chargeId AND ReferenceType = N'Charge';
+        DELETE FROM AdditionalCharges WHERE ChargeID = @chargeId;
+      `);
+    await insertAdvanceAudit(
+      transaction, 'Delete', chargeId, username || 'System', charge, null,
+    );
+    await transaction.commit();
+    return { chargeId, message: 'تم حذف الدفعة المقدمة.' };
+  } catch (error) {
+    try { await transaction.rollback(); } catch (_) {}
+    throw error;
+  }
+}
+
 // تصدير الدوال
 module.exports = {
   getClientsForExport,
   getClientAdvances,
+  addClientAdvance,
+  deleteClientAdvance,
+  ADVANCE_DESCRIPTIONS,
   getAllClients,
   getClientsList,
   searchClients,

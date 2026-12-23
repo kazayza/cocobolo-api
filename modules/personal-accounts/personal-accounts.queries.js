@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // ═══════════════════════════════════════════════════════════
 // 👤 الحسابات الشخصية (مطابق لمنطق بلازور PersonalAccountService)
@@ -67,8 +68,8 @@ async function getAccounts(filters = {}) {
 
   const search = (filters.search || '').trim();
   if (search) {
-    where += ` AND (a.AccountName LIKE @search OR ISNULL(a.Phone,'') LIKE @search OR ISNULL(a.NationalId,'') LIKE @search)`;
-    request.input('search', sql.NVarChar(200), `%${search}%`);
+    where += ` AND (${normSql('a.AccountName')} LIKE @search OR ${normSql("ISNULL(a.Phone,'')")} LIKE @search OR ${normSql("ISNULL(a.NationalId,'')")} LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(search));
   }
   if (filters.accountType) {
     where += ` AND a.AccountType = @type`;

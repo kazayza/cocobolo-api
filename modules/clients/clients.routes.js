@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const clientsController = require('./clients.controller');
 const { authenticate, requirePolicy } = require('../../core/auth.middleware');
-const { parties: partiesPolicy, invoices: invoicesPolicy } = require('../../shared/authorization.policy');
+const { parties: partiesPolicy, invoices: invoicesPolicy, misc } = require('../../shared/authorization.policy');
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
 router.use(authenticate);
 
@@ -48,6 +48,12 @@ router.get('/:id/advances',
     'غير مصرح لك بعرض دفعات العميل المقدمة',
   ),
   clientsController.getAdvances);
+router.post('/:id/advances',
+  requirePolicy(misc.canAddAdvance, 'غير مصرح لك بتسجيل دفعات العملاء المقدمة'),
+  clientsController.addAdvance);
+router.delete('/:id/advances/:chargeId',
+  requirePolicy(misc.canDeleteAdvance, 'غير مصرح لك بحذف دفعات العملاء المقدمة'),
+  clientsController.deleteAdvance);
 
 // الـ Routes اللي فيها :id
 router.get('/:id', requirePolicy(partiesPolicy.canView, 'غير مصرح لك بعرض العميل'), (req, res) => {

@@ -47,11 +47,7 @@ function stageText(stage) {
 // تطبيع عربي حرفي من Services/StringExtensions.cs:8-35 —
 // صفحة بلازور تطبّقه على نص البحث قبل تمريره للخدمة
 // (Index.razor OnSearchInput)، فنطبّقه على إبرة البحث هنا.
-function normalizeArabic(input) {
-  if (input == null) return '';
-  return String(input).replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي').replace(/[ئؤ]/g, 'ء');
-}
+const { normalizeArabic } = require('../../shared/arabic-search');
 
 // تاريخ الإنشاء بصيغة بلازور yyyy/MM/dd. قيم mssql تصل Date
 // بتوقيت UTC لقيم datetime الساذجة، فالمكونات UTC تحفظ

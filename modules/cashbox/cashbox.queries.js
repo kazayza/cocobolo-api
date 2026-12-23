@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern, normalizeArabic } = require('../../shared/arabic-search');
 
 // سجل تدقيق الكتابات — نفس نمط Audit_Log في وحدة الحضور، وبأسماء
 // جداول/إجراءات بلازور (CashBoxService.cs:192,215,777): CashBoxes
@@ -23,14 +24,6 @@ async function insertCashboxAudit(makeRequest, tableName, action, id, username, 
 
 // تطبيع عربي — مرآة حرفية لـ StringExtensions.NormalizeArabic في بلازور
 // (Services/StringExtensions.cs:8): أ/إ/آ ← ا، ة ← ه، ى ← ي، ئ/ؤ ← ء.
-function normalizeArabic(input) {
-  if (input == null) return '';
-  return String(input)
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي')
-    .replace(/[ئؤ]/g, 'ء');
-}
 
 // جلب كل الخزائن
 async function getAllCashboxes() {
@@ -391,8 +384,8 @@ async function getCashboxTransactions(cashboxId = null, startDate = null, endDat
   if (search && search.trim()) {
     // البحث يُطبَّع عربيًا قبل الوصول للاستعلام كما في بلازور
     // (CashBoxTransactions.razor:759 — SearchText.NormalizeArabic())
-    const s = `%${normalizeArabic(search.trim())}%`;
-    where += ' AND (ct.Notes LIKE @search OR ct.CreatedBy LIKE @search)';
+    const s = likePattern(search);
+    where += ` AND (${normSql('ct.Notes')} LIKE @search OR ${normSql('ct.CreatedBy')} LIKE @search)`;
     request.input('search', sql.NVarChar(200), s);
   }
 

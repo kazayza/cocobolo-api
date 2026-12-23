@@ -7,11 +7,7 @@ const { sql, connectDB } = require('../../core/database');
 // تطبيع عربي حرفي من StringExtensions.NormalizeArabic (بلازور):
 // أ/إ/آ ← ا، ة ← ه، ى ← ي، ئ/ؤ ← ء. تُطبَّق على نص البحث وعلى
 // الحقول المبحوث فيها معًا (الاسم + الملاحظات + المستلم + مسار المجموعة).
-function normalizeArabic(input) {
-  if (input == null) return '';
-  return String(input).replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي').replace(/[ئؤ]/g, 'ء');
-}
+const { normalizeArabic } = require('../../shared/arabic-search');
 
 function round1(value) { return Math.round((Number(value) || 0) * 10) / 10; }
 function round2(value) { return Math.round((Number(value) || 0) * 100) / 100; }

@@ -227,3 +227,65 @@ test('السياسة: ورقة التكلفة رؤيةً وحفظًا لأدوا
     assert.equal(productPolicy.canEditCostSheet({ role }), false, role);
   }
 });
+
+// ═══════════════ ٥) بوابة سعر البيع: قائمة السماح الستة ═══════════════
+// قرار المالك 2026-12-20 (بلازور CanViewProductSalePrice): Admin
+// وSales وSalesManager وGeneralManager وAccount/Accountant
+// وAccountManager فقط — لا المصنع ولا أي دور آخر، ولا مطالبة تعوّض.
+
+test('السياسة: سعر البيع للأدوار الستة حصرًا', () => {
+  for (const role of ['Admin', 'Sales', 'SalesManager', 'GeneralManager', 'Account', 'Accountant', 'AccountManager']) {
+    assert.equal(productPolicy.canViewSalePrice({ role }), true, role);
+  }
+  for (const role of ['factory', 'FactoryManager', 'ProductionManager', 'HrManager', 'Warehouse', 'CustomerService', 'User', 'B2B', undefined]) {
+    assert.equal(productPolicy.canViewSalePrice({ role }), false, String(role));
+  }
+  assert.equal(productPolicy.canViewSalePrice(undefined), false);
+  assert.equal(
+    productPolicy.canViewSalePrice({ role: 'HrManager', claims: new Set(['frm_PriceList:View', 'frm_ProductList:View']) }),
+    false,
+  );
+});
+
+test('الرؤية: خارج الستة يُحذف البيع كله وتبقى التكلفة لأصحابها فقط', () => {
+  for (const role of ['HrManager', 'Warehouse', 'CustomerService', 'ProductionManager']) {
+    const scoped = _test.scopeProductPricing(fullProduct, { role });
+    assert.equal(scoped.SuggestedSalePrice, undefined, role);
+    assert.equal(scoped.SuggestedSalePriceCClass, undefined, role);
+    assert.equal(scoped.SuggestedSalePriceElite, undefined, role);
+    assert.equal(scoped.PurchasePrice, undefined, role);
+  }
+  // المدير العام يرى البيع بلا تكلفة
+  const gm = _test.scopeProductPricing(fullProduct, { role: 'GeneralManager' });
+  assert.equal(gm.SuggestedSalePrice, 160);
+  assert.equal(gm.PurchasePrice, undefined);
+});
+
+test('البدائل: المصنع يرى تكلفة البديل ولا يرى بيعه المقترح', () => {
+  const alt = {
+    alternativeId: 1,
+    purchasePricePremium: 100,
+    suggestedSalePriceCClass: 140,
+    suggestedSalePricePremium: 160,
+    suggestedSalePriceElite: 180,
+  };
+  const forFactory = _test.scopeAlternativeSale(alt, { role: 'factory' });
+  assert.equal(forFactory.purchasePricePremium, 100);
+  assert.equal(forFactory.suggestedSalePricePremium, undefined);
+  assert.equal(forFactory.suggestedSalePriceCClass, undefined);
+  assert.equal(forFactory.suggestedSalePriceElite, undefined);
+  assert.equal(_test.scopeAlternativeSale(alt, { role: 'AccountManager' }).suggestedSalePricePremium, 160);
+});
+
+test('سجل التسعير: صفوف البيع تُحذف لخارج الستة وتبقى التكلفة والحالة', () => {
+  const entries = [
+    { priceType: 'SalePrice', oldPrice: 1, newPrice: 2 },
+    { priceType: 'SuggestedSalePriceElite', oldPrice: 1, newPrice: 2 },
+    { priceType: 'Alt_Premium_Sale', oldPrice: 1, newPrice: 2 },
+    { priceType: 'PurchasePrice', oldPrice: 1, newPrice: 2 },
+    { priceType: 'Status: 1 -> 2', oldPrice: 0, newPrice: 0 },
+  ];
+  const forFactory = _test.scopePriceChangeLog(entries, { role: 'factory' });
+  assert.deepEqual(forFactory.map((e) => e.priceType), ['PurchasePrice', 'Status: 1 -> 2']);
+  assert.equal(_test.scopePriceChangeLog(entries, { role: 'Sales' }).length, 5);
+});

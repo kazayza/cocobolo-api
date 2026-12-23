@@ -36,13 +36,42 @@ function scopeProductPricing(product, auth) {
     delete scoped.PurchasePriceElite;
   }
 
-  if (isFactory) {
+  // سعر البيع لقائمة السماح الستة فقط (قرار المالك 2026-12-20،
+  // بلازور CanViewProductSalePrice) — كان يُحذف من المصنع وحده
+  // فيصل لأي دور آخر (HR/مخزن/خدمة عملاء...). المصنع يرى التكلفة
+  // ولا يرى البيع أبدًا، والمبيعات ومديرها والمدير العام يرون
+  // البيع بلا تكلفة.
+  if (!productsPolicy.canViewSalePrice(auth)) {
     delete scoped.SuggestedSalePrice;
     delete scoped.SuggestedSalePriceCClass;
     delete scoped.SuggestedSalePriceElite;
   }
 
   return scoped;
+}
+
+// بديل المصنع يحمل بيعًا مقترحًا مشتقًا من التكلفة والهامش —
+// يُحذف ممن لا يرى سعر البيع (المصنع خصوصًا: يرى البدائل
+// وتكلفتها ولا يرى بيعها)، ويبقى لأصحاب قائمة السماح الستة.
+function scopeAlternativeSale(alternative, auth) {
+  if (!alternative || productsPolicy.canViewSalePrice(auth)) return alternative;
+  const scoped = { ...alternative };
+  delete scoped.suggestedSalePriceCClass;
+  delete scoped.suggestedSalePricePremium;
+  delete scoped.suggestedSalePriceElite;
+  return scoped;
+}
+
+// سجل تغييرات التسعير: صفوف البيع (بما فيها بيع البدائل) لا تصل
+// إلا لقائمة السماح الستة؛ صفوف التكلفة والحالة تبقى كما هي.
+function isSalePriceType(priceType) {
+  const type = String(priceType || '');
+  return type.includes('SalePrice') || type.endsWith('_Sale');
+}
+
+function scopePriceChangeLog(entries, auth) {
+  if (productsPolicy.canViewSalePrice(auth)) return entries;
+  return (entries || []).filter((e) => !isSalePriceType(e.priceType));
 }
 
 // ===================================
@@ -411,7 +440,7 @@ async function getPriceChangeLog(req, res) {
       return errorResponse(res, 'رقم المنتج غير صالح', 400);
     }
     const entries = await productsQueries.getProductPriceChangeLog(productId);
-    return res.json({ success: true, entries });
+    return res.json({ success: true, entries: scopePriceChangeLog(entries, req.auth) });
   } catch (err) {
     console.error('خطأ في جلب سجل تغييرات التسعير:', err);
     return errorResponse(res, 'فشل تحميل سجل تغييرات التسعير', 500, err.message);
@@ -597,7 +626,7 @@ async function getAlternatives(req, res) {
     return res.json({
       success: true,
       supported: result.supported,
-      alternatives: result.items,
+      alternatives: result.items.map((a) => scopeAlternativeSale(a, req.auth)),
     });
   } catch (err) {
     console.error('خطأ في جلب بدائل المصنع:', err);
@@ -625,7 +654,7 @@ async function createAlternative(req, res) {
     );
     await notifyAlternativeSaved(productId, product.ProductName, 'تمت إضافة', req.user.username);
     const created = await productsQueries.getProductAlternative(productId, alternativeId);
-    return res.json({ success: true, message: 'تمت إضافة البديل بنجاح', alternative: created });
+    return res.json({ success: true, message: 'تمت إضافة البديل بنجاح', alternative: scopeAlternativeSale(created, req.auth) });
   } catch (err) {
     console.error('خطأ في إضافة بديل المصنع:', err);
     return errorResponse(res, 'فشل إضافة البديل', 500, err.message);
@@ -648,7 +677,7 @@ async function updateAlternative(req, res) {
     const sales = factoryAlternatives.buildSuggestedSales(data.costs, margins);
     await productsQueries.updateProductAlternative(productId, alternativeId, data, sales, existing.status);
     const updated = await productsQueries.getProductAlternative(productId, alternativeId);
-    return res.json({ success: true, message: 'تم حفظ البديل بنجاح', alternative: updated });
+    return res.json({ success: true, message: 'تم حفظ البديل بنجاح', alternative: scopeAlternativeSale(updated, req.auth) });
   } catch (err) {
     console.error('خطأ في تعديل بديل المصنع:', err);
     return errorResponse(res, 'فشل تعديل البديل', 500, err.message);
@@ -955,14 +984,37 @@ async function getCostSheet(req, res) {
       tiers[tier] = factoryCost.sheetToResponse(data.sheets[tier]);
     }
 
+    // الشكلان معًا: tiers في الجذر كما كان، وdata.sheets كما يقرأه
+    // التطبيق الحالي في شاشة تعديل المنتج
     return res.json({
       success: true,
       tiers,
       itemNames: data.itemNames,
+      data: { sheets: tiers, itemNames: data.itemNames },
     });
   } catch (err) {
     console.error('خطأ في جلب ورقة التكلفة:', err);
     return errorResponse(res, 'فشل تحميل ورقة التكلفة', 500, err.message);
+  }
+}
+
+// الورقة المدمجة «المنتج بالكامل» — قراءة فقط لأدوار ShowCost
+// (بوابة المسار)، وجسمها بقائمة حقول مغلقة في mergedCostToResponse:
+// لا سعر بيع لأي دور، والمبيعات لا تصل هنا أصلًا.
+async function getMergedCostSheet(req, res) {
+  try {
+    const productId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    }
+
+    const data = await productsQueries.getProductMergedCost(productId);
+    if (!data) return notFoundResponse(res, 'المنتج غير موجود');
+
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('خطأ في جلب الورقة المدمجة:', err);
+    return errorResponse(res, 'فشل تحميل الورقة المدمجة', 500, err.message);
   }
 }
 
@@ -1187,6 +1239,7 @@ module.exports = {
   create,
   update,
   getCostSheet,
+  getMergedCostSheet,
   saveCostSheet,
   uploadProductImage,
   addImage,
@@ -1223,6 +1276,8 @@ module.exports = {
   // دوال نقية تُصدَّر للاختبارات فقط
   _test: {
     scopeProductPricing,
+    scopeAlternativeSale,
+    scopePriceChangeLog,
     filterProductWriteByRole,
     canEditCostPrices,
     canEditSalePrices,

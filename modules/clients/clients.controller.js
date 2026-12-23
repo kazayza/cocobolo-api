@@ -3,11 +3,18 @@ const {
   parseExportFilter, buildClientsCsvBuffer, exportFileName,
 } = require('./clients-export');
 const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
+const { gates: materialsGates } = require('../materials/materials.logic');
+
+// مورّدو الخامات المميّزون لا يظهرون إلا لمن يرى فواتير شراء
+// الخامات (الأدمن ومدير الحسابات والمحاسب وصلاحية المصنع).
+function hideMaterialsSuppliers(req) {
+  return !materialsGates.canSeeMaterialsSuppliers(req.auth);
+}
 
 // جلب كل العملاء
 async function getAll(req, res) {
   try {
-    const clients = await clientsQueries.getAllClients();
+    const clients = await clientsQueries.getAllClients(hideMaterialsSuppliers(req));
     return res.json(clients);
   } catch (err) {
     console.error('خطأ في جلب العملاء:', err);
@@ -18,7 +25,7 @@ async function getAll(req, res) {
 // جلب قائمة العملاء (مختصرة)
 async function getList(req, res) {
   try {
-    const clients = await clientsQueries.getClientsList();
+    const clients = await clientsQueries.getClientsList(hideMaterialsSuppliers(req));
     return res.json(clients);
   } catch (err) {
     console.error('خطأ في جلب العملاء:', err);
@@ -35,7 +42,7 @@ async function search(req, res) {
       return res.json([]);
     }
 
-    const clients = await clientsQueries.searchClients(String(q).trim());
+    const clients = await clientsQueries.searchClients(String(q).trim(), hideMaterialsSuppliers(req));
     return res.json(clients);
   } catch (err) {
     console.error('خطأ في البحث عن العميل:', err);
@@ -46,7 +53,7 @@ async function search(req, res) {
 // ملخص العملاء
 async function getSummary(req, res) {
   try {
-    const summary = await clientsQueries.getClientsSummary();
+    const summary = await clientsQueries.getClientsSummary(hideMaterialsSuppliers(req));
     return res.json(summary);
   } catch (err) {
     console.error('خطأ في جلب ملخص العملاء:', err);
@@ -66,7 +73,7 @@ async function getById(req, res) {
       return errorResponse(res, 'معرف العميل غير صالح', 400);
     }
 
-    const client = await clientsQueries.getClientById(numericId);
+    const client = await clientsQueries.getClientById(numericId, hideMaterialsSuppliers(req));
 
     if (!client) {
       return notFoundResponse(res, 'العميل غير موجود');
@@ -245,12 +252,48 @@ async function getAdvances(req, res) {
   }
 }
 
+// تسجيل سلفة عميل — POST /api/clients/:id/advances
+// البوابة في المسار: frmInvoices:Add أو Admin (CustomerAdvances).
+async function addAdvance(req, res) {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (isNaN(id)) return errorResponse(res, 'معرف العميل غير صالح', 400);
+    const result = await clientsQueries.addClientAdvance(
+      id, req.body || {}, req.auth?.username,
+    );
+    return successResponse(res, result, result.message, 201);
+  } catch (err) {
+    console.error('خطأ في تسجيل الدفعة المقدمة:', err);
+    return errorResponse(res, err.statusCode ? err.message : 'فشل تسجيل الدفعة المقدمة',
+      err.statusCode || 500, err.message);
+  }
+}
+
+// حذف سلفة عميل — DELETE /api/clients/:id/advances/:chargeId
+async function deleteAdvance(req, res) {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const chargeId = parseInt(req.params.chargeId, 10);
+    if (isNaN(id) || isNaN(chargeId)) {
+      return errorResponse(res, 'معرف غير صالح', 400);
+    }
+    const result = await clientsQueries.deleteClientAdvance(
+      id, chargeId, req.auth?.username,
+    );
+    return successResponse(res, result, result.message);
+  } catch (err) {
+    console.error('خطأ في حذف الدفعة المقدمة:', err);
+    return errorResponse(res, err.statusCode ? err.message : 'فشل حذف الدفعة المقدمة',
+      err.statusCode || 500, err.message);
+  }
+}
+
 // تصدير العملاء CSV — مرآة ExportToExcel في بلازور (انظر
 // clients-export.js). البوابة في المسار: parties.canView.
 async function exportClients(req, res) {
   try {
     const filter = parseExportFilter(req.query);
-    const rows = await clientsQueries.getClientsForExport(filter);
+    const rows = await clientsQueries.getClientsForExport(filter, hideMaterialsSuppliers(req));
     const buffer = buildClientsCsvBuffer(rows);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${exportFileName()}"`);
@@ -267,6 +310,8 @@ async function exportClients(req, res) {
 module.exports = {
   exportClients,
   getAdvances,
+  addAdvance,
+  deleteAdvance,
   getAll,
   getList,
   search,

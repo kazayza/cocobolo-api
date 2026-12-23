@@ -8,7 +8,7 @@ async function getCompanyInfo() {
       SELECT 
         CompanyID, CompanyName, Logo, LogoPath,
         Address, Phone1, Phone2, SalesEmail, InfoEmail,
-        Website, CurrentVersion
+        Website, tocDropBox AS TocDropBox, CurrentVersion
       FROM CompanyInfo
     `);
   
@@ -30,14 +30,18 @@ async function updateCompanyInfo(data) {
     .input('phone2', sql.NVarChar(20), data.phone2 || null)
     .input('salesEmail', sql.NVarChar(100), data.salesEmail)
     .input('infoEmail', sql.NVarChar(100), data.infoEmail)
-    .input('website', sql.NVarChar(100), data.website);
+    .input('website', sql.NVarChar(100), data.website)
+    .input('tocDropBox', sql.NVarChar(sql.MAX), data.tocDropBox || null)
+    .input('currentVersion', sql.NVarChar(20), data.currentVersion || null);
 
   let query = `
     UPDATE CompanyInfo SET
       CompanyName = @companyName, Address = @address,
       Phone1 = @phone1, Phone2 = @phone2,
       SalesEmail = @salesEmail, InfoEmail = @infoEmail,
-      Website = @website
+      Website = @website,
+      tocDropBox = @tocDropBox,
+      CurrentVersion = ISNULL(@currentVersion, CurrentVersion)
   `;
 
   // إذا فيه لوجو جديد

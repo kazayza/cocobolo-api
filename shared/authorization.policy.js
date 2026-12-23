@@ -27,10 +27,14 @@ const roles = {
   productionManager: (a) => isRole(a, 'ProductionManager'),
   factoryManager: (a) => isRole(a, 'FactoryManager'),
   hrManager: (a) => isRole(a, 'HrManager', 'HRManager'),
+  // دور عمليات الموارد البشرية (المالك 2026-12-22): متابِع بالإشعارات،
+  // ورؤيته للشاشات بصلاحيات عرض ممنوحة لشخصه لا بالدور وحده.
+  hrOperation: (a) => isRole(a, 'HrOperation'),
   user: (a) => isRole(a, 'User'),
   deliveryOfficer: (a) => isRole(a, 'DeliveryOfficer'),
   productionOfficer: (a) => isRole(a, 'ProductionOfficer'),
   planningManager: (a) => isRole(a, 'PlanningManager'),
+  materialStorekeeper: (a) => isRole(a, 'MaterialStorekeeper'),
   designEngineer: (a) => isRole(a, 'DesignEngineer'),
   executionEngineer: (a) => isRole(a, 'ExecutionEngineer'),
   b2b: (a) => isRole(a, 'B2B'),
@@ -133,6 +137,17 @@ const products = {
   canCreate: (a) => roles.admin(a) || hasClaim(a, 'frm_Products:Add'),
   canEdit: (a) => roles.admin(a) || roles.factory(a) || hasClaim(a, 'frm_Products:Edit'),
   canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_Products:Delete'),
+  // سعر بيع المنتج — قائمة سماح صريحة (قرار المالك 2026-12-20،
+  // بلازور AppAuthorization.CanViewProductSalePrice): Admin وSales
+  // وSalesManager وGeneralManager والمحاسب (Account/Accountant)
+  // وAccountManager فقط. لا أحد غيرهم — المصنع خصوصًا لا يراه أبدًا،
+  // ولا مطالبة شاشة تعوّض الدور.
+  canViewSalePrice: (a) => roles.admin(a)
+    || roles.sales(a)
+    || roles.salesManager(a)
+    || roles.generalManager(a)
+    || roles.account(a)
+    || roles.accountManager(a),
   // ورقة تكلفة المصنع — بلازور ProductForm: ShowCost == CanEditCost ==
   // Admin | AccountManager | Account | factory (نفس المجموعة رؤيةً وتحريرًا)
   canSeeCostSheet: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a) || roles.factory(a),
@@ -158,7 +173,9 @@ const products = {
 
 const priceList = {
   canView: (a) => roles.admin(a) || hasClaim(a, 'frm_PriceList:View'),
-  canSeeSalePrices: (a) => !roles.factory(a),
+  // أسعار بيع قائمة الأسعار بنفس قائمة السماح الستة (كانت «غير
+  // المصنع» أوسع من بلازور فتسرّب البيع لأي حامل مطالبة عرض).
+  canSeeSalePrices: (a) => products.canViewSalePrice(a),
   canSeeCosts: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a),
   canEditSalePrice: (a) => roles.admin(a) || roles.accountManager(a),
   canEditCost: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a),
@@ -225,6 +242,18 @@ const parties = {
   canUseForm: (a) => parties.canView(a) || parties.canAdd(a) || parties.canEdit(a),
 };
 
+const commissions = {
+  // العمولات: بلازور لا يعرّف إلا بوابة العرض frm_Commissions:View
+  // (SidebarNav.razor:430، وصفحة /crm/commissions معلّقة) — لا توجد
+  // مطالبة اعتماد مستقلة. الكتابات على أفعال النموذج الأربعة القياسية
+  // كما في expenses/parties: الإضافة Add، والاعتماد (تعديل حالة)
+  // Edit، والحذف Delete، وAdmin بديلًا كاصطلاح هذا الملف.
+  canView: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:View'),
+  canAdd: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:Add'),
+  canEdit: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:Edit'),
+  canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_Commissions:Delete'),
+};
+
 const jobOrders = {
   canView: (a) => roles.admin(a)
     || roles.salesManager(a)
@@ -250,6 +279,55 @@ const jobOrders = {
   canViewProtectedAccountManager: (a) => roles.admin(a)
     || roles.accountManager(a)
     || roles.account(a),
+};
+
+
+// Module C — مراجعة الجوب أوردر وورقته وأمر التنفيذ والعينة:
+// مرآة بلازور عند 301b3e9 (ExecutionOrderPage بوابة العرض
+// والاعتماد، JobOrderSheetAccess، JobOrderReviewService).
+// المقعد المعيّن وموظف مبيعات العميل ومسؤول العينة فحوص صفية
+// في المتحكم فوق هذه البوابات.
+const jobOrder = {
+  // الاعتماد الفعلي وأمر التنفيذ: المبيعات بمستوياتها والأدمن.
+  canApproveExecution: (a) => roles.admin(a)
+    || roles.sales(a)
+    || roles.salesManager(a)
+    || roles.accountManager(a)
+    || roles.generalManager(a),
+  // عرض صفحة أمر التنفيذ (ExecutionOrderPage.CanView).
+  canViewExecution: (a) => jobOrder.canApproveExecution(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a)
+    || roles.productionOfficer(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a)
+    || hasClaim(a, 'frm_JobOrders:View'),
+  // عرض مراجعة الجوب أوردر لكل فاتورة (بوابة JobSpec).
+  canViewReview: (a) => jobOrder.canApproveExecution(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a)
+    || roles.productionOfficer(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a)
+    || hasClaim(a, 'frm_JobOrders:View'),
+  // ورقة الجوب أوردر بالأدوار (JobOrderSheetAccess) — وموظف
+  // مبيعات العميل نفسه فحص صفي في المتحكم.
+  canViewSheetByRole: (a) => roles.admin(a)
+    || roles.productionManager(a)
+    || roles.factoryManager(a)
+    || roles.productionOfficer(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a)
+    || hasClaim(a, 'frm_JobOrderSheet:View'),
+  // إرسال دفعة القشرة والدهان وقرارها: _canPlan في صفحة الخطة.
+  canPlanSample: (a) => roles.admin(a) || roles.productionManager(a),
+  // تسليم العينة بالأدوار (صفحة الخطة) — والمسؤول فحص صفي.
+  canDeliverSampleByRole: (a) => roles.admin(a)
+    || roles.productionManager(a)
+    || roles.factory(a)
+    || roles.factoryManager(a),
 };
 
 // DeliveryPermissions.cs is the source of truth for this matrix.
@@ -411,6 +489,13 @@ const reports = {
     || hasClaim(a, 'rpt_SalesAnalytics:View')
     || hasClaim(a, 'frm_SalesAnalytics:View'),
   canExportExecutiveCockpit: (a) => reports.canViewExecutiveCockpit(a),
+  // كشف حساب العملاء والموردين (قرار المالك 2026-12-22،
+  // AppAuthorization.CanViewPartyStatement حرفيًا): الأدمن ومدير
+  // الحسابات والمحاسب بصيغتي دوره (Account/Accountant) فقط —
+  // لا Claims ولا GeneralManager ولا AccountsManager.
+  canViewPartyStatement: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.account(a),
 };
 
 // ============================================================
@@ -453,6 +538,22 @@ const payroll = {
     || roles.hrManager(a)
     || roles.accountManager(a)
     || isRole(a, 'AccountsManager'),
+  // Module K — مرآة AppAuthorization في ويب 301b3e9 حرفيًا:
+  // المعالجة/الحفظ (CanProcessPayroll): Admin أو HrManager/HRManager
+  // أو AccountManager/AccountsManager أو frm_Payroll:Edit.
+  canProcess: (a) => roles.admin(a)
+    || roles.hrManager(a)
+    || roles.accountManager(a)
+    || isRole(a, 'AccountsManager')
+    || hasClaim(a, 'frm_Payroll:Edit'),
+  // الاعتماد/الرفض (CanApprovePayroll): Admin وAccountManager فقط —
+  // لا محاسب ولا مدير موارد ولا AccountsManager بصيغتها الأخرى.
+  canApprove: (a) => roles.admin(a) || roles.accountManager(a),
+  // الصرف (CanPayPayroll): الاعتماد نفسه مضافًا إليه المحاسب
+  // بصيغتي دوره Account/Accountant («الصرف ايضا للمحاسب»).
+  canPay: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.account(a),
 };
 
 const offPayroll = {
@@ -468,6 +569,10 @@ const offPayroll = {
   // الاعتماد/الرفض/الصرف: بوابة عمليات الرواتب نفسها، ويبقى حارس
   // المراجع الأضيق (Admin/AccountManager) مطبقًا داخل المحرك.
   canReviewOrPay: (a) => payroll.canMutate(a),
+  // Module K: فصل الاعتماد عن الصرف كما في الويب — الاعتماد
+  // Admin/AccountManager فقط، والصرف يزيد عليه المحاسب.
+  canApprove: (a) => payroll.canApprove(a),
+  canPay: (a) => payroll.canPay(a),
 };
 
 const expenses = {
@@ -506,6 +611,12 @@ const settings = {
 const employees = {
   canCreate: (a) => roles.admin(a) || roles.hrManager(a) || hasClaim(a, 'frm_Employees:Add'),
   canEdit: (a) => roles.admin(a) || roles.hrManager(a) || hasClaim(a, 'frm_Employees:Edit'),
+  // الراتب الأساسي (قرار المالك 2026-12-20، بلازور
+  // AppAuthorization.CanViewEmployeeBasicSalary): الأدمن أو حامل
+  // frm_EmployeeBasicSalary:View الممنوحة للشخص بعينه فقط — لا دور
+  // آخر (HR/مدير حسابات/مدير عام) يعوّضها، ولا علاقة لها بالرواتب.
+  canViewBasicSalary: (a) => roles.admin(a)
+    || hasClaim(a, 'frm_EmployeeBasicSalary:View'),
 };
 
 const shifts = {
@@ -573,6 +684,23 @@ const attendance = {
     || roles.account(a)
     || roles.hrManager(a)
     || hasClaim(a, 'frm_Attendance:Edit'),
+  // Module K — استيراد/معالجة البصمة: بوابة BiometricImportPage
+  // في الويب حرفيًا: Admin/HrManager/HRManager/AccountManager/
+  // Account أو frm_ImportBiometric:View.
+  canImportBiometric: (a) => roles.admin(a)
+    || roles.hrManager(a)
+    || roles.accountManager(a)
+    || isRole(a, 'Account')
+    || hasClaim(a, 'frm_ImportBiometric:View'),
+  // التقرير الشهري للحضور وتصديره: عائلة مديري الحضور أو مطالبة
+  // عرض الحضور/تقرير الرواتب (صفحة الويب Authorize فقط وخدمتها
+  // بلا بوابة — إغلاق مقصود على نمط إصلاح تقرير الرواتب الشهري).
+  canViewMonthlyReport: (a) => roles.admin(a)
+    || roles.hrManager(a)
+    || roles.accountManager(a)
+    || roles.account(a)
+    || roles.salesManager(a)
+    || hasAnyClaim(a, 'frm_Attendance:View', 'frmPayrollReport:View'),
 };
 
 const loans = {
@@ -623,6 +751,21 @@ const crmViewAll = (a) => roles.admin(a)
   || roles.accountManager(a)
   || roles.salesManager(a);
 
+// مدراء الليدز في بلازور (CrmSecurity.IsLeadManager) وجمهور B2B
+// (B2bCrmPermissions.CanView) — لتقارير CRM وسجل التواصلات وملف
+// العميل (Module J).
+const crmLeadManagers = (a) => roles.admin(a)
+  || roles.salesManager(a)
+  || roles.generalManager(a)
+  || isRole(a, 'SocialManager')
+  || roles.accountManager(a);
+
+const crmB2bCanView = (a) => roles.admin(a)
+  || roles.accountManager(a)
+  || roles.generalManager(a)
+  || roles.b2b(a)
+  || hasClaim(a, 'frm_B2BCrm:View');
+
 const crm = {
   canViewAll: crmViewAll,
   leads: {
@@ -662,6 +805,47 @@ const crm = {
       || hasAnyClaim(a, 'frmInteractionsLog:View', 'frmNewInteraction:View'),
     canCreate: (a) => roles.admin(a) || hasClaim(a, 'frmNewInteraction:Add'),
     canViewAll: crmViewAll,
+    // سجل التواصلات العام — مرآة CrmSecurity.CanViewInteractionsLog
+    // في بلازور (301b3e9): مدراء الليدز أو صلاحية السجل أو الفرص
+    // أو جمهور B2B (مدراؤه ومختصه وحامل frm_B2BCrm:View).
+    canViewLog: (a) => crmLeadManagers(a)
+      || hasAnyClaim(a, 'frmInteractionsLog:View', 'frmNewInteraction:View')
+      || crmB2bCanView(a),
+    canExportLog: (a) => roles.admin(a) || hasClaim(a, 'frmInteractions:Export'),
+  },
+  // تقارير CRM الاثنا عشر وفهرسها — مرآة CrmSecurity.CanViewCrmReports:
+  // مدراء الليدز (Admin/SalesManager/GeneralManager/SocialManager/
+  // AccountManager) أو صلاحية لوحة CRM القائمة بصيغتيها.
+  reports: {
+    canView: (a) => crmLeadManagers(a)
+      || hasAnyClaim(a, 'frmCRM_Dashboard:View', 'frmCrmDashboard:View'),
+  },
+  // ملف العميل الموحد — مرآة CrmCustomerProfile: Admin أو
+  // frmClientCard:View أو frm_PartiesList:View، وتبويباته بصلاحياتها.
+  clientFile: {
+    canView: (a) => roles.admin(a)
+      || hasAnyClaim(a, 'frmClientCard:View', 'frm_PartiesList:View'),
+    canViewInvoices: (a) => roles.admin(a) || hasClaim(a, 'frm_PartiesInvoices:View'),
+    canViewQuotations: (a) => roles.admin(a) || hasClaim(a, 'frmQuotationsList:View'),
+    canViewComplaints: (a) => roles.admin(a) || hasClaim(a, 'frm_Complaints_Main:View'),
+    // التكلفة والربح داخل تبويب العروض لأصحاب التكلفة فقط
+    // (Admin/AccountManager/Accountant/Factory) — لا تُرسل لغيرهم.
+    canViewCost: (a) => roles.admin(a)
+      || roles.accountManager(a)
+      || roles.account(a)
+      || roles.factory(a),
+  },
+  // تقويمي — مرآة MyCalendar: أي مستخدم مسجل يرى جدوله، واختيار
+  // موظف آخر أو الكل لـ Admin/SalesManager فقط.
+  calendar: {
+    canPickEmployee: (a) => roles.admin(a) || roles.salesManager(a),
+  },
+  b2b: {
+    canView: crmB2bCanView,
+    canViewAll: (a) => roles.admin(a)
+      || roles.accountManager(a)
+      || roles.generalManager(a),
+    isSpecialist: (a) => roles.b2b(a),
   },
 };
 
@@ -683,17 +867,34 @@ const manufacturing = {
     || roles.salesManager(a)
     || roles.accountManager(a)
     || roles.generalManager(a)
-    || roles.hrManager(a),
+    || roles.hrManager(a)
+    // صلاحية عرض خطط الإنتاج لشخص بعينه (ScreenPermissions في بلازور)
+    || hasClaim(a, 'frm_ProductionPlans:View'),
   // _canView في متابعة المراحل: نفس المجموعة + مهندسا التصميم والتنفيذ،
   // ومن عداهم يرى مراحله المعيّن عليها فقط (تُصفّى داخل الوحدة).
   canViewAllStages: (a) => manufacturing.canViewAllPlans(a)
     || roles.designEngineer(a)
     || roles.executionEngineer(a),
+  // رؤية خطة الصيانة (MaintenanceStagePlanService.CanViewPlan +
+  // DeliveryPermissions.CanViewMaintenance في بلازور): أصحاب المتابعة
+  // أو صلاحية عرض الصيانة لشخص بعينه. مسؤول المرحلة/الجودة يراها
+  // بمشاركته الشخصية داخل الوحدة ولو لم يكن من هذه الأدوار.
+  canViewMaintenancePlan: (a) => roles.admin(a)
+    || roles.productionManager(a)
+    || roles.factoryManager(a)
+    || roles.productionOfficer(a)
+    || roles.factory(a)
+    || roles.accountManager(a)
+    || roles.deliveryOfficer(a)
+    || roles.hrManager(a)
+    || roles.sales(a)
+    || hasClaim(a, 'frmDeliveryMaintenance:View'),
   // _canPlan / _canEditPlan / _canMove / _canApproveDate في صفحة الخطة.
   canPlan: (a) => roles.admin(a) || roles.productionManager(a),
   canEditPlan: (a) => manufacturing.canPlan(a) || roles.productionOfficer(a),
+  // تحريك المرحلة (بدء/إنهاء/تعذر): مسؤولها نفسه أو الأدمن ومديرا
+  // المصنع والإنتاج — دور factory العام وحده لا يحرّك أي مرحلة.
   canMove: (a) => roles.admin(a)
-    || roles.factory(a)
     || roles.factoryManager(a)
     || roles.productionManager(a),
   canApproveDate: (a) => roles.admin(a) || roles.productionManager(a),
@@ -720,6 +921,192 @@ const manufacturing = {
     || roles.generalManager(a),
 };
 
+
+// ============================================================
+// الجوب أوردر (JobSpec) + تسعير المصنع ثلاثي الباقات — مرآة
+// Components/Pages/Sales/JobSpec.razor (301b3e9):
+//  _canView: Admin|SalesManager|Sales|AccountManager|
+//    GeneralManager|ProductionManager|ProductionOfficer|
+//    FactoryManager|factory|frm_JobOrders:View|مهندس تصميم/تنفيذ
+//  _canAsk (استفسار المصنع): Admin|factory|FactoryManager|
+//    ProductionManager
+//  _canAnswer (المبيعات: اعتماد بديل/طلب تعديل/استفسار):
+//    Admin|Sales|SalesManager|GeneralManager
+//  _canPrice (تسعير/بديل/لا يمكن التسعير/التكلفة كما هي):
+//    Admin|AccountManager|factory فقط
+//  رؤية التكلفة: Admin|AccountManager|Account|factory —
+//    المصنع لا يرى سعر بيع أبدًا، والمبيعات لا ترى تكلفة أبدًا،
+//    وبطاقات الجوب أوردر بلا أي أسعار لأي دور.
+// ============================================================
+const jobSpec = {
+  canView: (a) => roles.admin(a)
+    || roles.salesManager(a)
+    || roles.sales(a)
+    || roles.accountManager(a)
+    || roles.generalManager(a)
+    || roles.productionManager(a)
+    || roles.productionOfficer(a)
+    || roles.factoryManager(a)
+    || roles.factory(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a)
+    || isRole(a, 'مهندس تصميم', 'مهندس تنفيذ', 'مهندس تنفيد')
+    || hasClaim(a, 'frm_JobOrders:View'),
+  canAsk: (a) => roles.admin(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  canAnswer: (a) => roles.admin(a)
+    || roles.sales(a)
+    || roles.salesManager(a)
+    || roles.generalManager(a),
+  canPrice: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.factory(a),
+  canSeeCost: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.account(a)
+    || roles.factory(a),
+  canSeeInvoices: (a) => roles.admin(a)
+    || hasClaim(a, 'frm_PartiesInvoices:View'),
+  canOpenExecution: (a) => jobSpec.canView(a),
+};
+
+// ============================================================
+// وحدة L — إكمالات التطابق المتنوعة (2026-12-22): بوابات
+// بمرآة بلازور حرفيًا لكل سطح جديد.
+// ============================================================
+const misc = {
+  // إدارة B2B — B2BPermissions.CanManage في بلازور:
+  // Admin/GeneralManager/AccountManager أو Claim ‏B2B:View.
+  canManageB2b: (a) => roles.admin(a)
+    || roles.generalManager(a)
+    || roles.accountManager(a)
+    || hasClaim(a, 'B2B:View'),
+  // سجل التدقيق — AuditPermissions في بلازور: العرض
+  // Admin/AccountManager أو frm_AuditViewer:View، والتصدير
+  // Admin أو frm_AuditViewer:Export (الحذف/التطهير لا يُبنى
+  // في الموبايل — إجراء مدمّر يبقى في الويب).
+  canViewAudit: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || hasClaim(a, 'frm_AuditViewer:View'),
+  canExportAudit: (a) => roles.admin(a)
+    || hasClaim(a, 'frm_AuditViewer:Export'),
+  // لوحة التسويق — MarketingDashboard.razor: الأدوار الستة.
+  canViewMarketing: (a) => roles.admin(a)
+    || roles.generalManager(a)
+    || roles.salesManager(a)
+    || roles.accountManager(a)
+    || isRole(a, 'SocialManager')
+    || isRole(a, 'SocialView'),
+  // متغيرات المنتج — صفحة Admin/ProductVariables في بلازور
+  // بلا بوابة Claim ظاهرة؛ إدارة قوائم المواصفات عمل إداري
+  // للمصنع والإدارة، فالبوابة Admin/factory أو Claim المنتجات.
+  canManageProductVariables: (a) => roles.admin(a)
+    || roles.factory(a)
+    || hasClaim(a, 'frm_Products:Edit'),
+  // الفروع — Admin/Branches في بلازور: Admin فقط عرضًا وإدارة.
+  canManageBranches: (a) => roles.admin(a),
+  // بيانات الشركة — CompanyInfoPage: frm_CompanyInfo:View/Add/Edit
+  // (Admin بديلًا كاصطلاح هذا الملف).
+  canViewCompanyInfo: (a) => roles.admin(a) || hasClaim(a, 'frm_CompanyInfo:View'),
+  canEditCompanyInfo: (a) => roles.admin(a)
+    || hasAnyClaim(a, 'frm_CompanyInfo:Edit', 'frm_CompanyInfo:Add'),
+  // سلف العملاء — CustomerAdvances.razor: الإضافة
+  // frmInvoices:Add والحذف frmInvoices:Delete أو Admin.
+  canAddAdvance: (a) => roles.admin(a) || hasClaim(a, 'frmInvoices:Add'),
+  canDeleteAdvance: (a) => roles.admin(a) || hasClaim(a, 'frmInvoices:Delete'),
+  // أنواع الشكاوى والتصدير — ComplaintPermissions في بلازور:
+  // إدارة الأنواع Admin/SalesManager/GeneralManager،
+  // والتصدير يضيف AccountManager.
+  canManageComplaintTypes: (a) => roles.admin(a)
+    || roles.salesManager(a)
+    || roles.generalManager(a),
+  canExportComplaints: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.salesManager(a)
+    || roles.generalManager(a),
+};
+
+// ============================================================
+// مركز تقارير المصنع + لوحة متابعة التصنيع + إدارة المراحل
+// (MODULE I) — مرآة حرفية لبوابات بلازور 301b3e9:
+// Services/FactoryReportsService.cs (CanOperational/CanMaintenance/
+// CanMaintenanceCost/CanPenaltyDetail/CanProfitability/CanEnter)،
+// وMaterialGates في Services/MaterialService.cs (CanViewStock/
+// CanSeeMovementPrices)، وDeliveryPermissions.CanViewMaintenance/
+// CanSeeRepairCost، وProductionDashboard.razor _canView،
+// وAdmin/StageManagement.razor (الأدمن وحده).
+// مطالبة frm_FactoryReports:View الشخصية تفتح التقارير التشغيلية
+// فقط؛ لا تفتح ربحية ولا تكلفة ولا جزاءات ولا أسعار خامات.
+// ============================================================
+const factoryReports = {
+  // تقارير تشغيلية: حالة ومواعيد وتأخير — بلا مبالغ إطلاقًا.
+  canOperational: (a) => hasClaim(a, 'frm_FactoryReports:View')
+    || roles.admin(a)
+    || roles.generalManager(a)
+    || roles.accountManager(a)
+    || roles.productionManager(a)
+    || roles.factoryManager(a)
+    || roles.productionOfficer(a)
+    || roles.factory(a)
+    || roles.planningManager(a)
+    || roles.sales(a)
+    || roles.salesManager(a)
+    || roles.deliveryOfficer(a),
+  // الصيانة والجزاءات: من يرى الصيانة أصلًا (DeliveryPermissions.
+  // CanViewMaintenance)؛ المبالغ تُحجب داخل التقرير لأصحابها.
+  canMaintenance: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.productionManager(a)
+    || roles.factoryManager(a)
+    || roles.deliveryOfficer(a)
+    || roles.hrManager(a)
+    || roles.sales(a)
+    || hasClaim(a, 'frmDeliveryMaintenance:View'),
+  // تكلفة الصيانة الداخلية: أصحابها القائمون فقط
+  // (DeliveryPermissions.CanSeeRepairCost) — لا مبيعات ولا مناديب.
+  canMaintenanceCost: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.productionManager(a)
+    || roles.factoryManager(a),
+  // تفاصيل الجزاء والمتسبب: أصحاب التكلفة + مدير الموارد البشرية.
+  canPenaltyDetail: (a) => factoryReports.canMaintenanceCost(a)
+    || roles.hrManager(a),
+  // ربحية الفاتورة بعد الصيانة: الأدمن ومدير الحسابات فقط.
+  canProfitability: (a) => roles.admin(a) || roles.accountManager(a),
+  // تقرير خامات المصنع (MaterialGates.CanViewStock): المعرض
+  // والمبيعات محجوبان بالكامل، ومديرا الإنتاج والمصنع خارج هذا
+  // التقرير ببوابة بلازور القائمة دون أي توسيع.
+  canViewMaterials: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.account(a)
+    || roles.factory(a)
+    || roles.materialStorekeeper(a),
+  // أسعار الخامات وقيمة مخزونها: الأدمن ومدير الحسابات والمحاسب فقط
+  // (MaterialGates.CanSeeMovementPrices/CanSeeStockValue) — المصنع
+  // وأمين المخزن يريان الكميات بلا أسعار.
+  canSeeMaterialPrices: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.account(a),
+  // دخول المركز: أي تقرير متاح (FactoryReportsService.CanEnter).
+  canEnter: (a) => factoryReports.canOperational(a)
+    || factoryReports.canMaintenance(a)
+    || factoryReports.canViewMaterials(a)
+    || factoryReports.canProfitability(a),
+  // لوحة متابعة التصنيع (ProductionDashboard.razor _canView):
+  // طاقم المصنع والإدارة، أو مطالبة عرض خطط الإنتاج الشخصية.
+  canViewProductionDashboard: (a) => roles.admin(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a)
+    || roles.productionOfficer(a)
+    || hasClaim(a, 'frm_ProductionPlans:View'),
+  // إدارة المراحل (Admin/StageManagement.razor + بوابة الخدمة
+  // ProductionStageScheduleService.IsAdmin): صاحب النظام وحده.
+  canManageStages: (a) => roles.admin(a),
+};
+
 module.exports = {
   norm,
   isRole,
@@ -737,7 +1124,9 @@ module.exports = {
   priceList,
   quotations,
   parties,
+  commissions,
   jobOrders,
+  jobOrder,
   delivery,
   purchaseReceipts,
   factoryPurchases,
@@ -756,4 +1145,7 @@ module.exports = {
   employeePenalties,
   attendance,
   manufacturing,
+  jobSpec,
+  misc,
+  factoryReports,
 };

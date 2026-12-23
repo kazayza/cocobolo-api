@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 const notificationsQueries = require('../notifications/notifications.queries');
 
 // ═══════════════════════════════════════════════════════════
@@ -71,11 +72,11 @@ async function getLeads(filters = {}) {
   }
 
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(100), `%${String(filters.search).trim()}%`);
+    request.input('search', sql.NVarChar(100), likePattern(String(filters.search).trim()));
     where += ` AND (
-      l.FullName LIKE @search OR l.Phone LIKE @search OR l.Phone2 LIKE @search
-      OR l.CampaignName LIKE @search OR l.AdName LIKE @search
-      OR l.City LIKE @search OR l.ProjectType LIKE @search
+      ${normSql('l.FullName')} LIKE @search OR ${normSql('l.Phone')} LIKE @search OR ${normSql('l.Phone2')} LIKE @search
+      OR ${normSql('l.CampaignName')} LIKE @search OR ${normSql('l.AdName')} LIKE @search
+      OR ${normSql('l.City')} LIKE @search OR ${normSql('l.ProjectType')} LIKE @search
     ) `;
   }
 
@@ -159,7 +160,7 @@ async function getLeads(filters = {}) {
   const dataReq = pool.request();
   if (status && status !== 'الكل') dataReq.input('status', sql.NVarChar(50), status);
   if (filters.search && String(filters.search).trim()) {
-    dataReq.input('search', sql.NVarChar(100), `%${String(filters.search).trim()}%`);
+    dataReq.input('search', sql.NVarChar(100), likePattern(String(filters.search).trim()));
   }
   if (employeeId) dataReq.input('employeeId', sql.Int, employeeId);
   if (accessFrom && !Number.isNaN(accessFrom.getTime())) dataReq.input('accessFrom', sql.DateTime, accessFrom);

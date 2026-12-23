@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 const factoryCost = require('./factory-cost.sheet');
 const alternatives = require('./factory-alternatives');
 const workflow = require('./pricing-workflow');
@@ -138,8 +139,8 @@ async function getAllProducts(search = '', groupId = null, statusId = null, owne
 
   // فلتر البحث
   if (search && search.trim() !== '') {
-    query += ` AND (p.ProductName LIKE @search OR pa.PartyName LIKE @search OR CAST(p.ProductID AS NVARCHAR) LIKE @search)`;
-    request.input('search', sql.NVarChar, `%${search}%`);
+    query += ` AND (${normSql('p.ProductName')} LIKE @search OR ${normSql('pa.PartyName')} LIKE @search OR CAST(p.ProductID AS NVARCHAR) LIKE @search)`;
+    request.input('search', sql.NVarChar, likePattern(search));
   }
 
   // فلتر المجموعة
@@ -764,6 +765,46 @@ async function getProductCostSheet(productId) {
   const { sheets } = factoryCost.parseSheets(rowsResult.recordset);
   const itemNames = await getFactoryCostItemNames();
   return { sheets, itemNames };
+}
+
+// قراءة الورقة المدمجة «المنتج بالكامل» للقراءة فقط: ورقة المنتج
+// (CostSheet) + أوراق مكوناته (CostPart) + مكونات المنتج بكمياتها،
+// وتُدمج في factory-cost.sheet كما في ProductForm.MergedSheet.
+// لا يُختار أي عمود سعر بيع أو تكلفة خام من Products أصلًا — الاسم
+// والرقم فقط — فلا يخرج سعر بيع للمصنع من هذا المسار بأي حال.
+// يرجع null إذا لم يوجد المنتج.
+async function getProductMergedCost(productId) {
+  const pool = await connectDB();
+  const productResult = await pool.request()
+    .input('id', sql.Int, productId)
+    .query('SELECT ProductID, ProductName FROM Products WHERE ProductID = @id');
+  if (productResult.recordset.length === 0) return null;
+
+  const componentsResult = await pool.request()
+    .input('id', sql.Int, productId)
+    .query(`
+      SELECT ComponentID, ComponentName, Quantity
+      FROM ProductComponents
+      WHERE ProductID = @id
+      ORDER BY ComponentID
+    `);
+
+  const rowsResult = await pool.request()
+    .input('id', sql.Int, productId)
+    .query(`
+      SELECT PriceType, OldPrice, NewPrice, ChangeReason
+      FROM PriceHistory
+      WHERE ProductID = @id AND PriceType IN ('CostSheet', 'CostPart')
+    `);
+  const { sheets: ownSheets } = factoryCost.parseSheets(rowsResult.recordset);
+  const { parts: partSheets } = factoryCost.parsePartSheets(rowsResult.recordset);
+
+  return factoryCost.mergedCostToResponse({
+    product: productResult.recordset[0],
+    components: componentsResult.recordset,
+    ownSheets,
+    partSheets,
+  });
 }
 
 // حفظ ورقة المنتج — مرآة ProductForm.WriteCostSheetsAsync في حدود ما
@@ -1786,6 +1827,7 @@ module.exports = {
   getPricingStatuses,
   getFactoryCostItemNames,
   getProductCostSheet,
+  getProductMergedCost,
   saveProductCostSheet,
   hasAlternativesTables,
   getProductAlternatives,

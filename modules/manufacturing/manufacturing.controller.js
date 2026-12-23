@@ -1,7 +1,10 @@
 // ============================================================
-// Phase C — متحكم التصنيع: خطط الإنتاج ومراحلها واجتماعها وخاماتها
+// متحكم التصنيع: خطط الإنتاج والصيانة ومراحلها واجتماعها وخاماتها
 // المتوقعة وصورها وطلبات تغيير تواريخها، ببوابات بلازور نفسها.
-// الإشعارات عبر createNotificationSmart (صف + دفع) بنصوص بلازور.
+// «بدء» و«إنهاء» و«إبلاغ بتعذر» لمسؤول المرحلة نفسه أو الأدمن
+// ومديري المصنع والإنتاج، وبوابة السابقات تُفحص على الخادم.
+// الإشعارات عبر createNotificationSmart (صف + دفع) بنصوص بلازور،
+// ورابطها يفتح الخطة مباشرة.
 // لا أسعار ولا تكاليف في أي رد.
 // ============================================================
 
@@ -12,6 +15,7 @@ const { sql, connectDB } = require('../../core/database');
 const policy = require('../../shared/authorization.policy');
 const notifications = require('../notifications/notifications.queries');
 const logic = require('./manufacturing.logic');
+const { containsArabic } = require('../../shared/arabic-search');
 const queries = require('./manufacturing.queries');
 
 const MAX_IMAGES_PER_STAGE = 100;
@@ -60,7 +64,7 @@ async function notifyIfComplete(pool, stageId, createdBy) {
     if (!(await queries.tableReady(pool, 'ProductionStageImages'))
       || !(await queries.tableReady(pool, 'ProductionStageImageNotices'))) return;
     const stage = await queries.getStageContext(pool, stageId);
-    if (!stage || !logic.fullyClosed(stage)) return;
+    if (!stage || !logic.fullyClosed(stage, logic.isMaintenancePlan(stage))) return;
     const kind = logic.imageKindForStage(stage);
     if (kind === 'Stage') return;
     const images = await queries.stageImages(pool, stageId, kind);
@@ -70,6 +74,9 @@ async function notifyIfComplete(pool, stageId, createdBy) {
       clientName: stage.clientName || 'العميل',
       invoiceNumber: stage.invoiceNumber,
       executionOrderId: stage.executionOrderId,
+      planId: stage.planId,
+      isMaintenance: logic.isMaintenancePlan(stage),
+      maintenanceId: stage.maintenanceId,
     });
     for (const notice of notices) {
       let claimed = false;
@@ -124,12 +131,24 @@ function shapeSubStages(subStages) {
 }
 
 function shapeStage(stage, extras = {}) {
+  const isMaintenance = Boolean(extras.isMaintenance);
+  const gate = extras.gate || { canStart: false, blockedReason: null, blockers: [] };
+  const maintenanceId = isMaintenance
+    ? (stage.maintenanceId ?? extras.maintenanceId ?? null) : null;
   return {
     stageId: stage.stageId,
     planId: stage.planId,
+    planKind: isMaintenance ? 'Maintenance' : 'Production',
+    isMaintenance,
+    maintenanceId,
+    maintenanceNumber: isMaintenance
+      ? logic.maintenanceLabel(maintenanceId) : null,
+    executionOrderId: isMaintenance
+      ? null : (stage.executionOrderId ?? extras.executionOrderId ?? null),
     stageName: stage.stageName,
     stageKind: stage.stageKind || null,
     sortOrder: stage.sortOrder,
+    stageNumber: logic.stageNumber(stage, extras.position || 1),
     status: stage.status,
     qualityStatus: stage.qualityStatus,
     durationDays: stage.durationDays,
@@ -146,6 +165,24 @@ function shapeStage(stage, extras = {}) {
     datesSetBy: stage.datesSetBy || null,
     datesSetAt: logic.isoDateTime(stage.datesSetAt),
     approvals: logic.approvalsOf(stage),
+    fullyApproved: logic.fullyClosed(stage, isMaintenance),
+    awaitingApproval: logic.awaitingApproval(stage, isMaintenance),
+    awaitingQuality: logic.awaitingQuality(stage),
+    isRunning: logic.isRunning(stage),
+    isLate: logic.isLate(stage),
+    state: logic.deptStateOf(stage, new Date(), isMaintenance),
+    // بوابة السابقات: البدء ممنوع قبل انتهاء السابقات واعتمادها،
+    // والسبب بصياغة بلازور ليظهر في التطبيق كما هو.
+    canStart: gate.canStart,
+    blockedReason: gate.blockedReason,
+    blockers: gate.blockers,
+    excuses: (extras.excuses || []).map((excuse) => ({
+      excuseId: excuse.excuseId,
+      note: excuse.note,
+      requestedBy: excuse.requestedBy,
+      requestedAt: logic.isoDateTime(excuse.requestedAt),
+      status: excuse.status,
+    })),
     subStages: shapeSubStages(extras.subStages),
     imagesCount: extras.imagesCount ?? 0,
     materialsCount: extras.materialsCount ?? 0,
@@ -156,44 +193,68 @@ function shapeStage(stage, extras = {}) {
 // إجراءات مراحل خطة واحدة دفعة واحدة (عدّادات وفرعيتان وطلبات معلّقة).
 async function shapePlanStages(pool, auth, plan, stages, planCtx) {
   const stageIds = stages.map((s) => s.stageId);
-  const [subStages, counts, pendingDates] = await Promise.all([
-    queries.subStagesOfStages(pool, stageIds),
-    queries.countsOfStages(pool, stageIds),
-    queries.pendingDateRequestStageIds(pool, stageIds),
-  ]);
+  const isMaintenance = logic.isMaintenancePlan(plan);
+  const [subStages, counts, pendingDates, dependencies, startModes, excuses] =
+    await Promise.all([
+      queries.subStagesOfStages(pool, stageIds),
+      queries.countsOfStages(pool, stageIds),
+      queries.pendingDateRequestStageIds(pool, stageIds),
+      queries.dependenciesByStage(pool, stageIds),
+      queries.startModes(pool, plan.planId),
+      queries.openExcusesOfStages(pool, stageIds),
+    ]);
   const subsByStage = new Map();
   for (const sub of subStages) {
     const list = subsByStage.get(Number(sub.stageId)) || [];
     list.push(sub);
     subsByStage.set(Number(sub.stageId), list);
   }
-  return stages.map((stage) => shapeStage(stage, {
-    subStages: subsByStage.get(Number(stage.stageId)) || [],
-    imagesCount: counts.get(Number(stage.stageId))?.images ?? 0,
-    materialsCount: counts.get(Number(stage.stageId))?.materials ?? 0,
-    actions: logic.stageActions(stage, {
-      auth,
-      planStatus: plan.status,
-      isExecutionSeat: planCtx.isExecutionSeat,
-      canViewPlan: planCtx.canView,
-      hasPendingDateRequest: pendingDates.has(Number(stage.stageId)),
-      canEditMaterialsStage: logic.canEditStageMaterials(auth, stage),
-    }),
-  }));
+  return stages.map((stage, index) => {
+    const gate = logic.gateState(
+      stage, stages, dependencies, startModes, isMaintenance,
+    );
+    return shapeStage(stage, {
+      isMaintenance,
+      maintenanceId: plan.maintenanceId,
+      executionOrderId: plan.executionOrderId,
+      position: index + 1,
+      gate,
+      excuses: excuses.get(Number(stage.stageId)) || [],
+      subStages: subsByStage.get(Number(stage.stageId)) || [],
+      imagesCount: counts.get(Number(stage.stageId))?.images ?? 0,
+      materialsCount: counts.get(Number(stage.stageId))?.materials ?? 0,
+      actions: logic.stageActions(stage, {
+        auth,
+        planStatus: plan.status,
+        isMaintenance,
+        blockedReason: gate.blockedReason,
+        isExecutionSeat: planCtx.isExecutionSeat,
+        canViewPlan: planCtx.canView,
+        hasPendingDateRequest: pendingDates.has(Number(stage.stageId)),
+        canEditMaterialsStage: logic.canEditStageMaterials(auth, stage),
+      }),
+    });
+  });
 }
 
 // سياق رؤية خطة لمستخدم: مشاركة شخصية + مقعدا المهندسين + مراجع النظير.
 async function planContext(pool, auth, plan) {
+  const isMaintenance = logic.isMaintenancePlan(plan);
   const involvement = await queries.planInvolvement(pool, plan, auth.userId);
-  const [isExecutionSeat, isDesignSeat] = await Promise.all([
-    queries.isEngineerSeat(pool, auth, plan.partyId, 'execution'),
-    queries.isEngineerSeat(pool, auth, plan.partyId, 'design'),
-  ]);
-  const isPeerReviewer = plan.peerReviewStatus === 'Pending'
+  // مقعدا المهندسين لخطط الإنتاج وحدها؛ الصيانة بلا مهندس تنفيذ.
+  const [isExecutionSeat, isDesignSeat] = isMaintenance
+    ? [false, false]
+    : await Promise.all([
+      queries.isEngineerSeat(pool, auth, plan.partyId, 'execution'),
+      queries.isEngineerSeat(pool, auth, plan.partyId, 'design'),
+    ]);
+  const isPeerReviewer = !isMaintenance
+    && plan.peerReviewStatus === 'Pending'
     && Boolean(plan.peerReviewBy)
     && String(plan.peerReviewBy).toLowerCase() === String(auth.username || '').toLowerCase();
   const ctx = {
     ...involvement,
+    isMaintenance,
     isStageWorkerOrQuality: involvement.isStageAssigned,
     isExecutionSeat,
     isDesignSeat,
@@ -209,9 +270,17 @@ async function stageContext(pool, auth, stageId) {
   if (!stage) return null;
   const plan = {
     planId: stage.planId,
-    executionOrderId: stage.executionOrderId,
+    planKind: stage.planKind,
+    maintenanceId: stage.maintenanceId ?? null,
+    executionOrderId: stage.executionOrderId ?? null,
     status: stage.planStatus,
     partyId: stage.partyId,
+    clientName: stage.clientName || null,
+    deliveryDate: stage.deliveryDate || null,
+    invoiceId: stage.invoiceId ?? null,
+    invoiceNumber: stage.invoiceNumber || null,
+    issueDescription: stage.issueDescription || null,
+    costBearer: stage.costBearer || null,
     peerReviewStatus: stage.peerReviewStatus || null,
     peerReviewBy: stage.peerReviewBy || null,
   };
@@ -222,28 +291,65 @@ async function stageContext(pool, auth, stageId) {
 async function shapeOneStage(pool, auth, stageId) {
   const found = await stageContext(pool, auth, stageId);
   if (!found) return null;
+  // بوابة البدء تحتاج مراحل الخطة كلها، لا المرحلة وحدها.
+  const stages = await queries.stagesOfPlans(pool, [found.plan.planId]);
   const shaped = await shapePlanStages(
-    pool, auth, found.plan, [found.stage], found.ctx,
+    pool, auth, found.plan, stages, found.ctx,
   );
-  return shaped[0];
+  return shaped.find((s) => Number(s.stageId) === Number(stageId)) || null;
+}
+
+// بوابة مرحلة ببيانات طازجة من قاعدة البيانات قبل أي كتابة «بدأت».
+async function stageGate(pool, stage, isMaintenance) {
+  const stages = await queries.stagesOfPlans(pool, [stage.planId]);
+  const [dependencies, startModes] = await Promise.all([
+    queries.dependenciesByStage(pool, stages.map((s) => s.stageId)),
+    queries.startModes(pool, stage.planId),
+  ]);
+  return logic.gateState(stage, stages, dependencies, startModes, isMaintenance);
 }
 
 function shapePlanSummary(plan, stages) {
+  const isMaintenance = logic.isMaintenancePlan(plan);
+  const counters = logic.planCounters(stages, isMaintenance);
+  const isFinished = counters.stagesTotal > 0
+    && counters.stagesCompleted === counters.stagesTotal;
+  const deliveryDate = logic.isoDate(plan.deliveryDate);
+  const duePassed = Boolean(deliveryDate)
+    && logic.dateOnly(deliveryDate) < logic.dateOnly(new Date());
   return {
     planId: plan.planId,
-    executionOrderId: plan.executionOrderId,
-    orderCode: logic.orderCode(plan.executionOrderId),
+    planKind: isMaintenance ? 'Maintenance' : 'Production',
+    isMaintenance,
+    maintenanceId: isMaintenance ? (plan.maintenanceId ?? null) : null,
+    maintenanceNumber: isMaintenance
+      ? logic.maintenanceLabel(plan.maintenanceId) : null,
+    executionOrderId: isMaintenance ? null : plan.executionOrderId,
+    orderCode: isMaintenance ? null : logic.orderCode(plan.executionOrderId),
+    number: logic.planNumber(plan),
     clientName: plan.clientName || 'عميل',
-    invoiceNumber: plan.invoiceNumber || null,
+    invoiceNumber: isMaintenance ? null : (plan.invoiceNumber || null),
+    issueDescription: isMaintenance ? (plan.issueDescription || null) : null,
+    costBearerName: isMaintenance ? logic.costBearerName(plan.costBearer) : null,
     status: plan.status,
     createdBy: plan.createdBy,
     savedBy: plan.savedBy || null,
     savedAt: logic.isoDateTime(plan.savedAt),
-    deliveryDate: logic.isoDate(plan.deliveryDate),
-    stagesTotal: stages.length,
-    stagesCompleted: stages.filter((s) => s.status === 'Done').length,
-    currentStageName: logic.currentStageName(stages),
-    invitationStatus: plan.invitationStatus || null,
+    deliveryDate,
+    // عدّادات موحدة: المنجز منتهٍ معتمد بالكامل فقط.
+    stagesTotal: counters.stagesTotal,
+    stagesCompleted: counters.stagesCompleted,
+    stagesAwaitingApproval: counters.stagesAwaitingApproval,
+    stagesAwaitingQuality: counters.stagesAwaitingQuality,
+    stagesRunning: counters.stagesRunning,
+    stagesLate: counters.stagesLate,
+    progressPercent: counters.progressPercent,
+    currentStageName: counters.currentStageName,
+    isRunning: counters.stagesRunning > 0,
+    isFinished,
+    isLate: !isFinished && (counters.stagesLate > 0 || duePassed),
+    counters,
+    invitationStatus: isMaintenance ? null : (plan.invitationStatus || null),
   };
 }
 
@@ -256,19 +362,23 @@ async function listPlans(req, res) {
     const search = String(req.query.search || '').trim().toLowerCase();
     const status = String(req.query.status || '').trim();
     const plans = await queries.listPlans(auth);
-    const partyIds = [...new Set(plans.map((p) => Number(p.partyId)))];
+    const partyIds = [...new Set(
+      plans.map((p) => Number(p.partyId)).filter((id) => id > 0),
+    )];
     const [executionParties, designParties] = await Promise.all([
       queries.engineerSeatParties(pool, auth, partyIds, 'execution'),
       queries.engineerSeatParties(pool, auth, partyIds, 'design'),
     ]);
     const canViewAll = policy.manufacturing.canViewAllPlans(auth);
+    const canViewMaintenance = policy.manufacturing.canViewMaintenancePlan(auth);
     const visible = plans.filter((plan) => {
       const involved = Boolean(plan.invitationStatus)
         || plan.isStageAssigned === 1
         || executionParties.has(Number(plan.partyId))
         || designParties.has(Number(plan.partyId));
       if (scope === 'mine') return involved;
-      return canViewAll || involved;
+      return canViewAll || involved
+        || (logic.isMaintenancePlan(plan) && canViewMaintenance);
     });
     const stages = await queries.stagesOfPlans(pool, visible.map((p) => p.planId));
     const stagesByPlan = new Map();
@@ -277,26 +387,43 @@ async function listPlans(req, res) {
       list.push(stage);
       stagesByPlan.set(Number(stage.planId), list);
     }
-    let result = visible.map(
+    const summaries = visible.map(
       (plan) => shapePlanSummary(plan, stagesByPlan.get(Number(plan.planId)) || []),
     );
+    // عدّادات القائمة على المرئي كله قبل تصفية الحالة والبحث،
+    // حتى لا تنكمش البلاطات عند اختيار مرشح.
+    const counters = logic.plansCounters(summaries);
+    let result = summaries;
     if (status) {
       result = result.filter((plan) => {
-        if (status === 'Finished') {
-          return plan.stagesTotal > 0 && plan.stagesCompleted === plan.stagesTotal;
+        switch (status) {
+          case 'Finished':
+          case 'finished': return plan.isFinished;
+          case 'Running':
+          case 'running': return plan.isRunning;
+          case 'late': return plan.isLate;
+          case 'approval': return plan.stagesAwaitingApproval > 0;
+          case 'maintenance': return plan.isMaintenance;
+          case 'week': {
+            const due = logic.dateOnly(plan.deliveryDate);
+            const today = logic.dateOnly(new Date());
+            return !plan.isFinished && due && due >= today
+              && due <= logic.addDays(today, 7);
+          }
+          default: return plan.status === status;
         }
-        if (status === 'Running') return Boolean(plan.currentStageName)
-          && plan.stagesCompleted < plan.stagesTotal;
-        return plan.status === status;
       });
     }
     if (search) {
       result = result.filter((plan) => [
-        plan.clientName, plan.orderCode, plan.invoiceNumber || '',
-        String(plan.planId), String(plan.executionOrderId),
-      ].some((value) => String(value).toLowerCase().includes(search)));
+        plan.clientName, plan.number, plan.orderCode || '',
+        plan.maintenanceNumber || '', plan.invoiceNumber || '',
+        plan.issueDescription || '', plan.currentStageName || '',
+        String(plan.planId), String(plan.executionOrderId || ''),
+        String(plan.maintenanceId || ''),
+      ].some((value) => containsArabic(value, search)));
     }
-    return ok(res, { plans: result });
+    return ok(res, { plans: result, counters });
   } catch (err) {
     console.error('manufacturing listPlans:', err);
     return fail(res, 500, 'تعذر تحميل خطط الإنتاج.');
@@ -315,12 +442,16 @@ async function getPlan(req, res) {
     const ctx = await planContext(pool, auth, plan);
     if (!ctx.canView) return fail(res, 403, 'غير مصرح لك بعرض خطة الإنتاج هذه.');
 
+    const isMaintenance = logic.isMaintenancePlan(plan);
     const stages = await queries.stagesOfPlans(pool, [planId]);
+    // خطة الصيانة بلا اجتماع ولا عينة ولا دفعات تسليم فاتورة.
     const [shapedStages, meeting, sample, delivery] = await Promise.all([
       shapePlanStages(pool, auth, plan, stages, ctx),
-      queries.getMeeting(pool, plan.executionOrderId),
-      queries.sampleState(pool, plan.executionOrderId),
-      queries.deliveryState(pool, plan.invoiceId, plan.deliveryDate),
+      isMaintenance ? null : queries.getMeeting(pool, plan.executionOrderId),
+      isMaintenance ? null : queries.sampleState(pool, plan.executionOrderId),
+      isMaintenance
+        ? null
+        : queries.deliveryState(pool, plan.invoiceId, plan.deliveryDate),
     ]);
     const myAttendee = meeting?.attendees.find(
       (a) => Number(a.userId) === Number(auth.userId),
@@ -330,17 +461,10 @@ async function getPlan(req, res) {
       .filter((id) => id > 0);
     return ok(res, {
       plan: {
-        planId: plan.planId,
-        executionOrderId: plan.executionOrderId,
-        orderCode: logic.orderCode(plan.executionOrderId),
-        clientName: plan.clientName || 'عميل',
-        invoiceNumber: plan.invoiceNumber || null,
-        status: plan.status,
-        createdBy: plan.createdBy,
-        savedBy: plan.savedBy || null,
-        savedAt: logic.isoDateTime(plan.savedAt),
-        deliveryDate: logic.isoDate(plan.deliveryDate),
+        ...shapePlanSummary(plan, stages),
+        partyId: plan.partyId ?? null,
       },
+      counters: logic.planCounters(stages, isMaintenance),
       stages: shapedStages,
       meeting: meeting ? {
         meetingId: meeting.meetingId,
@@ -365,9 +489,12 @@ async function getPlan(req, res) {
           myInviteStatus: ctx.invitationStatus,
           stageWorkerUserIds,
         }),
-        canAddMaterial: policy.manufacturing.canEditPlan(auth)
-          || ctx.isAttendee
-          || stageWorkerUserIds.includes(Number(auth.userId)),
+        // الخامات المتوقعة تُسجَّل بعد دعوة اجتماع خطة الإنتاج؛
+        // خطة الصيانة بلا اجتماع فلا إضافة عليها من هذا المسار.
+        canAddMaterial: !isMaintenance
+          && (policy.manufacturing.canEditPlan(auth)
+            || ctx.isAttendee
+            || stageWorkerUserIds.includes(Number(auth.userId))),
         canDecideDateRequests: policy.manufacturing.canApproveDate(auth),
       },
     });
@@ -394,13 +521,18 @@ async function myAttendeeOrderIds(pool, userId) {
 async function scopedFollowStages(req) {
   const pool = await connectDB();
   const auth = req.auth;
-  const rows = await queries.followStages();
+  const rows = (await queries.followStages()).map((row) => ({
+    ...row,
+    isMaintenance: logic.isMaintenancePlan(row),
+  }));
   const canViewAll = policy.manufacturing.canViewAllStages(auth);
   const scoped = canViewAll
     ? rows
     : rows.filter((row) => Number(row.workerUserId) === Number(auth.userId)
       || Number(row.qualityUserId) === Number(auth.userId));
-  const partyIds = [...new Set(scoped.map((r) => Number(r.partyId)))];
+  const partyIds = [...new Set(
+    scoped.map((r) => Number(r.partyId)).filter((id) => id > 0),
+  )];
   const [executionParties, attendeeOrders] = await Promise.all([
     queries.engineerSeatParties(pool, auth, partyIds, 'execution'),
     myAttendeeOrderIds(pool, auth.userId),
@@ -411,39 +543,80 @@ async function scopedFollowStages(req) {
 async function shapeFollowRows(scoped, rows) {
   const { pool, auth, executionParties, attendeeOrders } = scoped;
   const stageIds = rows.map((r) => r.stageId);
-  const [subStages, counts, pendingDates] = await Promise.all([
-    queries.subStagesOfStages(pool, stageIds),
-    queries.countsOfStages(pool, stageIds),
-    queries.pendingDateRequestStageIds(pool, stageIds),
-  ]);
+  const planIds = [...new Set(rows.map((r) => Number(r.planId)))];
+  const planStages = await queries.stagesOfPlans(pool, planIds);
+  const [subStages, counts, pendingDates, dependencies, excuses] =
+    await Promise.all([
+      queries.subStagesOfStages(pool, stageIds),
+      queries.countsOfStages(pool, stageIds),
+      queries.pendingDateRequestStageIds(pool, stageIds),
+      // اعتماديات كل مراحل الخطط الظاهرة، لا الصفوف المصفاة وحدها
+      queries.dependenciesByStage(pool, planStages.map((x) => x.stageId)),
+      queries.openExcusesOfStages(pool, stageIds),
+    ]);
+  const modesByPlan = new Map(await Promise.all(planIds.map(
+    async (planId) => [planId, await queries.startModes(pool, planId)],
+  )));
+  const stagesByPlan = new Map();
+  for (const stage of planStages) {
+    const list = stagesByPlan.get(Number(stage.planId)) || [];
+    list.push(stage);
+    stagesByPlan.set(Number(stage.planId), list);
+  }
   const subsByStage = new Map();
   for (const sub of subStages) {
     const list = subsByStage.get(Number(sub.stageId)) || [];
     list.push(sub);
     subsByStage.set(Number(sub.stageId), list);
   }
-  return rows.map((row) => ({
-    ...shapeStage(row, {
-      subStages: subsByStage.get(Number(row.stageId)) || [],
-      imagesCount: counts.get(Number(row.stageId))?.images ?? 0,
-      materialsCount: counts.get(Number(row.stageId))?.materials ?? 0,
-      actions: logic.stageActions(row, {
-        auth,
-        planStatus: row.planStatus,
-        isExecutionSeat: executionParties.has(Number(row.partyId)),
-        canViewPlan: policy.manufacturing.canViewAllPlans(auth)
-          || Number(row.workerUserId) === Number(auth.userId)
-          || Number(row.qualityUserId) === Number(auth.userId)
-          || attendeeOrders.has(Number(row.executionOrderId))
-          || executionParties.has(Number(row.partyId)),
-        hasPendingDateRequest: pendingDates.has(Number(row.stageId)),
-        canEditMaterialsStage: logic.canEditStageMaterials(auth, row),
+  return rows.map((row) => {
+    const planStageList = stagesByPlan.get(Number(row.planId)) || [row];
+    const position = planStageList.findIndex(
+      (x) => Number(x.stageId) === Number(row.stageId),
+    ) + 1;
+    const gate = logic.gateState(
+      row,
+      planStageList,
+      dependencies,
+      modesByPlan.get(Number(row.planId)),
+      row.isMaintenance,
+    );
+    return {
+      ...shapeStage(row, {
+        isMaintenance: row.isMaintenance,
+        maintenanceId: row.maintenanceId,
+        executionOrderId: row.executionOrderId,
+        position: position > 0 ? position : 1,
+        gate,
+        excuses: excuses.get(Number(row.stageId)) || [],
+        subStages: subsByStage.get(Number(row.stageId)) || [],
+        imagesCount: counts.get(Number(row.stageId))?.images ?? 0,
+        materialsCount: counts.get(Number(row.stageId))?.materials ?? 0,
+        actions: logic.stageActions(row, {
+          auth,
+          planStatus: row.planStatus,
+          isMaintenance: row.isMaintenance,
+          blockedReason: gate.blockedReason,
+          isExecutionSeat: !row.isMaintenance
+            && executionParties.has(Number(row.partyId)),
+          canViewPlan: policy.manufacturing.canViewAllPlans(auth)
+            || (row.isMaintenance
+              && policy.manufacturing.canViewMaintenancePlan(auth))
+            || Number(row.workerUserId) === Number(auth.userId)
+            || Number(row.qualityUserId) === Number(auth.userId)
+            || attendeeOrders.has(Number(row.executionOrderId))
+            || executionParties.has(Number(row.partyId)),
+          hasPendingDateRequest: pendingDates.has(Number(row.stageId)),
+          canEditMaterialsStage: logic.canEditStageMaterials(auth, row),
+        }),
       }),
-    }),
-    clientName: row.clientName || 'عميل',
-    orderCode: logic.orderCode(row.executionOrderId),
-    deliveryDate: logic.isoDate(row.deliveryDate),
-  }));
+      clientName: row.clientName || 'عميل',
+      orderCode: row.isMaintenance ? null : logic.orderCode(row.executionOrderId),
+      number: logic.planNumber(row),
+      issueDescription: row.isMaintenance ? (row.issueDescription || null) : null,
+      deliveryDate: logic.isoDate(row.deliveryDate),
+    };
+  });
 }
 
 function periodOverlap(row, from, to) {
@@ -469,16 +642,21 @@ async function stageFollow(req, res) {
       rows = rows.filter((r) => Number(r.workerUserId) === Number(auth.userId)
         || Number(r.qualityUserId) === Number(auth.userId));
     }
+    // عدّادات المتابعة على المرئي كله قبل التصفية، بتعريفات بلازور.
+    const counters = logic.followCounters(scoped.rows);
     if (status && status !== 'all' && status !== 'everything') {
       rows = rows.filter((r) => {
         switch (status) {
           case 'late': return logic.isLate(r);
-          case 'running': return r.status === 'Started' && !logic.isLate(r);
-          case 'quality': return r.status === 'Done' && r.qualityStatus !== 'Approved';
-          case 'managers': return r.status === 'Done'
-            && (!r.productionApprovedAt || !r.factoryApprovedAt || !r.executionApprovedAt);
-          case 'waiting': return logic.awaitingApproval(r);
-          case 'needsFollow': return logic.isLate(r) || logic.awaitingApproval(r);
+          case 'running': return logic.isRunning(r) && !logic.isLate(r);
+          case 'quality': return logic.awaitingQuality(r);
+          case 'managers': return logic.awaitingManagers(r, r.isMaintenance);
+          case 'waiting': return logic.awaitingApproval(r, r.isMaintenance);
+          case 'maintenance': return r.isMaintenance;
+          case 'needsFollow': return logic.isLate(r)
+            || logic.runningUnrecorded(r)
+            || logic.awaitingQuality(r)
+            || logic.awaitingManagers(r, r.isMaintenance);
           default: return r.status === status;
         }
       });
@@ -486,11 +664,13 @@ async function stageFollow(req, res) {
     rows = rows.filter((r) => periodOverlap(r, req.query.from, req.query.to));
     if (search) {
       rows = rows.filter((r) => [
-        r.clientName || '', logic.orderCode(r.executionOrderId),
-        String(r.executionOrderId), r.stageName, r.workerName || '',
-      ].some((value) => String(value).toLowerCase().includes(search)));
+        r.clientName || '', logic.planNumber(r),
+        r.isMaintenance ? 'صيانة' : '',
+        String(r.executionOrderId || ''), String(r.maintenanceId || ''),
+        r.issueDescription || '', r.stageName, r.workerName || '',
+      ].some((value) => containsArabic(value, search)));
     }
-    return ok(res, { stages: await shapeFollowRows(scoped, rows) });
+    return ok(res, { stages: await shapeFollowRows(scoped, rows), counters });
   } catch (err) {
     console.error('manufacturing stageFollow:', err);
     return fail(res, 500, 'تعذر تحميل متابعة المراحل.');
@@ -527,7 +707,7 @@ async function departmentPlan(req, res) {
         const sorted = [...deptRows].sort((a, b) => {
           const aStart = a.plannedStart ? new Date(a.plannedStart).getTime() : Infinity;
           const bStart = b.plannedStart ? new Date(b.plannedStart).getTime() : Infinity;
-          return (aStart - bStart) || (a.executionOrderId - b.executionOrderId);
+          return (aStart - bStart) || (a.planId - b.planId);
         });
         const responsibles = [...new Set(
           sorted.map((r) => r.workerName).filter(Boolean),
@@ -535,15 +715,38 @@ async function departmentPlan(req, res) {
         return {
           stageName: name,
           responsibleName: responsibles.length === 1 ? responsibles[0] : null,
+          // عدّادات القسم بتعريفات خطة القسم في بلازور.
+          counters: {
+            total: sorted.length,
+            running: sorted.filter(
+              (r) => logic.deptStateOf(r, new Date(), r.isMaintenance) === 'running',
+            ).length,
+            late: sorted.filter((r) => logic.isLate(r)).length,
+            upcoming: sorted.filter(
+              (r) => logic.deptStateOf(r, new Date(), r.isMaintenance) === 'upcoming',
+            ).length,
+            maintenance: sorted.filter((r) => r.isMaintenance).length,
+          },
           rows: sorted.map((row) => ({
             stageId: row.stageId,
             planId: row.planId,
+            planKind: row.isMaintenance ? 'Maintenance' : 'Production',
+            isMaintenance: row.isMaintenance,
+            maintenanceId: row.isMaintenance ? (row.maintenanceId ?? null) : null,
+            maintenanceNumber: row.isMaintenance
+              ? logic.maintenanceLabel(row.maintenanceId) : null,
+            executionOrderId: row.isMaintenance ? null : row.executionOrderId,
             clientName: row.clientName || 'عميل',
-            orderCode: logic.orderCode(row.executionOrderId),
+            orderCode: row.isMaintenance
+              ? null : logic.orderCode(row.executionOrderId),
+            number: logic.planNumber(row),
             plannedStart: logic.isoDate(row.plannedStart),
             plannedEnd: logic.isoDate(row.plannedEnd),
             durationDays: row.durationDays,
             status: row.status,
+            state: logic.deptStateOf(row, new Date(), row.isMaintenance),
+            isRunning: logic.isRunning(row),
+            isLate: logic.isLate(row),
             workerName: row.workerName || null,
             subStages: shapeSubStages(subsByStage.get(Number(row.stageId)) || []),
           })),
@@ -556,7 +759,91 @@ async function departmentPlan(req, res) {
   }
 }
 
-// ─── إنهاء مرحلة واعتمادها ───────────────────────────────────
+// ─── بدء مرحلة وإنهاؤها وإبلاغ تعذرها واعتمادها ──────────────
+// الثلاثة لمسؤول المرحلة نفسه أو الأدمن ومديري المصنع والإنتاج،
+// والخادم يعيد فحص البوابات ببيانات طازجة قبل أي كتابة.
+async function startStage(req, res) {
+  try {
+    const stageId = positiveInt(req.params.stageId);
+    if (!stageId) return fail(res, 400, 'معرف المرحلة غير صحيح.');
+    const pool = await connectDB();
+    const auth = req.auth;
+    const found = await stageContext(pool, auth, stageId);
+    if (!found) return fail(res, 404, 'المرحلة غير موجودة.');
+    const { stage, plan, ctx } = found;
+    const gate = await stageGate(pool, stage, ctx.isMaintenance);
+    const decision = logic.startDecision(stage, {
+      auth,
+      planStatus: plan.status,
+      isMaintenance: ctx.isMaintenance,
+      blockedReason: gate.blockedReason,
+    });
+    if (!decision.ok) return fail(res, decision.status, decision.message);
+    const result = await pool.request()
+      .input('stageId', sql.Int, stageId)
+      .query(`
+        UPDATE ProductionStages
+        SET Status = 'Started', ActualStart = GETDATE()
+        WHERE StageId = @stageId AND Status = 'Pending'`);
+    if ((result.rowsAffected?.[0] || 0) === 0) {
+      return fail(res, 409, 'المرحلة ليست بانتظار البدء.');
+    }
+    return ok(res, {
+      stage: await shapeOneStage(pool, auth, stageId),
+    }, ctx.isMaintenance
+      ? `بدأت مرحلة «${stage.stageName}».`
+      : `بدأت مرحلة ${stage.stageName}.`);
+  } catch (err) {
+    console.error('manufacturing startStage:', err);
+    return fail(res, 500, 'تعذر بدء المرحلة.');
+  }
+}
+
+async function reportUnable(req, res) {
+  try {
+    const stageId = positiveInt(req.params.stageId);
+    if (!stageId) return fail(res, 400, 'معرف المرحلة غير صحيح.');
+    const note = String(req.body?.note || '').trim();
+    const pool = await connectDB();
+    const auth = req.auth;
+    const found = await stageContext(pool, auth, stageId);
+    if (!found) return fail(res, 404, 'المرحلة غير موجودة.');
+    const { stage, plan, ctx } = found;
+    const decision = logic.unableDecision(stage, {
+      auth, planStatus: plan.status, note,
+    });
+    if (!decision.ok) return fail(res, decision.status, decision.message);
+    if (!(await queries.tableReady(pool, 'ProductionExcuses'))) {
+      return fail(res, 409, 'إبلاغ التعذر غير مفعّل بعد.');
+    }
+    const result = await pool.request()
+      .input('stageId', sql.Int, stageId)
+      .input('note', sql.NVarChar(500), note.slice(0, 500))
+      .input('requestedBy', sql.NVarChar(100), auth.username)
+      .query(`
+        INSERT INTO ProductionExcuses
+          (StageId, Note, RequestedBy, RequestedAt, Status)
+        OUTPUT INSERTED.ExcuseId AS excuseId
+        VALUES (@stageId, @note, @requestedBy, GETDATE(), 'Pending')`);
+    const excuseId = result.recordset[0]?.excuseId;
+    await sendNotices(logic.notifyUnable({
+      executionOrderId: stage.executionOrderId,
+      planId: stage.planId,
+      isMaintenance: ctx.isMaintenance,
+      maintenanceId: stage.maintenanceId,
+      stageName: stage.stageName,
+      note: note.slice(0, 500),
+    }), auth.username, stageId);
+    return ok(res, {
+      excuseId,
+      stage: await shapeOneStage(pool, auth, stageId),
+    }, 'أُرسل طلب التعذر إلى مدير الإنتاج، ولم يتغير تاريخ التنفيذ.', 201);
+  } catch (err) {
+    console.error('manufacturing reportUnable:', err);
+    return fail(res, 500, 'تعذر إرسال إبلاغ التعذر.');
+  }
+}
+
 async function completeStage(req, res) {
   try {
     const stageId = positiveInt(req.params.stageId);
@@ -565,27 +852,31 @@ async function completeStage(req, res) {
     const auth = req.auth;
     const found = await stageContext(pool, auth, stageId);
     if (!found) return fail(res, 404, 'المرحلة غير موجودة.');
-    const { stage, plan } = found;
-    const decision = logic.completeDecision(stage, { auth, planStatus: plan.status });
+    const { stage, plan, ctx } = found;
+    const decision = logic.completeDecision(stage, {
+      auth, planStatus: plan.status, isMaintenance: ctx.isMaintenance,
+    });
     if (!decision.ok) return fail(res, decision.status, decision.message);
 
     const result = await pool.request()
       .input('stageId', sql.Int, stageId)
       .query(`
         UPDATE ProductionStages
-        SET Status = 'Done',
-            ActualStart = COALESCE(ActualStart, GETDATE()),
-            ActualEnd = GETDATE()
-        WHERE StageId = @stageId AND Status <> 'Done'`);
+        SET Status = 'Done', ActualEnd = GETDATE()
+        WHERE StageId = @stageId AND Status = 'Started'`);
     if ((result.rowsAffected?.[0] || 0) === 0) {
-      return fail(res, 409, 'المرحلة منتهية بالفعل.');
+      return fail(res, 409, 'المرحلة ليست جارية.');
     }
     const [qualityUsername, executionUsernames] = await Promise.all([
       queries.usernameOfUser(pool, stage.qualityUserId),
-      queries.engineerRecipients(pool, stage.partyId, 'execution'),
+      ctx.isMaintenance
+        ? []
+        : queries.engineerRecipients(pool, stage.partyId, 'execution'),
     ]);
     await sendNotices(logic.notifyFinishStage({
       executionOrderId: stage.executionOrderId,
+      planId: stage.planId,
+      isMaintenance: ctx.isMaintenance,
       stageName: stage.stageName,
       qualityUsername,
       executionUsernames: executionUsernames.filter(
@@ -594,7 +885,9 @@ async function completeStage(req, res) {
     }), auth.username, stageId);
     return ok(res, {
       stage: await shapeOneStage(pool, auth, stageId),
-    }, `انتهت مرحلة ${stage.stageName}. بانتظار الاعتمادات الأربعة.`);
+    }, ctx.isMaintenance
+      ? `انتهت مرحلة «${stage.stageName}» وبانتظار الاعتماد.`
+      : `انتهت مرحلة ${stage.stageName}. بانتظار الاعتمادات الأربعة.`);
   } catch (err) {
     console.error('manufacturing completeStage:', err);
     return fail(res, 500, 'تعذر إنهاء المرحلة.');
@@ -623,6 +916,7 @@ async function approveStage(req, res) {
     const decision = logic.approvalDecision(kind, stage, {
       auth,
       isExecutionSeat: ctx.isExecutionSeat,
+      isMaintenance: ctx.isMaintenance,
     });
     if (!decision.ok) return fail(res, decision.status, decision.message);
 
@@ -658,15 +952,23 @@ async function approveStage(req, res) {
     if (kind === 'quality' && !decision.substitute) {
       await sendNotices(logic.notifyQualityApproved({
         executionOrderId: stage.executionOrderId,
+        planId: stage.planId,
+        isMaintenance: ctx.isMaintenance,
+        maintenanceId: stage.maintenanceId,
         stageName: stage.stageName,
       }), auth.username, stageId);
     }
-    const messages = {
+    const messages = ctx.isMaintenance ? {
+      factory: 'سُجّل الاعتماد.',
+      production: 'سُجّل الاعتماد.',
+      execution: 'سُجّل الاعتماد.',
+      quality: 'سُجّل الاعتماد.',
+    } : {
       factory: 'تم اعتماد مدير المصنع.',
       production: 'تم اعتماد مدير الإنتاج.',
       execution: 'تم اعتماد مهندس التنفيذ.',
       quality: decision.substitute
-        ? 'تم الاعتماد بدل الجودة. اعتماد مدير المصنع لسه ضغطة مستقلة.'
+        ? 'تم الاعتماد بدل الجودة. اعتماد مدير المصنع ضغطة مستقلة.'
         : `تم اعتماد جودة ${stage.stageName}.`,
     };
     return ok(res, { stage: await shapeOneStage(pool, auth, stageId) }, messages[kind]);
@@ -692,6 +994,9 @@ async function requestDateChange(req, res) {
     const found = await stageContext(pool, auth, stageId);
     if (!found) return fail(res, 404, 'المرحلة غير موجودة.');
     const { stage, plan, ctx } = found;
+    if (ctx.isMaintenance) {
+      return fail(res, 409, 'طلبات تغيير التاريخ لخطط الإنتاج فقط.');
+    }
     if (!ctx.canView) return fail(res, 403, 'غير مصرح لك بطلب تغيير تاريخ هذه المرحلة.');
     if (plan.status !== 'Saved') {
       return fail(res, 409, 'الخطة غير محفوظة بعد. تغيير التاريخ بعد الحفظ يحتاج طلبًا وموافقة.');
@@ -751,9 +1056,16 @@ async function listDateChangeRequests(req, res) {
       requests: rows.map((row) => ({
         requestId: row.requestId,
         stageId: row.stageId,
+        planId: row.planId,
+        planKind: 'Production',
+        isMaintenance: false,
+        maintenanceId: null,
+        maintenanceNumber: null,
+        executionOrderId: row.executionOrderId,
         stageName: row.stageName,
         clientName: row.clientName || 'عميل',
         orderCode: logic.orderCode(row.executionOrderId),
+        number: logic.orderCode(row.executionOrderId),
         oldStart: logic.isoDate(row.oldStart),
         oldEnd: logic.isoDate(row.oldEnd),
         newStart: logic.isoDate(row.newStart),
@@ -1095,9 +1407,12 @@ async function createMaterial(req, res) {
     const auth = req.auth;
     const found = await stageContext(pool, auth, stageId);
     if (!found) return fail(res, 404, 'المرحلة غير موجودة.');
-    const { stage } = found;
+    const { stage, ctx } = found;
     if (!logic.canEditStageMaterials(auth, stage)) {
       return fail(res, 403, 'إضافة الخامة المتوقعة لمسؤول المرحلة أو مخطط الخطة أو الأدمن فقط.');
+    }
+    if (ctx.isMaintenance) {
+      return fail(res, 409, 'الخامات المتوقعة تُسجَّل على خطط الإنتاج بعد دعوة الاجتماع.');
     }
     const meeting = await queries.getMeeting(pool, stage.executionOrderId);
     if (!meeting) {
@@ -1289,7 +1604,9 @@ async function listImages(req, res) {
     }
     const kind = logic.imageKindForStage(stage);
     const [pieces, images] = await Promise.all([
-      queries.stagePieces(pool, stage.executionOrderId),
+      logic.isMaintenancePlan(stage)
+        ? queries.maintenancePiece(pool, stage.maintenanceId)
+        : queries.stagePieces(pool, stage.executionOrderId),
       queries.stageImages(pool, stageId, kind),
     ]);
     const slots = pieces.map((piece) => ({
@@ -1354,10 +1671,17 @@ async function uploadImage(req, res) {
     if (!canManageImages(auth, stage)) {
       return fail(res, 403, 'إرفاق صور المرحلة لمسؤول المرحلة نفسه فقط.');
     }
-    const pieces = await queries.stagePieces(pool, stage.executionOrderId);
+    const isMaintenance = logic.isMaintenancePlan(stage);
+    const pieces = isMaintenance
+      ? await queries.maintenancePiece(pool, stage.maintenanceId)
+      : await queries.stagePieces(pool, stage.executionOrderId);
     const piece = pieces.find((p) => Number(p.productId) === slot.productId
       && (p.componentId ?? null) === slot.componentId);
-    if (!piece) return fail(res, 400, 'خانة الصورة لا تخص منتجات أمر التنفيذ.');
+    if (!piece) {
+      return fail(res, 400, isMaintenance
+        ? 'خانة الصورة لا تخص منتج أمر الصيانة.'
+        : 'خانة الصورة لا تخص منتجات أمر التنفيذ.');
+    }
     const kind = logic.imageKindForStage(stage);
     const existing = await queries.stageImages(pool, stageId, kind);
     if (existing.length >= MAX_IMAGES_PER_STAGE) {
@@ -1470,6 +1794,8 @@ module.exports = {
   getPlan,
   stageFollow,
   departmentPlan,
+  startStage,
+  reportUnable,
   completeStage,
   approveStage,
   requestDateChange,

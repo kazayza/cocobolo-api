@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 const SQL_INT_MAX = 2147483647;
 const TIERS = new Set(['CClass', 'Premium', 'Elite']);
@@ -33,13 +34,13 @@ function buildWhere(request, filters = {}, { includeStatus = true } = {}) {
     `(t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')`,
   ];
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
     clauses.push(`(
-      t.ReferenceNumber LIKE @search
+      ${normSql('t.ReferenceNumber')} LIKE @search
       OR CAST(t.TransactionID AS NVARCHAR(30)) LIKE @search
-      OR supplier.PartyName LIKE @search
-      OR linked.PartyName LIKE @search
-      OR w.WarehouseName LIKE @search
+      OR ${normSql('supplier.PartyName')} LIKE @search
+      OR ${normSql('linked.PartyName')} LIKE @search
+      OR ${normSql('w.WarehouseName')} LIKE @search
     )`);
   }
   if (filters.dateFrom) {
@@ -206,8 +207,8 @@ async function searchLinkedCustomers(search = '') {
   const request = pool.request();
   let where = `WHERE ISNULL(IsActive, 1) = 1 AND PartyID <> 11`;
   if (String(search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(search).trim()}%`);
-    where += ` AND (PartyName LIKE @search OR Phone LIKE @search OR Phone2 LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(String(search).trim()));
+    where += ` AND (${normSql('PartyName')} LIKE @search OR ${normSql('Phone')} LIKE @search OR ${normSql('Phone2')} LIKE @search)`;
   }
   const result = await request.query(`
     SELECT TOP 40 PartyID, PartyName, Phone, Address
@@ -223,8 +224,8 @@ async function searchShowroomProducts({ search = '', limit = 40 } = {}) {
   const request = pool.request();
   let where = `WHERE p.Customer IS NULL`;
   if (String(search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(search).trim()}%`);
-    where += ` AND (p.ProductName LIKE @search OR CAST(p.ProductID AS NVARCHAR(30)) LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(String(search).trim()));
+    where += ` AND (${normSql('p.ProductName')} LIKE @search OR CAST(p.ProductID AS NVARCHAR(30)) LIKE @search)`;
   }
   const safeLimit = Math.min(Math.max(intValue(limit, 40), 1), 100);
   const result = await request.query(`

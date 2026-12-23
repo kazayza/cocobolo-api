@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 const notificationsQueries = require('../notifications/notifications.queries');
 const invoiceNotifications = require('./invoice-notifications');
 const invoicePolicy = require('../../shared/authorization.policy').invoices;
@@ -84,8 +85,8 @@ async function getAllTransactions({
     request.input('partyId', sql.Int, partyId);
   }
   if (search && search.trim()) {
-    where += ` AND (p.PartyName LIKE @search OR CAST(t.TransactionID AS VARCHAR) LIKE @search OR t.ReferenceNumber LIKE @search)`;
-    request.input('search', sql.NVarChar(200), `%${search.trim()}%`);
+    where += ` AND (${normSql('p.PartyName')} LIKE @search OR CAST(t.TransactionID AS VARCHAR) LIKE @search OR ${normSql('t.ReferenceNumber')} LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(search.trim()));
   }
   if (status) {
     where += ` AND t.InvoiceStatus = @status`;
@@ -183,8 +184,8 @@ async function getInvoicesStats({
     request.input('endDate', sql.Date, endDate);
   }
   if (search && search.trim()) {
-    where += ` AND (p.PartyName LIKE @search OR CAST(t.TransactionID AS VARCHAR) LIKE @search)`;
-    request.input('search', sql.NVarChar(200), `%${search.trim()}%`);
+    where += ` AND (${normSql('p.PartyName')} LIKE @search OR CAST(t.TransactionID AS VARCHAR) LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(search.trim()));
   }
   if (status) {
     where += ` AND t.InvoiceStatus = @status`;

@@ -1,0 +1,775 @@
+// ============================================================
+// Module C — استعلامات مراجعة الجوب أوردر وورقته وأمر التنفيذ
+// والعينة الواحدة: نفس جداول بلازور بلا أي مخطط جديد، وبأسماء
+// الأعمدة الفيزيائية حرفيًا (القاعدة حساسة لحالة الأحرف).
+// لا أسعار ولا تكاليف في أي استعلام هنا إطلاقًا.
+// ============================================================
+
+const { sql, connectDB } = require('../../core/database');
+const logic = require('./job-order.logic');
+
+const readyCache = new Map();
+
+async function tableReady(pool, table) {
+  const key = `t:${table}`;
+  if (readyCache.get(key)) return true;
+  const result = await pool.request()
+    .input('name', sql.NVarChar(128), `dbo.${table}`)
+    .query(`SELECT CASE WHEN OBJECT_ID(@name, N'U') IS NULL THEN 0 ELSE 1 END AS ok`);
+  const ok = result.recordset[0]?.ok === 1;
+  if (ok) readyCache.set(key, true);
+  return ok;
+}
+
+async function columnReady(pool, table, column) {
+  const key = `c:${table}.${column}`;
+  if (readyCache.get(key)) return true;
+  const result = await pool.request()
+    .input('table', sql.NVarChar(128), `dbo.${table}`)
+    .input('column', sql.NVarChar(128), column)
+    .query(`SELECT CASE WHEN COL_LENGTH(@table, @column) IS NULL THEN 0 ELSE 1 END AS ok`);
+  const ok = result.recordset[0]?.ok === 1;
+  if (ok) readyCache.set(key, true);
+  return ok;
+}
+
+function inParams(request, prefix, ids) {
+  const names = ids.map((id, i) => {
+    request.input(`${prefix}${i}`, sql.Int, id);
+    return `@${prefix}${i}`;
+  });
+  return names.join(',');
+}
+
+function normRole(role) {
+  return String(role || '').replace(/\s+/g, '').toLowerCase();
+}
+
+// ─── مقعدا المهندسين والمستقبلون (JobOrderReviewService) ─────
+async function engineerSeats(pool, partyId) {
+  const seats = { designEmployeeId: null, executionEmployeeId: null };
+  if (!(partyId > 0) || !(await tableReady(pool, 'JobOrderEngineers'))) return seats;
+  const result = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT DesignEmployeeId, ExecutionEmployeeId
+            FROM dbo.JobOrderEngineers WHERE PartyId = @partyId`);
+  const row = result.recordset[0];
+  if (row) {
+    seats.designEmployeeId = row.DesignEmployeeId ?? null;
+    seats.executionEmployeeId = row.ExecutionEmployeeId ?? null;
+  }
+  return seats;
+}
+
+async function usernameForEmployee(pool, employeeId) {
+  if (employeeId == null) return null;
+  const result = await pool.request()
+    .input('employeeId', sql.Int, employeeId)
+    .query(`SELECT TOP 1 Username FROM Users
+            WHERE employeeID = @employeeId
+              AND (IsActive IS NULL OR IsActive = 1) AND Username IS NOT NULL`);
+  return result.recordset[0]?.Username || null;
+}
+
+async function employeeBranch(pool, employeeId) {
+  const result = await pool.request()
+    .input('employeeId', sql.Int, employeeId)
+    .query(`SELECT BranchID FROM Employees WHERE EmployeeID = @employeeId`);
+  const branch = result.recordset[0]?.BranchID;
+  return branch == null ? null : Number(branch);
+}
+
+// DealBranchAsync: فرع آخر عرض سعر مقبول للعميل.
+async function dealBranch(pool, partyId) {
+  const quoteResult = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT TOP 1 EmpId, CreatedBy, WarehouseID FROM Quotations
+            WHERE PartyID = @partyId AND Status = 'Accepted'
+            ORDER BY QuotationID DESC`);
+  const quote = quoteResult.recordset[0];
+  if (!quote) return null;
+  if (quote.EmpId != null) {
+    const branch = await employeeBranch(pool, quote.EmpId);
+    if (branch != null) return branch;
+  }
+  if (quote.CreatedBy) {
+    const userResult = await pool.request()
+      .input('username', sql.NVarChar(100), quote.CreatedBy)
+      .query(`SELECT employeeID, DefaultBranchID FROM Users WHERE Username = @username`);
+    const user = userResult.recordset[0];
+    if (user?.employeeID != null) {
+      const branch = await employeeBranch(pool, user.employeeID);
+      if (branch != null) return branch;
+    }
+    if (user?.DefaultBranchID != null) return Number(user.DefaultBranchID);
+  }
+  if (quote.WarehouseID != null) {
+    const whResult = await pool.request()
+      .input('warehouseId', sql.Int, quote.WarehouseID)
+      .query(`SELECT BranchID FROM Warehouses WHERE WarehouseID = @warehouseId`);
+    const branch = whResult.recordset[0]?.BranchID;
+    return branch ? Number(branch) : null;
+  }
+  return null;
+}
+
+// FactoryBranchIdAsync: كود الفرع «3» ثم الرقم 3 ثم اسم فيه «مصنع».
+async function factoryBranch(pool) {
+  const result = await pool.request().query(`
+    SELECT BranchID, BranchCode, BranchNameAr FROM Branches WHERE IsActive = 1`);
+  const branches = result.recordset;
+  const byCode = branches.find(
+    (b) => String(b.BranchCode || '').trim() === '3');
+  if (byCode) return Number(byCode.BranchID);
+  const byId = branches.find((b) => Number(b.BranchID) === 3);
+  if (byId) return 3;
+  const byName = branches.find(
+    (b) => String(b.BranchNameAr || '').includes('مصنع'));
+  return byName ? Number(byName.BranchID) : null;
+}
+
+// RoleUsernamesAsync: أصحاب الدور، مقيدين بفرع إن أُعطي
+// (فرع الموظف يغلب فرع المستخدم الافتراضي).
+async function roleUsernames(pool, role, branchId) {
+  const result = await pool.request().query(`
+    SELECT u.Username, u.Role, u.employeeID, u.DefaultBranchID,
+           e.BranchID AS EmployeeBranchID
+    FROM Users u
+    LEFT JOIN Employees e ON e.EmployeeID = u.employeeID
+    WHERE (u.IsActive IS NULL OR u.IsActive = 1)
+      AND u.Username IS NOT NULL AND u.Role IS NOT NULL
+      AND u.employeeID IS NOT NULL`);
+  const wanted = normRole(role);
+  const matched = result.recordset.filter((u) => normRole(u.Role) === wanted);
+  const scoped = branchId == null ? matched : matched.filter((u) => {
+    const branch = u.EmployeeBranchID != null ? u.EmployeeBranchID : u.DefaultBranchID;
+    return branch != null && Number(branch) === Number(branchId);
+  });
+  return [...new Map(scoped.map((u) => [u.Username.toLowerCase(), u.Username])).values()];
+}
+
+// SendRoleAsync: كل أصحاب الدور النشطين بلا قيد فرع أو ربط بموظف.
+async function roleUsernamesAll(pool, role) {
+  const result = await pool.request().query(`
+    SELECT Username, Role FROM Users
+    WHERE (IsActive IS NULL OR IsActive = 1)
+      AND Username IS NOT NULL AND Role IS NOT NULL`);
+  const wanted = normRole(role);
+  return result.recordset
+    .filter((u) => normRole(u.Role) === wanted)
+    .map((u) => u.Username);
+}
+
+async function designRecipients(pool, partyId) {
+  const seats = await engineerSeats(pool, partyId);
+  if (seats.designEmployeeId != null) {
+    const username = await usernameForEmployee(pool, seats.designEmployeeId);
+    return username ? [username] : [];
+  }
+  return roleUsernames(pool, 'DesignEngineer', await dealBranch(pool, partyId));
+}
+
+async function executionRecipients(pool, partyId) {
+  if (!(partyId > 0)) return [];
+  const seats = await engineerSeats(pool, partyId);
+  if (seats.executionEmployeeId != null) {
+    const username = await usernameForEmployee(pool, seats.executionEmployeeId);
+    return username ? [username] : [];
+  }
+  return roleUsernames(pool, 'ExecutionEngineer', await factoryBranch(pool));
+}
+
+// ExecutionReviewRecipientsAsync (دعوة الاجتماع): المعيّن، وإلا
+// أصحاب الدور في فرع الصفقة — وبلا فرع صفقة لا مستقبلين.
+async function executionInviteRecipients(pool, partyId) {
+  if (!(partyId > 0)) return [];
+  const seats = await engineerSeats(pool, partyId);
+  if (seats.executionEmployeeId != null) {
+    const username = await usernameForEmployee(pool, seats.executionEmployeeId);
+    return username ? [username] : [];
+  }
+  const branch = await dealBranch(pool, partyId);
+  if (branch == null) return [];
+  return roleUsernames(pool, 'ExecutionEngineer', branch);
+}
+
+async function salesRecipients(pool, partyId) {
+  const result = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT TOP 1 CreatedBy, EmpId FROM Quotations
+            WHERE PartyID = @partyId AND Status = 'Accepted'
+            ORDER BY QuotationID DESC`);
+  const quote = result.recordset[0];
+  if (quote?.CreatedBy) return [quote.CreatedBy];
+  if (quote?.EmpId != null) {
+    const username = await usernameForEmployee(pool, quote.EmpId);
+    return username ? [username] : [];
+  }
+  return [];
+}
+
+async function followUpRecipients(pool, partyId) {
+  const [design, sales] = await Promise.all([
+    designRecipients(pool, partyId),
+    salesRecipients(pool, partyId),
+  ]);
+  return [...new Map([...design, ...sales]
+    .map((name) => [name.toLowerCase(), name])).values()];
+}
+
+async function concernedRecipients(pool, partyId) {
+  const [admin, factory, production, execution, followUp] = await Promise.all([
+    roleUsernamesAll(pool, 'Admin'),
+    roleUsernamesAll(pool, 'FactoryManager'),
+    roleUsernamesAll(pool, 'ProductionManager'),
+    executionRecipients(pool, partyId),
+    followUpRecipients(pool, partyId),
+  ]);
+  return [...new Map([...admin, ...factory, ...production, ...execution, ...followUp]
+    .map((name) => [name.toLowerCase(), name])).values()];
+}
+
+// أسماء المقعدين وموظف المبيعات لعرضها (NamesForPartiesAsync
+// وSalesLabelsAsync بلا إخفاء: الاسم أو «غير مربوط بموظف»).
+async function peopleNames(pool, partyId, invoiceCreatedBy, invoiceEmpId) {
+  const seats = await engineerSeats(pool, partyId);
+  const employeeIds = [seats.designEmployeeId, seats.executionEmployeeId, invoiceEmpId]
+    .filter((id) => id != null).map(Number);
+  const names = new Map();
+  if (employeeIds.length > 0) {
+    const request = pool.request();
+    const list = inParams(request, 'e', [...new Set(employeeIds)]);
+    const result = await request.query(
+      `SELECT EmployeeID, FullName FROM Employees WHERE EmployeeID IN (${list})`);
+    for (const row of result.recordset) names.set(Number(row.EmployeeID), row.FullName);
+  }
+  let salesName = invoiceEmpId != null ? (names.get(Number(invoiceEmpId)) || null) : null;
+  if (!salesName && invoiceCreatedBy) {
+    const userResult = await pool.request()
+      .input('username', sql.NVarChar(100), invoiceCreatedBy)
+      .query(`SELECT employeeID FROM Users WHERE Username = @username`);
+    const employeeId = userResult.recordset[0]?.employeeID;
+    if (employeeId != null) {
+      const nameResult = await pool.request()
+        .input('employeeId', sql.Int, employeeId)
+        .query(`SELECT FullName FROM Employees WHERE EmployeeID = @employeeId`);
+      salesName = nameResult.recordset[0]?.FullName || 'غير مربوط بموظف';
+    } else {
+      salesName = 'غير مربوط بموظف';
+    }
+  }
+  return {
+    designName: seats.designEmployeeId != null
+      ? (names.get(Number(seats.designEmployeeId)) || null) : null,
+    executionName: seats.executionEmployeeId != null
+      ? (names.get(Number(seats.executionEmployeeId)) || null) : null,
+    salesName,
+    seats,
+  };
+}
+
+// هل المستخدم صاحب مقعد مهندس على أي عميل؟ (UserCanOpenJobAsync)
+async function isEngineerAccount(pool, auth) {
+  if (auth?.employeeId == null) return false;
+  if (!(await tableReady(pool, 'JobOrderEngineers'))) return false;
+  const result = await pool.request()
+    .input('employeeId', sql.Int, auth.employeeId)
+    .query(`SELECT TOP 1 1 AS ok FROM dbo.JobOrderEngineers
+            WHERE DesignEmployeeId = @employeeId
+               OR ExecutionEmployeeId = @employeeId`);
+  return result.recordset.length > 0;
+}
+
+// ─── الفاتورة وعلامات التسليم ────────────────────────────────
+async function getInvoice(pool, invoiceId) {
+  const result = await pool.request()
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`
+      SELECT t.TransactionID AS invoiceId, t.PartyID AS partyId,
+             t.ReferenceNumber AS referenceNumber,
+             t.TransactionDate AS transactionDate, t.DueDate AS dueDate,
+             t.EmpId AS empId, t.CreatedBy AS createdBy,
+             p.PartyName AS partyName, p.Phone AS partyPhone,
+             p.City AS city, p.Area AS area, p.Address AS address
+      FROM Transactions t
+      INNER JOIN Parties p ON p.PartyID = t.PartyID
+      WHERE t.TransactionID = @invoiceId
+        AND t.TransactionType = 'Sale'
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')`);
+  return result.recordset[0] || null;
+}
+
+// علامات التسليم لمجموعة فواتير (LoadDeliveryMarksAsync).
+async function deliveryMarks(pool, invoiceIds) {
+  const marks = new Map();
+  const ids = [...new Set((invoiceIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0) return marks;
+  const invoiced = new Map();
+  const accepted = new Map();
+  const settled = new Map();
+  const events = new Map();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const req1 = pool.request();
+    const list1 = inParams(req1, 'a', chunk);
+    const invoicedResult = await req1.query(`
+      SELECT TransactionID AS invoiceId, SUM(Quantity) AS qty
+      FROM TransactionDetails WHERE TransactionID IN (${list1})
+      GROUP BY TransactionID`);
+    for (const row of invoicedResult.recordset) {
+      invoiced.set(Number(row.invoiceId), Number(row.qty || 0));
+    }
+    if (await tableReady(pool, 'InvoiceDeliveries')) {
+      const req2 = pool.request();
+      const list2 = inParams(req2, 'b', chunk);
+      const acceptedResult = await req2.query(`
+        SELECT ev.TransactionId AS invoiceId, SUM(item.AcceptedQty) AS qty
+        FROM InvoiceDeliveryItems item
+        INNER JOIN InvoiceDeliveries ev ON ev.DeliveryId = item.DeliveryId
+        WHERE ev.TransactionId IN (${list2}) AND ISNULL(ev.IsVoided, 0) = 0
+        GROUP BY ev.TransactionId`);
+      for (const row of acceptedResult.recordset) {
+        accepted.set(Number(row.invoiceId), Number(row.qty || 0));
+      }
+      const req3 = pool.request();
+      const list3 = inParams(req3, 'c', chunk);
+      const eventsResult = await req3.query(`
+        SELECT TransactionId AS invoiceId, DeliveryDate AS deliveryDate,
+               CompletedInvoice AS completedInvoice
+        FROM InvoiceDeliveries
+        WHERE TransactionId IN (${list3}) AND ISNULL(IsVoided, 0) = 0`);
+      for (const row of eventsResult.recordset) {
+        const key = Number(row.invoiceId);
+        const list = events.get(key) || [];
+        list.push({
+          deliveryDate: logic.isoDate(row.deliveryDate),
+          completedInvoice: row.completedInvoice === true || row.completedInvoice === 1,
+        });
+        events.set(key, list);
+      }
+    }
+    if (await tableReady(pool, 'DeliveryMaintenanceItems')) {
+      const req4 = pool.request();
+      const list4 = inParams(req4, 'd', chunk);
+      const settledResult = await req4.query(`
+        SELECT TransactionId AS invoiceId, SUM(Quantity) AS qty
+        FROM DeliveryMaintenanceItems
+        WHERE TransactionId IN (${list4})
+          AND ISNULL(IsVoided, 0) = 0 AND Status = 'ClosedByCredit'
+        GROUP BY TransactionId`);
+      for (const row of settledResult.recordset) {
+        settled.set(Number(row.invoiceId), Number(row.qty || 0));
+      }
+    }
+  }
+  const known = new Set([...invoiced.keys(), ...events.keys()]);
+  for (const id of known) {
+    const mark = logic.deliveryMark({
+      invoicedQty: invoiced.get(id) || 0,
+      acceptedQty: accepted.get(id) || 0,
+      settledQty: settled.get(id) || 0,
+      events: events.get(id) || [],
+    });
+    if (!mark.finished && !mark.started) continue;
+    marks.set(id, mark);
+  }
+  return marks;
+}
+
+// كميات مسلّمة لكل بند (LoadDeliveredQtyAsync) — null عند تعذر
+// قراءة السجل حتى لا تُزاح الدفعات بلا علم.
+async function deliveredQtyByDetail(pool, invoiceId) {
+  try {
+    if (!(await tableReady(pool, 'InvoiceDeliveries'))) return null;
+    const result = await pool.request()
+      .input('invoiceId', sql.Int, invoiceId)
+      .query(`
+        SELECT item.TransactionDetailId AS detailId,
+               SUM(item.AcceptedQty) AS qty
+        FROM InvoiceDeliveryItems item
+        INNER JOIN InvoiceDeliveries ev ON ev.DeliveryId = item.DeliveryId
+        WHERE ev.TransactionId = @invoiceId AND ISNULL(ev.IsVoided, 0) = 0
+        GROUP BY item.TransactionDetailId`);
+    const map = {};
+    for (const row of result.recordset) map[row.detailId] = Number(row.qty || 0);
+    return map;
+  } catch (_) {
+    return null;
+  }
+}
+
+// ─── بنود الفاتورة ومواصفاتها ────────────────────────────────
+async function invoiceDetails(pool, invoiceId) {
+  const result = await pool.request()
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`
+      SELECT d.DetailID AS detailId, d.ProductID AS productId,
+             d.Quantity AS quantity,
+             d.SelectedAlternativeID AS alternativeId,
+             d.DeliveryDate AS deliveryDate,
+             d.DeliveryDateIsCustom AS deliveryDateIsCustom,
+             pr.ProductName AS productName, pr.Period AS productPeriod,
+             pr.ProductDescription AS productDescription,
+             pr.ManufacturingDescription AS manufacturingDescription,
+             pr.Qty AS productQty, pr.CreatedAt AS productCreatedAt,
+             a.AlternativeName AS alternativeName, a.Period AS alternativePeriod
+      FROM TransactionDetails d
+      INNER JOIN Products pr ON pr.ProductID = d.ProductID
+      LEFT JOIN ProductFactoryAlternatives a
+        ON a.AlternativeID = d.SelectedAlternativeID
+      WHERE d.TransactionID = @invoiceId
+      ORDER BY d.DetailID`);
+  return result.recordset;
+}
+
+async function componentsOfProducts(pool, productIds) {
+  const ids = [...new Set((productIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0) return [];
+  const hasLink = await columnReady(pool, 'ProductComponents', 'LinkedProductId');
+  const hasNote = await columnReady(pool, 'ProductComponents', 'SpecNote');
+  const request = pool.request();
+  const list = inParams(request, 'p', ids);
+  const result = await request.query(`
+    SELECT ComponentID AS componentId, ProductID AS productId,
+           ComponentName AS componentName, Quantity AS quantity
+           ${hasLink ? ', LinkedProductId AS linkedProductId' : ''}
+           ${hasNote ? ', SpecNote AS specNote' : ''}
+    FROM ProductComponents
+    WHERE ProductID IN (${list})
+    ORDER BY ComponentID`);
+  return result.recordset.map((row) => ({
+    ...row,
+    linkedProductId: row.linkedProductId ?? null,
+    specNote: row.specNote ?? null,
+  }));
+}
+
+async function standardQuestions(pool) {
+  if (!(await tableReady(pool, 'SpecQuestions'))) return [];
+  const result = await pool.request().query(`
+    SELECT q.QuestionId AS questionId, q.QuestionNameAr AS questionNameAr,
+           q.DataType AS dataType, q.ListId AS listId,
+           q.UnitName AS unitName, l.ListNameAr AS listNameAr
+    FROM SpecQuestions q
+    LEFT JOIN SpecLists l ON l.ListId = q.ListId
+    WHERE q.ProductGroupId = 0 AND q.IsActive = 1
+    ORDER BY q.SortOrder, q.QuestionId`);
+  const questions = result.recordset;
+  const listIds = [...new Set(questions.map((q) => q.listId).filter((v) => v != null))];
+  let options = [];
+  if (listIds.length > 0 && (await tableReady(pool, 'SpecOptions'))) {
+    const request = pool.request();
+    const list = inParams(request, 'l', listIds.map(Number));
+    const optionsResult = await request.query(`
+      SELECT OptionId AS optionId, ListId AS listId,
+             OptionNameAr AS optionNameAr
+      FROM SpecOptions
+      WHERE IsActive = 1 AND ListId IN (${list})
+      ORDER BY SortOrder, OptionNameAr`);
+    options = optionsResult.recordset;
+  }
+  return questions.map((q) => ({
+    ...q,
+    options: options.filter((o) => Number(o.listId) === Number(q.listId)),
+  }));
+}
+
+// إجابات مجموعة مالكين من نوع واحد: Map<ownerId, answers[]>
+async function specAnswers(pool, ownerType, ownerIds) {
+  const map = new Map();
+  const ids = [...new Set((ownerIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0 || !(await tableReady(pool, 'SpecAnswers'))) return map;
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const request = pool.request();
+    request.input('ownerType', sql.NVarChar(20), ownerType);
+    const list = inParams(request, 'o', chunk);
+    const result = await request.query(`
+      SELECT OwnerId AS ownerId, QuestionId AS questionId,
+             OptionId AS optionId, NumberValue AS numberValue,
+             TextValue AS textValue
+      FROM SpecAnswers
+      WHERE OwnerType = @ownerType AND OwnerId IN (${list})`);
+    for (const row of result.recordset) {
+      const key = Number(row.ownerId);
+      const answers = map.get(key) || [];
+      answers.push({
+        questionId: row.questionId,
+        optionId: row.optionId ?? null,
+        numberValue: row.numberValue == null ? null : Number(row.numberValue),
+        textValue: row.textValue ?? null,
+      });
+      map.set(key, answers);
+    }
+  }
+  return map;
+}
+
+async function specVariableImages(pool, ownerType, ownerIds) {
+  const map = new Map();
+  const ids = [...new Set((ownerIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0 || !(await tableReady(pool, 'SpecVariableImages'))) return map;
+  const request = pool.request();
+  request.input('ownerType', sql.NVarChar(20), ownerType);
+  const list = inParams(request, 'v', ids);
+  const result = await request.query(`
+    SELECT OwnerId AS ownerId, QuestionId AS questionId, ImagePath AS path
+    FROM SpecVariableImages
+    WHERE OwnerType = @ownerType AND OwnerId IN (${list})
+    ORDER BY ImageId`);
+  for (const row of result.recordset) {
+    const key = Number(row.ownerId);
+    const images = map.get(key) || [];
+    images.push({ questionId: row.questionId, path: row.path || '' });
+    map.set(key, images);
+  }
+  return map;
+}
+
+async function componentImages(pool, componentIds) {
+  const map = new Map();
+  const ids = [...new Set((componentIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0 || !(await tableReady(pool, 'ComponentImages'))) return map;
+  const request = pool.request();
+  const list = inParams(request, 'i', ids);
+  const result = await request.query(`
+    SELECT ComponentId AS componentId, ImagePath AS path,
+           ImageKind AS kind
+    FROM ComponentImages
+    WHERE ComponentId IN (${list})
+    ORDER BY ComponentImageId`);
+  for (const row of result.recordset) {
+    if (!row.path) continue;
+    const key = Number(row.componentId);
+    const images = map.get(key) || [];
+    images.push({ path: row.path, kind: row.kind || 'Final' });
+    map.set(key, images);
+  }
+  return map;
+}
+
+// صورة المنتج الرئيسة (معرف صف الصورة) — كرابط الويب نفسه.
+async function heroImages(pool, productIds) {
+  const map = new Map();
+  const ids = [...new Set((productIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0) return map;
+  const hasPrimary = await columnReady(pool, 'ProductImages', 'IsPrimary');
+  const request = pool.request();
+  const list = inParams(request, 'h', ids);
+  const result = await request.query(`
+    SELECT ProductID AS productId, ProductImagesID AS imageId
+           ${hasPrimary ? ', IsPrimary AS isPrimary' : ''}
+    FROM ProductImages
+    WHERE ProductID IN (${list})
+    ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}ProductImagesID`);
+  for (const row of result.recordset) {
+    const key = Number(row.productId);
+    if (!map.has(key)) map.set(key, row.imageId);
+  }
+  return map;
+}
+
+async function alternativeImage(pool, alternativeId) {
+  if (!(alternativeId > 0)) return null;
+  const hasPrimary = await columnReady(pool, 'ProductFactoryAlternativeImages', 'IsPrimary');
+  const result = await pool.request()
+    .input('alternativeId', sql.Int, alternativeId)
+    .query(`
+      SELECT TOP 1 ImagePath AS path FROM ProductFactoryAlternativeImages
+      WHERE AlternativeID = @alternativeId AND ImagePath <> ''
+      ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}AlternativeImageID`);
+  return result.recordset[0]?.path || null;
+}
+
+// ─── أمر التنفيذ ─────────────────────────────────────────────
+async function executionOrderOfInvoice(pool, invoiceId) {
+  if (!(await tableReady(pool, 'ExecutionOrders'))) return null;
+  const result = await pool.request()
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`
+      SELECT ExecutionOrderId AS executionOrderId,
+             TransactionId AS invoiceId, Status AS status,
+             CreatedBy AS createdBy, CreatedAt AS createdAt,
+             PeriodDays AS periodDays, DueDate AS dueDate,
+             ChangeNote AS changeNote,
+             ChangeRequestedBy AS changeRequestedBy,
+             ChangeRequestedAt AS changeRequestedAt
+      FROM ExecutionOrders
+      WHERE TransactionId = @invoiceId
+      ORDER BY ExecutionOrderId DESC`);
+  return result.recordset[0] || null;
+}
+
+async function executionOrderById(pool, orderId) {
+  if (!(await tableReady(pool, 'ExecutionOrders'))) return null;
+  const result = await pool.request()
+    .input('orderId', sql.Int, orderId)
+    .query(`
+      SELECT o.ExecutionOrderId AS executionOrderId,
+             o.TransactionId AS invoiceId, o.Status AS status,
+             o.CreatedBy AS createdBy, o.CreatedAt AS createdAt,
+             o.PeriodDays AS periodDays, o.DueDate AS dueDate,
+             t.PartyID AS partyId, t.ReferenceNumber AS referenceNumber,
+             p.PartyName AS partyName
+      FROM ExecutionOrders o
+      INNER JOIN Transactions t ON t.TransactionID = o.TransactionId
+      INNER JOIN Parties p ON p.PartyID = t.PartyID
+      WHERE o.ExecutionOrderId = @orderId`);
+  return result.recordset[0] || null;
+}
+
+async function executionLines(pool, orderId) {
+  const result = await pool.request()
+    .input('orderId', sql.Int, orderId)
+    .query(`
+      SELECT LineId AS lineId, ProductId AS productId,
+             ProductName AS productName, AlternativeId AS alternativeId,
+             AlternativeName AS alternativeName, Quantity AS quantity,
+             PeriodDays AS periodDays, SpecSnapshot AS specSnapshot,
+             ComponentSnapshot AS componentSnapshot
+      FROM ExecutionOrderLines
+      WHERE ExecutionOrderId = @orderId
+      ORDER BY LineId`);
+  return result.recordset;
+}
+
+// ─── العينة الواحدة ──────────────────────────────────────────
+async function sampleSnapshot(pool, orderId) {
+  const empty = {
+    ready: false, found: false, required: false, note: null,
+    imagePath: null, dueAt: null, deliveredAt: null,
+    responsibleEmployeeId: null, responsibleName: null,
+  };
+  if (!(orderId > 0)) return empty;
+  if (!(await columnReady(pool, 'ExecutionOrders', 'SampleRequired'))) return empty;
+  const hasImage = await columnReady(pool, 'ExecutionOrders', 'SampleImagePath');
+  const result = await pool.request()
+    .input('orderId', sql.Int, orderId)
+    .query(`
+      SELECT SampleRequired, SampleNote, SampleDueAt, SampleDeliveredAt,
+             SampleResponsibleEmployeeId
+             ${hasImage ? ', SampleImagePath' : ''}
+      FROM ExecutionOrders WHERE ExecutionOrderId = @orderId`);
+  const row = result.recordset[0];
+  if (!row) return { ...empty, ready: true };
+  let responsibleName = null;
+  if (row.SampleResponsibleEmployeeId != null) {
+    const nameResult = await pool.request()
+      .input('employeeId', sql.Int, row.SampleResponsibleEmployeeId)
+      .query(`SELECT FullName FROM Employees WHERE EmployeeID = @employeeId`);
+    responsibleName = nameResult.recordset[0]?.FullName || null;
+  }
+  return {
+    ready: true,
+    found: true,
+    required: row.SampleRequired === true || row.SampleRequired === 1,
+    note: row.SampleNote || null,
+    imagePath: hasImage ? (row.SampleImagePath || null) : null,
+    dueAt: logic.isoDateTime(row.SampleDueAt),
+    deliveredAt: logic.isoDateTime(row.SampleDeliveredAt),
+    responsibleEmployeeId: row.SampleResponsibleEmployeeId ?? null,
+    responsibleName,
+  };
+}
+
+async function sampleBatch(pool, orderId) {
+  if (!(orderId > 0) || !(await tableReady(pool, 'ProductionPlanSampleBatches'))) {
+    return null;
+  }
+  const hasPaths = await columnReady(pool, 'ProductionPlanSampleBatches', 'VeneerImagePath');
+  const result = await pool.request()
+    .input('orderId', sql.Int, orderId)
+    .query(`
+      SELECT TOP 1 BatchId AS batchId, SentAt AS sentAt, DueAt AS dueAt,
+             Status AS status, SentBy AS sentBy, DecidedAt AS decidedAt,
+             DecidedBy AS decidedBy, Note AS note
+             ${hasPaths ? ', VeneerImagePath AS veneerImagePath, PaintImagePath AS paintImagePath' : ''}
+      FROM ProductionPlanSampleBatches
+      WHERE ExecutionOrderId = @orderId
+      ORDER BY SentAt DESC, BatchId DESC`);
+  const row = result.recordset[0];
+  if (!row) return null;
+  return {
+    batchId: row.batchId,
+    sentAt: logic.isoDateTime(row.sentAt),
+    dueAt: logic.isoDateTime(row.dueAt),
+    status: row.status,
+    sentBy: row.sentBy,
+    decidedAt: logic.isoDateTime(row.decidedAt),
+    decidedBy: row.decidedBy || null,
+    note: row.note || null,
+    veneerImagePath: row.veneerImagePath || null,
+    paintImagePath: row.paintImagePath || null,
+  };
+}
+
+// صفوف ساعة العينة المستحقة (ReadDueAsync).
+async function sampleDueRows(pool) {
+  if (!(await columnReady(pool, 'ExecutionOrders', 'SampleDueAt'))) return [];
+  const result = await pool.request().query(`
+    SELECT o.ExecutionOrderId AS orderId, o.TransactionId AS invoiceId,
+           o.SampleNote AS note, o.SampleDueAt AS dueAt,
+           o.SampleDeliveredAt AS deliveredAt,
+           o.SampleResponsibleEmployeeId AS responsibleEmployeeId,
+           o.SampleReminderAt AS reminderAt,
+           o.SampleOwnerPenaltyAt AS ownerPenaltyAt,
+           o.SampleManagerPenaltyAt AS managerPenaltyAt,
+           p.PartyName AS customer, t.ReferenceNumber AS referenceNumber
+    FROM ExecutionOrders o
+    INNER JOIN Transactions t ON t.TransactionID = o.TransactionId
+    INNER JOIN Parties p ON p.PartyID = t.PartyID
+    WHERE o.SampleRequired = 1 AND o.SampleDeliveredAt IS NULL
+      AND o.SampleDueAt IS NOT NULL`);
+  return result.recordset.map((row) => ({
+    orderId: row.orderId,
+    invoiceId: row.invoiceId,
+    noteText: row.note || 'بدون وصف',
+    dueAt: row.dueAt,
+    deliveredAt: row.deliveredAt,
+    responsibleEmployeeId: row.responsibleEmployeeId ?? null,
+    reminderAt: row.reminderAt,
+    ownerPenaltyAt: row.ownerPenaltyAt,
+    managerPenaltyAt: row.managerPenaltyAt,
+    customer: row.customer || 'العميل',
+    label: row.referenceNumber || String(row.invoiceId),
+  }));
+}
+
+module.exports = {
+  connectDB,
+  sql,
+  tableReady,
+  columnReady,
+  inParams,
+  engineerSeats,
+  usernameForEmployee,
+  dealBranch,
+  factoryBranch,
+  roleUsernames,
+  roleUsernamesAll,
+  designRecipients,
+  executionRecipients,
+  executionInviteRecipients,
+  salesRecipients,
+  followUpRecipients,
+  concernedRecipients,
+  peopleNames,
+  isEngineerAccount,
+  getInvoice,
+  deliveryMarks,
+  deliveredQtyByDetail,
+  invoiceDetails,
+  componentsOfProducts,
+  standardQuestions,
+  specAnswers,
+  specVariableImages,
+  componentImages,
+  heroImages,
+  alternativeImage,
+  executionOrderOfInvoice,
+  executionOrderById,
+  executionLines,
+  sampleSnapshot,
+  sampleBatch,
+  sampleDueRows,
+};

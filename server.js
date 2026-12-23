@@ -7,6 +7,8 @@ const app = require('./app');
 const { connectDB } = require('./core/database');
 const { startNotificationScheduler } = require('./modules/notifications/notification.scheduler');
 const { startRecoveryScheduler } = require('./modules/recovery/recovery.scheduler');
+const { startJobOrderSampleScheduler } = require('./modules/job-order/job-order.scheduler');
+const { startMaintenanceScheduler } = require('./modules/maintenance/maintenance.scheduler');
 
 // تحديد البورت
 const PORT = process.env.PORT || 8080;
@@ -22,6 +24,12 @@ async function startServer() {
 
     // صيانة الاسترداد التلقائية (CRM-12): توزيع + تذكير كل ١٥ دقيقة
     startRecoveryScheduler();
+
+    // ساعة العينة الواحدة: تذكير ٤٨ ساعة وجزاءا الموعد والموعد+١
+    startJobOrderSampleScheduler();
+
+    // مواعيد أوامر الصيانة: تذكير قبل الموعد بيومين وتصعيد عند التجاوز
+    startMaintenanceScheduler();
 
     // تشغيل السيرفر
     app.listen(PORT, '0.0.0.0', () => {

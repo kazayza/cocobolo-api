@@ -1,6 +1,8 @@
 const payrollQueries = require('./payroll.queries');
 const notificationsQueries = require('../notifications/notifications.queries');
 const policies = require('../../shared/authorization.policy');
+const { parseBranchKey, NO_BRANCH_NAME } = require('./payroll-branch');
+const { buildXlsx } = require('../../shared/hr-excel');
 const { successResponse, errorResponse, notFoundResponse } = require('../../shared/response.helper');
 
 // جلب مرتبات شهر معين — يدعم month=null للأرشيف (كل الشهور) + branch/paymentStatus/search
@@ -19,7 +21,7 @@ async function getByMonth(req, res) {
 async function getStats(req, res) {
   try {
     const { month } = req.query;
-    const stats = await payrollQueries.getPayrollStats(month || null);
+    const stats = await payrollQueries.getPayrollStats(month || null, req.query.branchId);
     return res.json(stats);
   } catch (err) {
     console.error('خطأ في جلب إحصائيات الرواتب:', err);
@@ -265,31 +267,46 @@ function validMonth(month) {
   return typeof month === 'string' && /^\d{4}-\d{2}$/.test(month);
 }
 
-// حساب جماعي بلا حفظ — POST /api/payroll/calculate { month, employeeId? }
+// حساب جماعي بلا حفظ — POST /api/payroll/calculate
+// { month, branchId } والفرع إلزامي (صفر = «بدون فرع») كما في
+// معالجة الويب فرعًا فرعًا؛ وحساب موظف واحد { month, employeeId }
+// بلا فرع كما في CalculateOneAsync.
 async function calculate(req, res) {
   try {
     const { month, employeeId } = req.body || {};
     if (!validMonth(month)) return errorResponse(res, 'الشهر مطلوب بصيغة YYYY-MM', 400);
-    const { sql, connectDB } = require('../../core/database');
+    const { connectDB } = require('../../core/database');
     if (employeeId) {
       const pool = await connectDB();
       const one = await payrollQueries.calculateOne(pool, parseInt(employeeId, 10), month);
       return res.json({ success: true, data: [one] });
     }
-    const data = await payrollQueries.calculateMonth(month);
-    return res.json({ success: true, data });
+    const branchKey = parseBranchKey(req.body?.branchId);
+    if (branchKey === null || Number.isNaN(branchKey)) {
+      return errorResponse(res, 'اختر الفرع أولًا قبل معالجة المرتبات.', 400);
+    }
+    const data = await payrollQueries.calculateMonth(month, branchKey);
+    return res.json({ success: true, data, branchId: branchKey });
   } catch (err) {
     console.error('payroll.calculate:', err);
     return errorResponse(res, err.message || 'فشل حساب الرواتب', err.statusCode || 500, err.message);
   }
 }
 
-// حساب + حفظ تشغيل للمراجعة — POST /api/payroll/runs { month }
+// حساب + حفظ تشغيل للمراجعة — POST /api/payroll/runs
+// { month, branchId, items? } والفرع إلزامي؛ items تحدد المختارين
+// ومكافأة داخل الراتب لكل موظف (شاشة معالجة الويب).
 async function createRun(req, res) {
   try {
     const { month } = req.body || {};
     if (!validMonth(month)) return errorResponse(res, 'الشهر مطلوب بصيغة YYYY-MM', 400);
-    const result = await payrollQueries.saveRun(month, req.auth.username);
+    const branchKey = parseBranchKey(req.body?.branchId);
+    if (branchKey === null || Number.isNaN(branchKey)) {
+      return errorResponse(res, 'اختر الفرع أولًا قبل معالجة المرتبات.', 400);
+    }
+    const result = await payrollQueries.saveRun(
+      month, req.auth.username, branchKey, req.body?.items || null,
+    );
     try {
       for (const role of ['Admin', 'AccountManager']) {
         await notificationsQueries.createNotificationSmart({
@@ -316,7 +333,7 @@ async function createRun(req, res) {
 // قائمة التشغيلات — GET /api/payroll/runs?month=YYYY-MM
 async function getRuns(req, res) {
   try {
-    const runs = await payrollQueries.getRuns(req.query.month || null);
+    const runs = await payrollQueries.getRuns(req.query.month || null, req.query.branchId);
     return res.json({ success: true, data: runs });
   } catch (err) {
     console.error('payroll.getRuns:', err);
@@ -364,6 +381,103 @@ async function pay(req, res) {
   }
 }
 
+// فروع الرواتب — GET /api/payroll/branches (النشطة + «بدون فرع»)
+async function getBranches(req, res) {
+  try {
+    const branches = await payrollQueries.getPayrollBranches();
+    return res.json({ success: true, data: branches });
+  } catch (err) {
+    console.error('payroll.getBranches:', err);
+    return errorResponse(res, 'فشل تحميل الفروع', 500, err.message);
+  }
+}
+
+// لوحة تقدم الشهر — GET /api/payroll/branch-board?month=YYYY-MM
+async function getBranchBoard(req, res) {
+  try {
+    const month = req.query.month;
+    if (!validMonth(month)) return errorResponse(res, 'الشهر مطلوب بصيغة YYYY-MM', 400);
+    const board = await payrollQueries.getBranchProgress(month);
+    return res.json({ success: true, data: board });
+  } catch (err) {
+    console.error('payroll.getBranchBoard:', err);
+    return errorResponse(res, 'فشل تحميل لوحة تقدم الفروع', 500, err.message);
+  }
+}
+
+// التقرير الشهري للرواتب — GET /api/payroll/monthly-report
+// ?month=&branchId=&paymentStatus=&searchText=
+// مرآة PayrollMonthlyReport: صفوف الشهر بفلاترها + إحصاءاتها +
+// لوحة الفروع، وبوابته بوابة عرض الرواتب نفسها في المسار.
+async function getMonthlyReport(req, res) {
+  try {
+    const month = req.query.month;
+    if (!validMonth(month)) return errorResponse(res, 'الشهر مطلوب بصيغة YYYY-MM', 400);
+    const { branchId, paymentStatus, searchText } = req.query;
+    const [rows, stats, board] = await Promise.all([
+      payrollQueries.getPayrollByMonth(month, { branchId, paymentStatus, searchText }),
+      payrollQueries.getPayrollStats(month, branchId),
+      payrollQueries.getBranchProgress(month),
+    ]);
+    const totals = rows.reduce((acc, r) => {
+      acc.basic += Number(r.BasicSalary || 0);
+      acc.bonus += Number(r.BonusInPayroll || 0);
+      acc.absence += Number(r.AbsenceDeduction || 0);
+      acc.late += Number(r.LateDeduction || 0);
+      acc.loan += Number(r.LoanDeduction || 0);
+      acc.penalty += Number(r.PenaltyDeduction || 0);
+      acc.net += Number(r.NetSalary ?? r.BasicSalary ?? 0);
+      return acc;
+    }, { basic: 0, bonus: 0, absence: 0, late: 0, loan: 0, penalty: 0, net: 0 });
+    return res.json({ success: true, data: { month, rows, stats, board, totals } });
+  } catch (err) {
+    console.error('payroll.getMonthlyReport:', err);
+    return errorResponse(res, 'فشل تحميل تقرير الرواتب الشهري', 500, err.message);
+  }
+}
+
+// تصدير Excel — GET /api/payroll/export?month=&branchId=&...
+// أعمدة ExportPayrollsExcelAsync في الويب حرفيًا (19 عمودًا)
+// وصف إجمالي، والفلتر نفسه الذي تراه الشاشة (الفرع باللقطة).
+async function exportExcel(req, res) {
+  try {
+    const { month, branchId, paymentStatus, searchText } = req.query;
+    const rows = await payrollQueries.getPayrollByMonth(
+      month && month !== 'all' ? month : null,
+      { branchId, paymentStatus, searchText },
+    );
+    const headers = [
+      'م', 'الشهر', 'اسم الموظف', 'القسم', 'الوظيفة',
+      'أيام العمل', 'أيام الحضور', 'أيام الغياب', 'دقائق التأخير',
+      'الراتب الأساسي', 'المكافآت', 'خصم غياب', 'خصم تأخير', 'خصم سلفة', 'خصم جزاء',
+      'صافي الراتب', 'الحالة', 'مصدر الحضور', 'الفرع',
+    ];
+    const body = rows.map((r, i) => [
+      i + 1, r.PayrollMonth, r.EmployeeName, r.Department || '—', r.JobTitle || '—',
+      r.WorkingDaysInMonth ?? 0, r.PresentDays ?? 0, r.AbsenceDays ?? 0, r.LateMinutesTotal ?? 0,
+      Number(r.BasicSalary || 0), Number(r.BonusInPayroll || 0),
+      Number(r.AbsenceDeduction || 0), Number(r.LateDeduction || 0),
+      Number(r.LoanDeduction || 0), Number(r.PenaltyDeduction || 0),
+      Number(r.NetSalary ?? r.BasicSalary ?? 0), r.PaymentStatus || '',
+      r.IsManualAttendance ? 'يدوي' : 'بصمة', r.BranchName || NO_BRANCH_NAME,
+    ]);
+    const sum = (idx) => Math.round(body.reduce((s, r) => s + Number(r[idx] || 0), 0) * 100) / 100;
+    const totalRow = new Array(headers.length).fill('');
+    totalRow[0] = 'الإجمالي';
+    for (const idx of [9, 10, 11, 12, 13, 14, 15]) totalRow[idx] = sum(idx);
+    const buffer = buildXlsx([headers, ...body, totalRow], {
+      sheetName: 'كشف الرواتب',
+      title: `تقرير الرواتب — ${month || 'كل الفترات'}`,
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="payroll-${month || 'all'}.xlsx"`);
+    return res.send(buffer);
+  } catch (err) {
+    console.error('payroll.exportExcel:', err);
+    return errorResponse(res, 'فشل تصدير الرواتب', 500, err.message);
+  }
+}
+
 // تصدير الدوال
 module.exports = {
   getByMonth,
@@ -381,5 +495,9 @@ module.exports = {
   getRuns,
   approve,
   reject,
-  pay
+  pay,
+  getBranches,
+  getBranchBoard,
+  getMonthlyReport,
+  exportExcel
 };

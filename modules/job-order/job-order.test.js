@@ -1,0 +1,269 @@
+// اختبارات نقية لوحدة Module C — بلا قاعدة بيانات ولا خادم.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const logic = require('./job-order.logic');
+const policy = require('../../shared/authorization.policy');
+
+const auth = (role, employeeId = null, claims = []) => ({
+  role, employeeId, username: 'user', claims: new Set(claims),
+});
+const state = (phase, extra = {}) => ({
+  roundNo: 1, phase, factoryCloseKind: null, productionCloseKind: null, ...extra,
+});
+
+// ─── بوابات السياسة ──────────────────────────────────────────
+test('اعتماد أمر التنفيذ للمبيعات بمستوياتها والأدمن فقط', () => {
+  for (const role of ['Admin', 'Sales', 'SalesManager', 'AccountManager', 'GeneralManager']) {
+    assert.equal(policy.jobOrder.canApproveExecution(auth(role)), true, role);
+  }
+  for (const role of ['FactoryManager', 'ProductionManager', 'factory',
+    'DesignEngineer', 'ExecutionEngineer', 'Account', 'ProductionOfficer']) {
+    assert.equal(policy.jobOrder.canApproveExecution(auth(role)), false, role);
+  }
+});
+
+test('ورقة الجوب أوردر بالأدوار أو الادعاء، لا للمبيعات وحدها', () => {
+  assert.equal(policy.jobOrder.canViewSheetByRole(auth('Sales')), false);
+  assert.equal(policy.jobOrder.canViewSheetByRole(
+    auth('Sales', 1, ['frm_JobOrderSheet:View'])), true);
+  assert.equal(policy.jobOrder.canViewSheetByRole(auth('ProductionOfficer')), true);
+  assert.equal(policy.jobOrder.canViewSheetByRole(auth('factory')), false);
+});
+
+test('إرسال العينتين وقرارهما لمدير الإنتاج والأدمن', () => {
+  assert.equal(policy.jobOrder.canPlanSample(auth('ProductionManager')), true);
+  assert.equal(policy.jobOrder.canPlanSample(auth('FactoryManager')), false);
+  assert.equal(policy.jobOrder.canDeliverSampleByRole(auth('factory')), true);
+});
+
+// ─── ممثل المراجعة وأفعالها ──────────────────────────────────
+test('مهندس التنفيذ المعيّن ينهي، وغيره لا عند وجود معيّن', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  assert.equal(logic.reviewActor(auth('ExecutionEngineer', 20), seats).canFinish, true);
+  assert.equal(logic.reviewActor(auth('ExecutionEngineer', 21), seats).canFinish, false);
+  const open = { designEmployeeId: null, executionEmployeeId: null };
+  assert.equal(logic.reviewActor(auth('ExecutionEngineer', 21), open).canFinish, true);
+});
+
+test('المتابعة للمبيعات والتصميم، والإغلاق لكل مدير في مقعده', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  assert.equal(logic.reviewActor(auth('DesignEngineer', 10), seats).canFollowUp, true);
+  assert.equal(logic.reviewActor(auth('DesignEngineer', 11), seats).canFollowUp, false);
+  assert.equal(logic.reviewActor(auth('AccountManager'), seats).canFollowUp, true);
+  const factory = logic.reviewActor(auth('FactoryManager'), seats);
+  assert.equal(factory.canCloseFactory, true);
+  assert.equal(factory.canCloseProduction, false);
+  assert.equal(factory.canComment, true);
+});
+
+test('أفعال المراجعة مقيدة بالمرحلة والإغلاق', () => {
+  const actor = logic.reviewActor(auth('Admin'), {});
+  const reviewing = logic.reviewActions(actor, state('Reviewing'), false);
+  assert.equal(reviewing.canFinish, true);
+  assert.equal(reviewing.canCloseFactory, false);
+  const waiting = logic.reviewActions(actor, state('WaitingManagers',
+    { factoryCloseKind: 'Preliminary' }), false);
+  assert.equal(waiting.canCloseFactory, false);
+  assert.equal(waiting.canCloseProduction, true);
+  const closed = logic.reviewActions(actor, state('FollowUp'), true);
+  assert.equal(Object.values(closed).every((v) => v === false), true);
+  assert.equal(logic.phaseText('FollowUp', true), 'معتمد ومنتهى');
+});
+
+test('تحقق الإدخال بنصوص بلازور وتطبيع النص', () => {
+  const actor = logic.reviewActor(auth('Admin'), {});
+  const empty = logic.validateReviewEntry({
+    kind: 'Note', body: '  ', actor, state: state('Reviewing'), closed: false,
+  });
+  assert.equal(empty.ok, false);
+  assert.equal(empty.message, 'اكتب النص.');
+  const prelim = logic.validateReviewEntry({
+    kind: 'Preliminary', body: '', seat: 'Factory', actor,
+    state: state('WaitingManagers'), closed: false,
+  });
+  assert.equal(prelim.ok, true);
+  assert.equal(prelim.text, 'اعتماد مبدئي.');
+  const closedVerdict = logic.validateReviewEntry({
+    kind: 'Note', body: 'ملاحظة', actor, state: state('Reviewing'), closed: true,
+  });
+  assert.equal(closedVerdict.message, 'أمر التنفيذ معتمد ومنتهى. المراجعة مغلقة.');
+  const wrongSeat = logic.validateReviewEntry({
+    kind: 'Change', body: 'عدّل', seat: 'Production',
+    actor: logic.reviewActor(auth('FactoryManager'), {}),
+    state: state('WaitingManagers'), closed: false,
+  });
+  assert.equal(wrongSeat.status, 403);
+});
+
+// ─── الإشعارات: طلب التعديل يغلب وبلا مبالغ ──────────────────
+test('إشعار المتابعة يعرض طلب التعديل لا الاعتماد المبدئي', () => {
+  const notice = logic.followUpNotice({
+    partyId: 1, invoiceId: 2, partyName: 'عميل', invoiceNumber: 'INV-1',
+    changeBodies: ['غيّر المقاس'], recipients: ['sales1'],
+  });
+  assert.match(notice.message, /طُلب تعديل/);
+  assert.match(notice.message, /غيّر المقاس/);
+  const clean = logic.followUpNotice({
+    partyId: 1, invoiceId: 2, partyName: 'عميل', invoiceNumber: 'INV-1',
+    changeBodies: [], recipients: ['sales1'],
+  });
+  assert.match(clean.message, /الاعتماد المبدئي اكتمل/);
+});
+
+test('لا مبالغ في أي إشعار', () => {
+  const notices = [
+    ...logic.notifyManagers({
+      partyId: 1, invoiceId: 2, partyName: 'ع', invoiceNumber: 'INV-1', recipients: ['a'],
+    }),
+    ...logic.clientApprovedNotice({
+      partyId: 1, invoiceId: 2, partyName: 'ع', recipients: ['a'],
+    }),
+    ...logic.approvedNotices({
+      partyId: 1, invoiceId: 2, executionOrderId: 3, partyName: 'ع',
+      invoiceNumber: 'INV-1', dueDateText: '2027/01/01', sampleRequired: true,
+      managerRecipients: ['a'], executionRecipients: ['b'], inviteRecipients: ['c'],
+    }),
+    logic.sampleReminderNotice({
+      label: 'INV-1', customer: 'ع', noteText: 'قشرة', invoiceId: 2, orderId: 3,
+    }),
+  ];
+  for (const notice of notices) {
+    assert.doesNotMatch(notice.message, /جنيه|EGP|سعر|تكلفة \d/);
+  }
+});
+
+// ─── أمر التنفيذ: التسليم والدفعات والانتهاء ─────────────────
+test('التسليم = الاعتماد + أطول مدة', () => {
+  const { days, due } = logic.approvalDueDate(
+    new Date(Date.UTC(2026, 11, 22)),
+    [{ periodDays: 10 }, { periodDays: 30 }, { periodDays: null }]);
+  assert.equal(days, 30);
+  assert.equal(logic.isoDate(due), '2027-01-21');
+});
+
+test('الدفعة المسلّمة لا تتحرك وغيرها تُزاح بالفرق', () => {
+  const shift = logic.shiftCustomBatches({
+    details: [
+      { detailId: 1, quantity: 2, deliveryDate: '2027-01-10', deliveryDateIsCustom: true },
+      { detailId: 2, quantity: 1, deliveryDate: '2027-01-12', deliveryDateIsCustom: true },
+      { detailId: 3, quantity: 1, deliveryDate: null, deliveryDateIsCustom: false },
+    ],
+    deliveredByDetail: { 1: 2, 2: 0 },
+    oldDue: '2027-01-15',
+    newDue: '2027-01-20',
+  });
+  assert.equal(shift.moved, 1);
+  assert.equal(shift.kept, 1);
+  assert.deepEqual(shift.shifts, [{ detailId: 2, before: '2027-01-12', after: '2027-01-17' }]);
+  assert.match(shift.note, /بقيت 1 دفعة مسلّمة/);
+});
+
+test('سجل تسليم غير متاح: لا إزاحة مع تنبيه', () => {
+  const shift = logic.shiftCustomBatches({
+    details: [{ detailId: 1, quantity: 1, deliveryDate: '2027-01-10', deliveryDateIsCustom: true }],
+    deliveredByDetail: null, oldDue: '2027-01-15', newDue: '2027-01-20',
+  });
+  assert.equal(shift.shifts.length, 0);
+  assert.match(shift.note, /غير متاح/);
+});
+
+test('علامة التسليم: منتهٍ وجزئي', () => {
+  const done = logic.deliveryMark({
+    invoicedQty: 3, acceptedQty: 2, settledQty: 1,
+    events: [{ deliveryDate: '2026-12-20', completedInvoice: false }],
+  });
+  assert.equal(done.finished, true);
+  assert.equal(done.finishedOn, '2026-12-20');
+  const partial = logic.deliveryMark({
+    invoicedQty: 3, acceptedQty: 1, settledQty: 0,
+    events: [{ deliveryDate: '2026-12-20', completedInvoice: false }],
+  });
+  assert.equal(partial.finished, false);
+  assert.equal(partial.started, true);
+  assert.equal(logic.inSlice({ approved: true, finished: false, partial: true }, 'partial'), true);
+  assert.equal(logic.inSlice({ approved: false, finished: false, partial: false }, 'waiting'), true);
+});
+
+// ─── العينة الواحدة وساعتها ──────────────────────────────────
+test('حالة العينة ودفعة القشرة والدهان', () => {
+  assert.equal(logic.sampleStateText({ required: false }), 'غير مطلوبة');
+  assert.equal(logic.sampleStateText({ required: true }), 'مطلوبة');
+  assert.equal(logic.sampleStateText({ required: true, deliveredAt: 'x' }), 'تم التسليم');
+  assert.equal(logic.sampleBatchStatusText(null), 'لم تُرسل العينات.');
+  assert.equal(logic.sampleBatchLocked({ status: 'Pending' }), true);
+  assert.equal(logic.sampleBatchLocked({ status: 'Rejected' }), false);
+  const batch = { status: 'Pending', sentAt: '2026-12-01', dueAt: '2026-12-06' };
+  assert.equal(logic.sampleBatchExpired(batch, new Date(Date.UTC(2026, 11, 6))), false);
+  assert.equal(logic.sampleBatchExpired(batch, new Date(Date.UTC(2026, 11, 7))), true);
+});
+
+test('ساعة العينة: تذكير ٤٨ ساعة وجزاءان بحارسهما', () => {
+  const due = new Date(Date.UTC(2026, 11, 27, 8));
+  const row = { dueAt: due.toISOString(), deliveredAt: null };
+  assert.deepEqual(
+    logic.sampleClockActions(row, new Date(due.getTime() - 49 * 3600000)), []);
+  assert.deepEqual(
+    logic.sampleClockActions(row, new Date(due.getTime() - 47 * 3600000)), ['remind']);
+  assert.deepEqual(
+    logic.sampleClockActions(row, due), ['remind', 'penalizeOwner']);
+  assert.deepEqual(
+    logic.sampleClockActions(row, new Date(due.getTime() + 86400000)),
+    ['remind', 'penalizeOwner', 'penalizeManagers']);
+  assert.deepEqual(logic.sampleClockActions(
+    { ...row, reminderAt: 'x', ownerPenaltyAt: 'x', managerPenaltyAt: 'x' },
+    new Date(due.getTime() + 2 * 86400000)), []);
+  assert.deepEqual(logic.sampleClockActions(
+    { ...row, deliveredAt: 'x' }, new Date(due.getTime() + 2 * 86400000)), []);
+});
+
+// ─── الورقة: نص الاعتماد وحقائق القطعة ───────────────────────
+test('نص الاعتماد حرفيًا من الويب', () => {
+  assert.equal(logic.APPROVAL_TEXT_1,
+    'تم الاطلاع و الموافقة علي امر التشغيل ورقيا او pdf و لا يحق للعميل اجراء أي تعديل بعد الموافق علي ال job order');
+  assert.equal(logic.APPROVAL_TEXT_2,
+    'ينطبق على job order  الشروط و الاحكام المرفقة في التعاقد');
+});
+
+test('حقائق القطعة: مقاس مرتب ومتغيرات واستبعادات', () => {
+  const questions = [
+    { questionId: 1, questionNameAr: 'العرض', dataType: 'Number', unitName: 'سم', options: [] },
+    { questionId: 2, questionNameAr: 'الطول', dataType: 'Number', unitName: 'سم', options: [] },
+    { questionId: 3, questionNameAr: 'القشرة', dataType: 'Text', options: [] },
+    { questionId: 4, questionNameAr: 'المفصلات', dataType: 'Text', options: [] },
+    { questionId: 5, questionNameAr: 'الدهان', dataType: 'Text', options: [] },
+  ];
+  const answers = [
+    { questionId: 1, numberValue: 60 },
+    { questionId: 2, numberValue: 120 },
+    { questionId: 3, textValue: 'أرو' },
+    { questionId: 4, textValue: 'بدون مفصلات' },
+    { questionId: 5, textValue: 'لا يوجد' },
+  ];
+  const facts = logic.pieceFacts(questions, answers);
+  assert.equal(facts.size, '120 × 60 سم');
+  assert.equal(facts.variables, 'القشرة: أرو');
+  assert.equal(facts.exclusions, 'بدون مفصلات');
+  assert.equal(logic.componentsText(1), 'مكون واحد');
+  assert.equal(logic.alternativeStatusText('Approved'), 'معتمد');
+});
+
+test('تحليل الاستفسار والعنوان', () => {
+  const parsed = logic.parseInquiry('[على: الباب] [جهة: التصميم] ما المقاس؟');
+  assert.equal(parsed.target, 'الباب');
+  assert.equal(parsed.side, 'التصميم');
+  assert.equal(parsed.text, 'ما المقاس؟');
+  assert.equal(logic.composeAddress('شارع ٩', 'المعادي', 'القاهرة'),
+    'شارع ٩ - المعادي - القاهرة');
+});
+
+test('صور العينة: نوع وحجم ومحتوى', () => {
+  const png = {
+    originalname: 'a.png',
+    buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]),
+  };
+  assert.equal(logic.sampleFileError(png, 'صورة العينة'), null);
+  assert.equal(logic.contentMatchesType(png.buffer, '.png'), true);
+  assert.match(logic.sampleFileError(
+    { originalname: 'a.gif', buffer: Buffer.alloc(10) }, 'صورة العينة'), /JPG/);
+  assert.match(logic.sampleFileError(null, 'صورة القشرة'), /أرفق/);
+});

@@ -332,6 +332,9 @@ app.use('/api/quotations', require('./modules/quotations/quotations.routes'));
 // Production Job Orders Module
 app.use('/api/job-orders', require('./modules/job-orders/job-orders.routes'));
 
+// JobSpec + factory 3-tier pricing Module
+app.use('/api/job-spec', require('./modules/job-spec/job-spec.routes'));
+
 // Delivery, factory purchasing, purchase receipt, and customer advances/charges workflows
 app.use('/api/factory-purchases', require('./modules/factory-purchases/factory-purchases.routes'));
 app.use('/api/purchase-receipts', require('./modules/purchase-receipts/purchase-receipts.routes'));
@@ -360,6 +363,16 @@ app.use('/api/commissions', require('./modules/commissions/commissions.routes'))
 
 // Manufacturing Module (Phase C: خطط الإنتاج والمراحل)
 app.use('/api/manufacturing', require('./modules/manufacturing/manufacturing.routes'));
+app.use('/api/job-order', require('./modules/job-order/job-order.routes'));
+
+// Factory Materials Module (خامات المصنع: كتالوج وأرصدة وطلبات وفواتير شراء)
+app.use('/api/materials', require('./modules/materials/materials.routes'));
+
+// Maintenance Module (Module H: أوامر الصيانة وخطة مراحلها)
+app.use('/api/maintenance', require('./modules/maintenance/maintenance.routes'));
+
+// Factory Reports Module (MODULE I: تقارير المصنع ومتابعة التصنيع وإدارة المراحل)
+app.use('/api/factory-reports', require('./modules/factory-reports/factory-reports.routes'));
 
 // Settings Module
 app.use('/api/settings', require('./modules/settings/settings.routes'));
@@ -388,8 +401,20 @@ app.use('/api/followups', require('./modules/followups/followups.routes'));
 // Lost Recovery (خدمة العملاء - استرداد الفرص الخاسرة) - مطابق بلازور RecoveryService
 app.use('/api/recovery', require('./modules/recovery/recovery.routes'));
 
+// CRM reports (12) + calendar + unified client file + interaction log (Module J)
+app.use('/api/crm', require('./modules/crm-reports/crm-reports.routes'));
+
 // Admin: Users & Permissions Management
 app.use('/api/admin', require('./modules/admin-users/admin-users.routes'));
+
+// Module L — إكمالات التطابق المتنوعة (2026-12-22):
+// إدارة B2B (طلبات ومستخدمو بوابة، لا بوابة العميل)،
+// سجل التدقيق، لوحة التسويق، متغيرات المنتج، الفروع.
+app.use('/api/b2b-admin', require('./modules/b2b-admin/b2b-admin.routes'));
+app.use('/api/audit', require('./modules/audit/audit.routes'));
+app.use('/api/marketing', require('./modules/marketing/marketing.routes'));
+app.use('/api/product-variables', require('./modules/product-variables/product-variables.routes'));
+app.use('/api/branches', require('./modules/branches/branches.routes'));
 
 // ===================================
 // ⚠️ Error Handling

@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // جلب كل المخازن
 async function getAllWarehouses() {
@@ -87,8 +88,8 @@ async function getStockLevels(warehouseId = null, branchId = null, search = null
     request.input('branchId', sql.Int, branchId);
   }
   if (search && String(search).trim()) {
-    query += ` AND (p.ProductName LIKE @search OR p.ProductDescription LIKE @search OR CAST(p.ProductID AS VARCHAR(20)) LIKE @search)`;
-    request.input('search', sql.NVarChar(200), `%${String(search).trim()}%`);
+    query += ` AND (${normSql('p.ProductName')} LIKE @search OR ${normSql('p.ProductDescription')} LIKE @search OR CAST(p.ProductID AS VARCHAR(20)) LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(String(search).trim()));
   }
 
   query += ` ORDER BY b.BranchNameAr, w.WarehouseName, p.ProductName`;
@@ -159,8 +160,8 @@ async function getStockTransactions({
     request.input('referenceType', sql.NVarChar(80), referenceType);
   }
   if (search && String(search).trim()) {
-    query += ` AND (p.ProductName LIKE @search OR w.WarehouseName LIKE @search OR st.Notes LIKE @search OR CAST(st.ReferenceID AS NVARCHAR(100)) LIKE @search)`;
-    request.input('search', sql.NVarChar(200), `%${String(search).trim()}%`);
+    query += ` AND (${normSql('p.ProductName')} LIKE @search OR ${normSql('w.WarehouseName')} LIKE @search OR ${normSql('st.Notes')} LIKE @search OR CAST(st.ReferenceID AS NVARCHAR(100)) LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(String(search).trim()));
   }
   if (startDate) {
     query += ` AND CAST(st.TransactionDate AS DATE) >= @startDate`;

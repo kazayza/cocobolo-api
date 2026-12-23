@@ -1,5 +1,7 @@
 const notificationsQueries = require('../notifications/notifications.queries');
 const attendanceQueries = require('./attendance.queries');
+const biometricQueries = require('./biometric.queries');
+const { buildXlsx } = require('../../shared/hr-excel');
 const { attendance: attendancePolicy } = require('../../shared/authorization.policy');
 const { successResponse, errorResponse } = require('../../shared/response.helper');
 const geolib = require('geolib');
@@ -909,6 +911,178 @@ async function deleteManualDaily(req, res) {
   }
 }
 
+// ══════════════════════════════════════════════════════════════
+// Module K — معالجة البصمة والتقرير الشهري و«حضوري/إعفاءاتي»
+// بوابات المسارات في attendance.routes.js؛ الهوية من التوكن.
+// ══════════════════════════════════════════════════════════════
+
+function validMonthParam(month) {
+  return typeof month === 'string' && /^\d{4}-\d{2}$/.test(month);
+}
+
+function boolParam(value, fallback = false) {
+  if (value === undefined || value === null || value === '') return fallback;
+  return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+// استيراد ملف بصمة — POST /api/attendance/biometric/import
+// multipart: file + specificBiometricCode? + processAfterImport
+// + generateDailyCoverage (افتراضا الويب: معالجة نعم، تغطية لا)
+async function importBiometric(req, res) {
+  try {
+    if (!req.file) return errorResponse(res, 'اختر ملف البصمة أولًا', 400);
+    const specific = req.body?.specificBiometricCode
+      ? parseInt(req.body.specificBiometricCode, 10) : null;
+    const result = await biometricQueries.importBiometricFile({
+      buffer: req.file.buffer,
+      fileName: req.file.originalname,
+      specificBiometricCode: Number.isInteger(specific) && specific > 0 ? specific : null,
+      processAfterImport: boolParam(req.body?.processAfterImport, true),
+      generateDailyCoverage: boolParam(req.body?.generateDailyCoverage, false),
+      username: req.auth.username,
+    });
+    return res.json({
+      success: true,
+      message: result.importedCount > 0
+        ? `تم استيراد ${result.importedCount} سجل بصمة بنجاح`
+        : 'لم يتم استيراد سجلات جديدة',
+      data: result,
+    });
+  } catch (err) {
+    console.error('attendance.importBiometric:', err);
+    return errorResponse(res, err.message || 'فشل استيراد ملف البصمة', err.statusCode || 500, err.message);
+  }
+}
+
+// قالب الاستيراد — GET /api/attendance/biometric/template
+async function biometricTemplate(req, res) {
+  const today = biometricQueries.todayCairo().replace(/-/g, '/');
+  const buffer = buildXlsx([
+    ['BiometricCode', 'LogDate', 'LogTime'],
+    [101, today, '08:55:00'],
+    [101, today, '17:04:00'],
+  ], { sheetName: 'BiometricImport' });
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', 'attachment; filename="biometric_import_template.xlsx"');
+  return res.send(buffer);
+}
+
+// معاينة معالجة — POST /api/attendance/biometric/preview {from,to,employeeId?}
+async function previewBiometricProcess(req, res) {
+  try {
+    const { from, to, employeeId } = req.body || {};
+    const preview = await biometricQueries.previewProcess({
+      from, to,
+      employeeId: employeeId ? parseInt(employeeId, 10) : null,
+    });
+    return res.json({ success: preview.ok, message: preview.message, data: preview });
+  } catch (err) {
+    return errorResponse(res, err.message || 'فشل معاينة المعالجة', err.statusCode || 500, err.message);
+  }
+}
+
+// تشغيل معالجة فترة — POST /api/attendance/biometric/process
+// {from,to,employeeId?,includeManual?,payrollConfirmed?}
+async function processBiometric(req, res) {
+  try {
+    const { from, to, employeeId } = req.body || {};
+    const result = await biometricQueries.processRange({
+      from, to,
+      employeeId: employeeId ? parseInt(employeeId, 10) : null,
+      includeManual: boolParam(req.body?.includeManual, false),
+      payrollConfirmed: boolParam(req.body?.payrollConfirmed, false),
+      username: req.auth.username,
+    });
+    return res.json({ success: result.success, message: result.message, data: result });
+  } catch (err) {
+    return errorResponse(res, err.message || 'فشلت معالجة البصمة', err.statusCode || 500, err.message);
+  }
+}
+
+// التقرير الشهري للحضور — GET /api/attendance/monthly-report
+// ?month=YYYY-MM&department=&branchId=
+async function getMonthlyReport(req, res) {
+  try {
+    const month = req.query.month || biometricQueries.todayCairo().slice(0, 7);
+    if (!validMonthParam(month)) return errorResponse(res, 'الشهر مطلوب بصيغة YYYY-MM', 400);
+    const report = await biometricQueries.getMonthlyAttendanceReport({
+      month,
+      department: req.query.department || null,
+      branchId: req.query.branchId,
+    });
+    return res.json({ success: true, data: report });
+  } catch (err) {
+    return errorResponse(res, err.message || 'فشل تحميل تقرير الحضور الشهري', err.statusCode || 500, err.message);
+  }
+}
+
+// تصدير التقرير الشهري Excel — أعمدة ExportReportToExcelAsync
+async function exportMonthlyReport(req, res) {
+  try {
+    const month = req.query.month || biometricQueries.todayCairo().slice(0, 7);
+    if (!validMonthParam(month)) return errorResponse(res, 'الشهر مطلوب بصيغة YYYY-MM', 400);
+    const report = await biometricQueries.getMonthlyAttendanceReport({
+      month,
+      department: req.query.department || null,
+      branchId: req.query.branchId,
+    });
+    const headers = ['م', 'الموظف', 'القسم', 'أيام العمل', 'حضور', 'غياب', 'تأخير', 'خروج مبكر', 'الساعات', 'نسبة الحضور', 'دقائق التأخير', 'الجزاءات'];
+    const body = report.rows.map((r, i) => [
+      i + 1, r.EmployeeName, r.Department || '', r.WorkingDays, r.PresentDays,
+      r.AbsentDays, r.LateDays, r.EarlyLeaveDays, r.TotalHours,
+      `${r.AttendancePercentage}%`, r.TotalLateMinutes, r.TotalPenaltyHours,
+    ]);
+    const totalRow = new Array(headers.length).fill('');
+    totalRow[0] = 'الإجمالي';
+    totalRow[4] = report.totals.presentDays;
+    totalRow[5] = report.totals.absentDays;
+    totalRow[10] = report.totals.lateMinutes;
+    const buffer = buildXlsx([headers, ...body, totalRow], {
+      sheetName: 'تقرير الحضور',
+      title: `تقرير الحضور والانصراف من ${report.from.replace(/-/g, '/')} إلى ${report.to.replace(/-/g, '/')}`,
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}.xlsx"`);
+    return res.send(buffer);
+  } catch (err) {
+    return errorResponse(res, err.message || 'فشل تصدير تقرير الحضور', err.statusCode || 500, err.message);
+  }
+}
+
+async function resolveOwnEmployeeId(req) {
+  if (Number(req.auth?.employeeId) > 0) return Number(req.auth.employeeId);
+  const own = await attendanceQueries.getOwnEmployeeForUser(req.auth.userId);
+  return own?.EmployeeID || null;
+}
+
+// «حضوري» — GET /api/attendance/my?month=YYYY-MM (الذات فقط)
+async function getMyAttendance(req, res) {
+  try {
+    const employeeId = await resolveOwnEmployeeId(req);
+    if (!employeeId) return errorResponse(res, 'لا يوجد موظف مرتبط بحسابك.', 404);
+    const month = req.query.month || biometricQueries.todayCairo().slice(0, 7);
+    if (!validMonthParam(month)) return errorResponse(res, 'الشهر مطلوب بصيغة YYYY-MM', 400);
+    const data = await biometricQueries.getMyAttendance(employeeId, month);
+    return res.json({ success: true, data });
+  } catch (err) {
+    return errorResponse(res, err.message || 'فشل تحميل حضوري', err.statusCode || 500, err.message);
+  }
+}
+
+// «إعفاءاتي» — GET /api/attendance/my-exemptions?status=
+async function getMyExemptions(req, res) {
+  try {
+    const employeeId = await resolveOwnEmployeeId(req);
+    if (!employeeId) return errorResponse(res, 'لا يوجد موظف مرتبط بحسابك.', 404);
+    const data = await biometricQueries.getMyExemptions(employeeId, {
+      status: req.query.status || null,
+    });
+    return res.json({ success: true, data });
+  } catch (err) {
+    return errorResponse(res, err.message || 'فشل تحميل إعفاءاتي', err.statusCode || 500, err.message);
+  }
+}
+
 module.exports = {
   checkIn,
   checkOut,
@@ -933,5 +1107,13 @@ module.exports = {
   getManualDay,
   createManualDaily,
   updateManualDaily,
-  deleteManualDaily
+  deleteManualDaily,
+  importBiometric,
+  biometricTemplate,
+  previewBiometricProcess,
+  processBiometric,
+  getMonthlyReport,
+  exportMonthlyReport,
+  getMyAttendance,
+  getMyExemptions
 };

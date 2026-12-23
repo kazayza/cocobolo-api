@@ -83,6 +83,15 @@ router.get(
   productsController.getCostSheet
 );
 
+// الورقة المدمجة «المنتج بالكامل» — قراءة فقط، بنفس بوابة ShowCost؛
+// لا مسار حفظ لها (التحرير من ورقة المنتج والمكونات كما في بلازور)
+// GET /api/products/:id/cost-sheet/merged
+router.get(
+  '/:id/cost-sheet/merged',
+  requirePolicy(productPolicy.canSeeCostSheet, 'ورقة التكلفة غير متاحة لهذا المستخدم'),
+  productsController.getMergedCostSheet
+);
+
 // PUT /api/products/:id/cost-sheet
 router.put(
   '/:id/cost-sheet',

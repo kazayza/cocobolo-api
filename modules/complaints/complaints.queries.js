@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // ===================================
 // إنشاء شكوى جديدة
@@ -96,8 +97,8 @@ async function getAllComplaints(filters = {}) {
     query += ' AND c.PartyID = @partyId';
   }
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
-    query += ` AND (c.Subject LIKE @search OR c.Details LIKE @search OR p.PartyName LIKE @search OR p.Phone LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
+    query += ` AND (${normSql('c.Subject')} LIKE @search OR ${normSql('c.Details')} LIKE @search OR ${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search)`;
   }
   if (filters.dateFrom) {
     request.input('dateFrom', sql.Date, filters.dateFrom);
@@ -148,8 +149,8 @@ async function getComplaintStats(filters = {}) {
     where += ' AND AssignedTo = @assignedTo';
   }
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
-    where += ` AND (Subject LIKE @search OR Details LIKE @search)`;
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
+    where += ` AND (${normSql('Subject')} LIKE @search OR ${normSql('Details')} LIKE @search)`;
   }
   if (filters.dateFrom) {
     request.input('dateFrom', sql.Date, filters.dateFrom);
@@ -510,6 +511,74 @@ async function deleteComplaintAttachment(attachmentId) {
 }
 
 // ===================================
+// إدارة أنواع الشكاوى — مرآة SaveTypeAsync/DeleteTypeAsync
+// في بلازور: اسم النوع مطلوب، والحذف ممنوع إن ارتبط بشكاوى.
+// القائمة الإدارية تشمل المعطلة وعدد الشكاوى المرتبطة.
+// ===================================
+function typeError(message, statusCode = 400) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+async function getAllComplaintTypes() {
+  const pool = await connectDB();
+  const result = await pool.request().query(`
+    SELECT ct.TypeID, ct.TypeName, ct.TypeNameAr, ct.IsActive, ct.CreatedAt,
+      (SELECT COUNT(*) FROM Complaints c WHERE c.TypeID = ct.TypeID)
+        AS ComplaintsCount
+    FROM ComplaintTypes ct
+    ORDER BY ct.IsActive DESC, ct.TypeNameAr, ct.TypeName
+  `);
+  return result.recordset;
+}
+
+async function saveComplaintType(typeId, data) {
+  const typeName = String(data.typeName || '').trim();
+  if (!typeName) throw typeError('اسم النوع مطلوب');
+  const typeNameAr = String(data.typeNameAr || '').trim() || null;
+  const isActive = data.isActive === false ? 0 : 1;
+  const pool = await connectDB();
+  const id = Number(typeId) || 0;
+  const request = pool.request()
+    .input('typeName', sql.NVarChar(100), typeName)
+    .input('typeNameAr', sql.NVarChar(100), typeNameAr)
+    .input('isActive', sql.Bit, isActive);
+  if (!id) {
+    const inserted = await request.query(`
+      INSERT INTO ComplaintTypes (TypeName, TypeNameAr, IsActive, CreatedAt)
+      OUTPUT INSERTED.TypeID
+      VALUES (@typeName, @typeNameAr, @isActive, GETDATE())
+    `);
+    return { id: inserted.recordset[0].TypeID, message: 'تم الحفظ' };
+  }
+  const updated = await request
+    .input('id', sql.Int, id)
+    .query(`
+      UPDATE ComplaintTypes SET
+        TypeName = @typeName, TypeNameAr = @typeNameAr, IsActive = @isActive
+      OUTPUT INSERTED.TypeID
+      WHERE TypeID = @id
+    `);
+  if (!updated.recordset.length) throw typeError('النوع غير موجود', 404);
+  return { id, message: 'تم الحفظ' };
+}
+
+async function deleteComplaintType(typeId) {
+  const pool = await connectDB();
+  const id = Number(typeId);
+  const linked = await pool.request()
+    .input('id', sql.Int, id)
+    .query('SELECT COUNT(*) AS C FROM Complaints WHERE TypeID = @id');
+  if (linked.recordset[0].C > 0) {
+    throw typeError('لا يمكن حذف نوع مرتبط بشكاوى', 409);
+  }
+  const deleted = await pool.request()
+    .input('id', sql.Int, id)
+    .query('DELETE FROM ComplaintTypes OUTPUT DELETED.TypeID WHERE TypeID = @id');
+  if (!deleted.recordset.length) throw typeError('النوع غير موجود', 404);
+  return { message: 'تم الحذف' };
+}
+
+// ===================================
 // تصدير الدوال
 // ===================================
 module.exports = {
@@ -519,6 +588,9 @@ module.exports = {
   updateComplaint,
   deleteComplaint,
   getComplaintTypes,
+  getAllComplaintTypes,
+  saveComplaintType,
+  deleteComplaintType,
   checkComplaintExists,
   getComplaintStats,
   assignComplaint,

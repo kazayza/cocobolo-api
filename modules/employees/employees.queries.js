@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // جلب كل الموظفين (مع البحث والفلترة)
 // المدير المباشر (DirectManagerID — عمود جديد بملف penalties-schema.sql)
@@ -32,8 +33,8 @@ async function getAllEmployees(filters = {}) {
   }
 
   if (filters.search) {
-    request.input('search', sql.NVarChar(100), `%${filters.search}%`);
-    query += ` AND (e.FullName LIKE @search OR e.MobilePhone LIKE @search OR e.NationalID LIKE @search)`;
+    request.input('search', sql.NVarChar(100), likePattern(filters.search));
+    query += ` AND (${normSql('e.FullName')} LIKE @search OR ${normSql('e.MobilePhone')} LIKE @search OR ${normSql('e.NationalID')} LIKE @search)`;
   }
 
   query += ` ORDER BY e.FullName`;

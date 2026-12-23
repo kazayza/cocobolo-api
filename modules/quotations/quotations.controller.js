@@ -68,6 +68,20 @@ function costForDetail(detail) {
   return Number(detail.PurchasePrice || 0);
 }
 
+// سعر بيع المنتج المقترح داخل العرض/المنتقي: لقائمة السماح الستة
+// فقط (قرار المالك 2026-12-20) ولو كان سعر العرض نفسه ظاهرًا
+// لدوره — إجمالي العرض وسعر سطره بوابتهما القائمة لا تتغير.
+const PRODUCT_SALE_FIELDS = [
+  'SuggestedSalePriceCClass', 'SuggestedSalePrice', 'SuggestedSalePricePremium',
+  'SuggestedSalePriceElite', 'AlternativeSalePriceCClass',
+  'AlternativeSalePricePremium', 'AlternativeSalePriceElite',
+];
+function stripProductSalePrices(row, auth) {
+  if (policy.products.canViewSalePrice(auth)) return row;
+  for (const field of PRODUCT_SALE_FIELDS) delete row[field];
+  return row;
+}
+
 function scopeQuotation(quotation, auth) {
   const scoped = { ...quotation };
   const canCost = policy.quotations.canViewCost(auth);
@@ -98,6 +112,7 @@ function scopeQuotation(quotation, auth) {
       delete detail.AlternativeSalePricePremium;
       delete detail.AlternativeSalePriceElite;
     }
+    stripProductSalePrices(detail, auth);
     return detail;
   });
   if (!canSale) {
@@ -223,7 +238,7 @@ async function getProducts(req, res) {
         delete row.PurchasePrice;
         delete row.PurchasePriceElite;
       }
-      return row;
+      return stripProductSalePrices(row, req.auth);
     });
     return res.json({ success: true, data: scoped });
   } catch (error) {
@@ -249,7 +264,7 @@ async function getAlternatives(req, res) {
         delete row.PurchasePricePremium;
         delete row.PurchasePriceElite;
       }
-      return row;
+      return stripProductSalePrices(row, req.auth);
     });
     return res.json({ success: true, data: scoped });
   } catch (error) {
@@ -621,4 +636,6 @@ module.exports = {
   convertToInvoice,
   getPublic,
   publicRespond,
-};
+  // دوال نقية تُصدَّر للاختبارات فقط
+  _test: { stripProductSalePrices, scopeQuotation },
+};;

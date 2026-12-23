@@ -15,6 +15,11 @@ const canView = requirePolicy(payrollPolicy.canView, 'غير مصرح لك بع�
 const canViewOrSelfEmployee = requirePolicy(payrollPolicy.canViewOrSelfEmployee, 'غير مصرح لك بعرض المرتبات');
 const canViewOrLinked = requirePolicy(payrollPolicy.canViewOrLinked, 'غير مصرح لك بعرض المرتبات');
 const canMutate = requirePolicy(payrollPolicy.canMutate, 'غير مصرح لك بتنفيذ هذا الإجراء على المرتبات');
+// Module K — فصل بوابات الويب: معالجة/حفظ، اعتماد/رفض
+// (Admin+AccountManager فقط)، صرف (+المحاسب).
+const canProcess = requirePolicy(payrollPolicy.canProcess, 'غير مصرح لك بمعالجة المرتبات');
+const canApprove = requirePolicy(payrollPolicy.canApprove, 'اعتماد الرواتب للأدمن ومدير الحسابات فقط');
+const canPay = requirePolicy(payrollPolicy.canPay, 'صرف الرواتب للأدمن ومدير الحسابات والمحاسب فقط');
 
 // جلب مرتبات شهر معين
 // GET /api/payroll?month=2025-01
@@ -36,13 +41,27 @@ router.get('/employee/:employeeId', canViewOrSelfEmployee, payrollController.get
 // دورة الرواتب الشهرية (البند 34) — قبل /:id حتى لا تُلتقط كمعرّف
 // ══════════════════════════════════════════════════════════════
 
-// حساب جماعي بلا حفظ
+// فروع الرواتب (النشطة + «بدون فرع») — قبل /:id
+// GET /api/payroll/branches
+router.get('/branches', canView, payrollController.getBranches);
+
+// لوحة تقدم الشهر فرعًا فرعًا
+// GET /api/payroll/branch-board?month=YYYY-MM
+router.get('/branch-board', canView, payrollController.getBranchBoard);
+
+// التقرير الشهري للرواتب + تصديره Excel
+// GET /api/payroll/monthly-report?month=YYYY-MM&branchId=
+// GET /api/payroll/export?month=YYYY-MM&branchId=
+router.get('/monthly-report', canView, payrollController.getMonthlyReport);
+router.get('/export', canView, payrollController.exportExcel);
+
+// حساب جماعي بلا حفظ (الفرع إلزامي)
 // POST /api/payroll/calculate
 router.post('/calculate', canView, payrollController.calculate);
 
-// حفظ تشغيل رواتب للمراجعة (PendingReview)
+// حفظ تشغيل رواتب للمراجعة (PendingReview) لفرع واحد
 // POST /api/payroll/runs
-router.post('/runs', canMutate, payrollController.createRun);
+router.post('/runs', canProcess, payrollController.createRun);
 
 // قائمة تشغيلات الرواتب
 // GET /api/payroll/runs?month=YYYY-MM
@@ -55,15 +74,15 @@ router.get('/:id', canViewOrLinked, payrollController.getById);
 
 // اعتماد مرتب (حارس المراجع الأضيق داخل المحرك)
 // POST /api/payroll/:id/approve
-router.post('/:id/approve', canMutate, payrollController.approve);
+router.post('/:id/approve', canApprove, payrollController.approve);
 
 // رفض مرتب
 // POST /api/payroll/:id/reject
-router.post('/:id/reject', canMutate, payrollController.reject);
+router.post('/:id/reject', canApprove, payrollController.reject);
 
 // صرف مرتب من خزينة
 // POST /api/payroll/:id/pay
-router.post('/:id/pay', canMutate, payrollController.pay);
+router.post('/:id/pay', canPay, payrollController.pay);
 
 // إنشاء مرتب جديد
 // POST /api/payroll

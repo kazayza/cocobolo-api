@@ -1,0 +1,1837 @@
+// ============================================================
+// Module C — متحكم مراجعة الجوب أوردر وورقته وأمر التنفيذ
+// والعينة الواحدة. مرآة بلازور عند 301b3e9. البوابات على
+// الخادم دائمًا، ولا أسعار ولا تكاليف في أي رد، ولا مبالغ في
+// الإشعارات. فشل الإشعار لا يُفشل العملية أبدًا.
+// ============================================================
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const policy = require('../../shared/authorization.policy');
+const deliveryDates = require('../../shared/delivery-dates');
+const logic = require('./job-order.logic');
+const q = require('./job-order.queries');
+const { createNotification } = require('../notifications/notifications.queries');
+const penalties = require('../employee-penalties/employee-penalties.queries');
+
+const { sql } = q;
+
+function fail(res, status, message) {
+  return res.status(status).json({ success: false, message });
+}
+function ok(res, message, data = {}) {
+  return res.json({ success: true, message, ...data });
+}
+function actorName(auth) {
+  return String(auth?.username || '').trim() || 'System';
+}
+function intParam(value) {
+  const n = Number.parseInt(value, 10);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+// اليوم بتوقيت القاهرة (نطاق عمل الشركة) كتاريخ فقط UTC.
+function cairoToday() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const get = (type) => Number(parts.find((p) => p.type === type)?.value);
+  return new Date(Date.UTC(get('year'), get('month') - 1, get('day')));
+}
+
+function shownDate(auth, date, transactionDate) {
+  if (!date) return null;
+  const shown = deliveryDates.displayDate(
+    date, transactionDate, deliveryDates.canSeeRealDate(auth));
+  return logic.isoDate(shown);
+}
+
+async function sendNotices(notices, actor) {
+  for (const notice of notices || []) {
+    const recipients = [...new Map((notice.recipients || [])
+      .filter((name) => String(name || '').trim())
+      .map((name) => [String(name).toLowerCase(), name])).values()];
+    for (const recipientUser of recipients) {
+      if (String(recipientUser).toLowerCase() === String(actor).toLowerCase()) continue;
+      try {
+        await createNotification({
+          title: notice.title,
+          message: notice.message,
+          recipientUser,
+          relatedTable: notice.relatedTable || null,
+          relatedId: notice.relatedId ?? null,
+          formName: notice.formName || null,
+          createdBy: actor,
+        });
+      } catch (_) { /* الإشعار لا يُفشل العملية */ }
+    }
+  }
+}
+
+// بوابة العرض مع فحص مقعد المهندس الصفي عند الحاجة.
+async function canViewExecution(auth, pool) {
+  if (policy.jobOrder.canViewExecution(auth)) return true;
+  return q.isEngineerAccount(pool, auth);
+}
+async function canViewReview(auth, pool) {
+  if (policy.jobOrder.canViewReview(auth)) return true;
+  return q.isEngineerAccount(pool, auth);
+}
+
+// أسماء مبيعات محمية: منشئو مدير الحسابات لا يظهر اسمهم لغير
+// أصحاب الرؤية (SalesLabelsAsync: «غير ظاهر»).
+async function protectedCreators(pool, auth) {
+  if (policy.invoices.canSeeProtectedAccountManagerInvoices(auth)) return new Set();
+  const names = await q.roleUsernamesAll(pool, 'AccountManager');
+  return new Set(names.map((n) => n.toLowerCase()));
+}
+
+// ─── قائمة أوامر التنفيذ ─────────────────────────────────────
+async function listExecutionOrders(req, res) {
+  try {
+    const auth = req.auth;
+    const pool = await q.connectDB();
+    if (!(await canViewExecution(auth, pool))) {
+      return fail(res, 403, 'أوامر التنفيذ لأصحاب صلاحيتها وطاقم المصنع والإنتاج والمهندسين فقط.');
+    }
+    const canApprove = policy.jobOrder.canApproveExecution(auth);
+    const partyId = intParam(req.query.partyId);
+    const slice = ['all', 'running', 'partial', 'done', 'waiting']
+      .includes(req.query.slice) ? req.query.slice : 'all';
+    const search = String(req.query.search || '').trim().toLowerCase();
+
+    let onlyIds = null;
+    if (!canApprove) {
+      const visible = new Set();
+      if (await q.tableReady(pool, 'ExecutionOrders')) {
+        const orders = await pool.request().query(
+          'SELECT DISTINCT TransactionId AS id FROM ExecutionOrders');
+        for (const row of orders.recordset) visible.add(Number(row.id));
+      }
+      const delivered = await pool.request().query(`
+        SELECT TransactionID AS id FROM Transactions
+        WHERE TransactionType = 'Sale'
+          AND (InvoiceStatus IS NULL OR InvoiceStatus <> 'Cancelled')
+          AND IsDelivered = 1`);
+      for (const row of delivered.recordset) visible.add(Number(row.id));
+      if (await q.tableReady(pool, 'InvoiceDeliveries')) {
+        const events = await pool.request().query(`
+          SELECT DISTINCT ev.TransactionId AS id
+          FROM InvoiceDeliveries ev
+          INNER JOIN Transactions t ON t.TransactionID = ev.TransactionId
+          WHERE ISNULL(ev.IsVoided, 0) = 0 AND t.TransactionType = 'Sale'
+            AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')`);
+        for (const row of events.recordset) visible.add(Number(row.id));
+      }
+      onlyIds = [...visible];
+      if (onlyIds.length === 0) {
+        return ok(res, '', {
+          rows: [], counts: { all: 0, running: 0, partial: 0, done: 0, waiting: 0 },
+          permissions: { canApprove },
+        });
+      }
+    }
+
+    const heads = [];
+    const readHeads = async (chunk) => {
+      const request = pool.request();
+      let where = `t.TransactionType = 'Sale'
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')`;
+      if (partyId) {
+        request.input('partyId', sql.Int, partyId);
+        where += ' AND t.PartyID = @partyId';
+      }
+      if (chunk) where += ` AND t.TransactionID IN (${q.inParams(request, 'h', chunk)})`;
+      const result = await request.query(`
+        SELECT t.TransactionID AS invoiceId, t.ReferenceNumber AS referenceNumber,
+               t.TransactionDate AS transactionDate, t.DueDate AS dueDate,
+               t.PartyID AS partyId, t.CreatedBy AS createdBy, t.EmpId AS empId,
+               p.PartyName AS partyName, p.Phone AS partyPhone
+        FROM Transactions t
+        INNER JOIN Parties p ON p.PartyID = t.PartyID
+        WHERE ${where}
+        ORDER BY t.TransactionDate DESC, t.TransactionID DESC`);
+      heads.push(...result.recordset);
+    };
+    if (onlyIds == null) await readHeads(null);
+    else {
+      for (let i = 0; i < onlyIds.length; i += 500) {
+        await readHeads(onlyIds.slice(i, i + 500));
+      }
+      heads.sort((a, b) => new Date(b.transactionDate) - new Date(a.transactionDate));
+    }
+
+    const ids = heads.map((h) => Number(h.invoiceId));
+    const ordersByInvoice = new Map();
+    const countsByInvoice = new Map();
+    if (ids.length > 0 && (await q.tableReady(pool, 'ExecutionOrders'))) {
+      for (let i = 0; i < ids.length; i += 500) {
+        const request = pool.request();
+        const list = q.inParams(request, 'o', ids.slice(i, i + 500));
+        const result = await request.query(`
+          SELECT ExecutionOrderId AS executionOrderId,
+                 TransactionId AS invoiceId, Status AS status,
+                 CreatedAt AS createdAt, DueDate AS dueDate
+          FROM ExecutionOrders WHERE TransactionId IN (${list})
+          ORDER BY ExecutionOrderId DESC`);
+        for (const row of result.recordset) {
+          const key = Number(row.invoiceId);
+          if (!ordersByInvoice.has(key)) ordersByInvoice.set(key, row);
+        }
+      }
+    }
+    if (ids.length > 0) {
+      for (let i = 0; i < ids.length; i += 500) {
+        const request = pool.request();
+        const list = q.inParams(request, 'c', ids.slice(i, i + 500));
+        const result = await request.query(`
+          SELECT TransactionID AS invoiceId, COUNT(*) AS itemCount
+          FROM TransactionDetails WHERE TransactionID IN (${list})
+          GROUP BY TransactionID`);
+        for (const row of result.recordset) {
+          countsByInvoice.set(Number(row.invoiceId), Number(row.itemCount));
+        }
+      }
+    }
+    const marks = await q.deliveryMarks(pool, ids);
+    const hidden = await protectedCreators(pool, auth);
+    const peopleCache = new Map();
+    const peopleOf = async (head) => {
+      const key = `${head.partyId}|${head.createdBy || ''}|${head.empId ?? ''}`;
+      if (!peopleCache.has(key)) {
+        peopleCache.set(key, await q.peopleNames(
+          pool, head.partyId, head.createdBy, head.empId));
+      }
+      return peopleCache.get(key);
+    };
+
+    const todayMs = logic.dateOnlyMs(cairoToday());
+    const rows = [];
+    for (const head of heads) {
+      const invoiceId = Number(head.invoiceId);
+      const order = ordersByInvoice.get(invoiceId) || null;
+      const mark = marks.get(invoiceId) || null;
+      const finished = mark?.finished === true;
+      const partial = Boolean(mark?.started) && !finished;
+      const people = await peopleOf(head);
+      const salesName = head.createdBy
+        && hidden.has(String(head.createdBy).toLowerCase())
+        ? 'غير ظاهر' : people.salesName;
+      const deliveryShown = shownDate(auth, head.dueDate, head.transactionDate);
+      const row = {
+        invoiceId,
+        partyId: head.partyId,
+        partyName: head.partyName,
+        partyPhone: head.partyPhone || null,
+        invoiceNumber: String(head.referenceNumber || '').trim() || String(invoiceId),
+        itemCount: countsByInvoice.get(invoiceId) || 0,
+        designName: people.designName,
+        executionName: people.executionName,
+        salesName,
+        invoiceDate: logic.isoDate(head.transactionDate),
+        deliveryDate: deliveryShown,
+        approved: Boolean(order),
+        executionOrderId: order?.executionOrderId ?? null,
+        orderStatus: order?.status ?? null,
+        approvedAt: order ? logic.isoDate(order.createdAt) : null,
+        orderDueDate: order ? shownDate(auth, order.dueDate, head.transactionDate) : null,
+        finished,
+        partial,
+        finishedOn: finished ? mark.finishedOn : null,
+        stateText: logic.rowStateText({ finished, partial, approved: Boolean(order) }),
+        late: !finished && deliveryShown != null
+          && logic.dateOnlyMs(deliveryShown) < todayMs,
+      };
+      rows.push(row);
+    }
+    const visibleRows = canApprove ? rows
+      : rows.filter((r) => r.approved || r.finished || r.partial);
+    const counts = {
+      all: visibleRows.length,
+      running: visibleRows.filter((r) => logic.inSlice(r, 'running')).length,
+      partial: visibleRows.filter((r) => logic.inSlice(r, 'partial')).length,
+      done: visibleRows.filter((r) => logic.inSlice(r, 'done')).length,
+      waiting: visibleRows.filter((r) => logic.inSlice(r, 'waiting')).length,
+    };
+    const filtered = visibleRows.filter((row) => {
+      if (!logic.inSlice(row, slice)) return false;
+      if (!search) return true;
+      const haystack = [row.invoiceNumber, row.partyName, row.partyPhone,
+        row.designName, row.executionName, row.salesName]
+        .filter(Boolean).join(' ').toLowerCase();
+      return haystack.includes(search);
+    });
+    return ok(res, '', { rows: filtered, counts, permissions: { canApprove } });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل أوامر التنفيذ.');
+  }
+}
+
+// ─── العينة الموحدة (لقطة الأمر + دفعة القشرة والدهان) ──────
+async function sampleView(pool, auth, orderId) {
+  const snapshot = await q.sampleSnapshot(pool, orderId);
+  const batch = await q.sampleBatch(pool, orderId);
+  const isResponsible = auth?.employeeId != null
+    && snapshot.responsibleEmployeeId != null
+    && Number(auth.employeeId) === Number(snapshot.responsibleEmployeeId);
+  const canDeliver = snapshot.required && !snapshot.deliveredAt
+    && (isResponsible || policy.jobOrder.canDeliverSampleByRole(auth));
+  const canPlan = policy.jobOrder.canPlanSample(auth);
+  return {
+    ready: snapshot.ready,
+    required: snapshot.required,
+    stateText: logic.sampleStateText(snapshot),
+    note: snapshot.note,
+    imagePath: snapshot.imagePath,
+    dueAt: snapshot.dueAt,
+    deliveredAt: snapshot.deliveredAt,
+    responsibleEmployeeId: snapshot.responsibleEmployeeId,
+    responsibleName: snapshot.responsibleName,
+    batch: batch ? {
+      ...batch,
+      statusText: logic.sampleBatchStatusText(batch, cairoToday()),
+      expired: logic.sampleBatchExpired(batch, cairoToday()),
+      locked: logic.sampleBatchLocked(batch),
+    } : null,
+    batchStatusText: logic.sampleBatchStatusText(batch, cairoToday()),
+    permissions: {
+      canDeliver,
+      canSend: canPlan && !logic.sampleBatchLocked(batch),
+      canDecide: canPlan && batch?.status === 'Pending',
+      canRelease: canPlan && logic.sampleBatchExpired(batch, cairoToday()),
+    },
+  };
+}
+
+// ─── تفاصيل أمر تنفيذ فاتورة ─────────────────────────────────
+async function getExecutionOrder(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    if (!invoiceId) return fail(res, 400, 'اختر الفاتورة أولًا.');
+    const pool = await q.connectDB();
+    if (!(await canViewExecution(auth, pool))) {
+      return fail(res, 403, 'أمر التنفيذ لأصحاب صلاحيته وطاقم المصنع والإنتاج والمهندسين فقط.');
+    }
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    const order = await q.executionOrderOfInvoice(pool, invoiceId);
+    const marks = await q.deliveryMarks(pool, [invoiceId]);
+    const mark = marks.get(invoiceId) || null;
+    const finished = mark?.finished === true;
+    const partial = Boolean(mark?.started) && !finished;
+    const changePending = order?.status === 'ChangeRequested';
+    const people = await q.peopleNames(pool, invoice.partyId, invoice.createdBy, invoice.empId);
+    const hidden = await protectedCreators(pool, auth);
+    const salesName = invoice.createdBy
+      && hidden.has(String(invoice.createdBy).toLowerCase())
+      ? 'غير ظاهر' : people.salesName;
+    const details = await q.invoiceDetails(pool, invoiceId);
+    const delivered = await q.deliveredQtyByDetail(pool, invoiceId);
+    const frozenLines = order ? await q.executionLines(pool, order.executionOrderId) : [];
+    const hero = await q.heroImages(pool, details.map((d) => d.productId));
+    const longestPeriod = details.reduce((max, d) => Math.max(
+      max, Number(d.alternativePeriod ?? d.productPeriod) || 0), 0);
+    const canApprove = policy.jobOrder.canApproveExecution(auth);
+    const isDesignSeat = auth?.employeeId != null
+      && people.seats.designEmployeeId != null
+      && Number(auth.employeeId) === Number(people.seats.designEmployeeId);
+    const sample = order
+      ? await sampleView(pool, auth, order.executionOrderId)
+      : null;
+    const lines = details.map((detail, index) => {
+      const frozen = frozenLines[index] || null;
+      const doneQty = delivered ? Number(delivered[detail.detailId] || 0) : 0;
+      const lineFinished = doneQty + logic.QTY_EPSILON >= Number(detail.quantity);
+      const effective = deliveryDates.effectiveLineDate(
+        detail.deliveryDate, detail.deliveryDateIsCustom, invoice.dueDate);
+      return {
+        detailId: detail.detailId,
+        productId: detail.productId,
+        productName: frozen?.productName || detail.productName,
+        alternativeId: frozen?.alternativeId ?? detail.alternativeId ?? null,
+        alternativeName: frozen?.alternativeName || detail.alternativeName || null,
+        quantity: Number(detail.quantity),
+        periodDays: frozen?.periodDays ?? (detail.alternativePeriod ?? detail.productPeriod ?? null),
+        specSnapshot: frozen?.specSnapshot || null,
+        componentSnapshot: frozen?.componentSnapshot || null,
+        heroImageId: hero.get(Number(detail.productId)) ?? null,
+        deliveryDate: shownDate(auth, effective, invoice.transactionDate),
+        deliveryDateIsCustom: Boolean(detail.deliveryDateIsCustom),
+        frozenText: lineFinished ? 'مثبتة بالتسليم'
+          : order ? 'مثبتة عند الاعتماد' : null,
+      };
+    });
+    let engineerOptions = [];
+    if (isDesignSeat && people.seats.executionEmployeeId == null) {
+      engineerOptions = await executionEngineerOptions(pool);
+    }
+    return ok(res, '', {
+      invoice: {
+        invoiceId,
+        partyId: invoice.partyId,
+        partyName: invoice.partyName,
+        partyPhone: invoice.partyPhone || null,
+        invoiceNumber: String(invoice.referenceNumber || '').trim() || String(invoiceId),
+        invoiceDate: logic.isoDate(invoice.transactionDate),
+        deliveryDate: shownDate(auth, invoice.dueDate, invoice.transactionDate),
+        itemCount: details.length,
+        longestPeriod,
+      },
+      people: {
+        designName: people.designName,
+        executionName: people.executionName,
+        salesName,
+        designEmployeeId: people.seats.designEmployeeId,
+        executionEmployeeId: people.seats.executionEmployeeId,
+      },
+      order: order ? {
+        executionOrderId: order.executionOrderId,
+        status: order.status,
+        createdBy: order.createdBy,
+        createdAt: logic.isoDateTime(order.createdAt),
+        periodDays: order.periodDays,
+        dueDate: shownDate(auth, order.dueDate, invoice.transactionDate),
+        changeNote: order.changeNote || null,
+        changeRequestedBy: order.changeRequestedBy || null,
+        changeRequestedAt: logic.isoDateTime(order.changeRequestedAt),
+      } : null,
+      stateText: logic.orderStateText({
+        finished, hasOrder: Boolean(order), changePending,
+      }),
+      finished,
+      partial,
+      finishedOn: finished ? mark.finishedOn : null,
+      changePending,
+      sample,
+      lines,
+      engineerOptions,
+      permissions: {
+        canApprove: canApprove && !finished && (!order || changePending),
+        canRequestChange: policy.roles.admin(auth) && Boolean(order)
+          && !finished && !changePending,
+        canAssignExecution: isDesignSeat
+          && people.seats.executionEmployeeId == null,
+        isDesignSeat,
+        canOpenInvoice: !policy.roles.factory(auth)
+          && !policy.roles.factoryManager(auth)
+          && !policy.roles.productionManager(auth)
+          && !policy.roles.productionOfficer(auth)
+          && (policy.roles.admin(auth)
+            || policy.hasClaim(auth, 'frm_PartiesInvoices:View')),
+      },
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل أمر التنفيذ.');
+  }
+}
+
+async function executionEngineerOptions(pool) {
+  const result = await pool.request().query(`
+    SELECT u.employeeID AS employeeId, u.Role AS role, e.FullName AS name
+    FROM Users u
+    INNER JOIN Employees e ON e.EmployeeID = u.employeeID
+    WHERE (u.IsActive IS NULL OR u.IsActive = 1)
+      AND u.employeeID IS NOT NULL AND u.Role IS NOT NULL`);
+  const seen = new Map();
+  for (const row of result.recordset) {
+    if (String(row.role).replace(/\s+/g, '').toLowerCase() !== 'executionengineer') continue;
+    if (!seen.has(Number(row.employeeId))) {
+      seen.set(Number(row.employeeId), { employeeId: row.employeeId, name: row.name || '' });
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+}
+
+// إسناد مهندس التنفيذ (AssignExecutionSeatAsync) — لصاحب مقعد
+// التصميم من صفحة أمر التنفيذ كما في بلازور.
+async function assignExecutionSeat(pool, partyId, employeeId, actor) {
+  if (!(partyId > 0) || !(employeeId > 0)) {
+    return { ok: false, status: 400, message: 'اختر مهندس التنفيذ.' };
+  }
+  if (!(await q.tableReady(pool, 'JobOrderEngineers'))) {
+    return { ok: false, status: 409, message: 'شغّل سكربت مهندسي الجوب أوردر مرة واحدة.' };
+  }
+  const holder = await pool.request()
+    .input('employeeId', sql.Int, employeeId)
+    .query(`SELECT TOP 1 Role FROM Users
+            WHERE employeeID = @employeeId AND (IsActive IS NULL OR IsActive = 1)`);
+  const role = holder.recordset[0]?.Role;
+  if (!role || String(role).replace(/\s+/g, '').toLowerCase() !== 'executionengineer') {
+    return {
+      ok: false, status: 400,
+      message: 'المهندس المختار ليس له دور ExecutionEngineer أو غير مربوط بموظف.',
+    };
+  }
+  const seats = await q.engineerSeats(pool, partyId);
+  if (seats.designEmployeeId != null
+    && Number(seats.designEmployeeId) === Number(employeeId)) {
+    return {
+      ok: false, status: 400,
+      message: 'مهندس التصميم ومهندس التنفيذ لا يكونان نفس الشخص.',
+    };
+  }
+  await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`IF NOT EXISTS (SELECT 1 FROM dbo.JobOrderEngineers WHERE PartyId = @partyId)
+              INSERT INTO dbo.JobOrderEngineers (PartyId) VALUES (@partyId)`);
+  await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .input('employeeId', sql.Int, employeeId)
+    .input('by', sql.NVarChar(100), actor)
+    .query(`UPDATE dbo.JobOrderEngineers
+            SET ExecutionEmployeeId = @employeeId,
+                ExecutionAssignedAt = GETDATE(), ExecutionAssignedBy = @by
+            WHERE PartyId = @partyId`);
+  return { ok: true, message: 'تم إسناد مهندس التنفيذ.' };
+}
+
+async function assignExecution(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    const employeeId = intParam(req.body?.employeeId);
+    if (!invoiceId) return fail(res, 400, 'اختر الفاتورة أولًا.');
+    const pool = await q.connectDB();
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    const seats = await q.engineerSeats(pool, invoice.partyId);
+    const isDesignSeat = auth?.employeeId != null
+      && seats.designEmployeeId != null
+      && Number(auth.employeeId) === Number(seats.designEmployeeId);
+    if (!isDesignSeat) {
+      return fail(res, 403, 'إسناد مهندس التنفيذ لمهندس التصميم صاحب المقعد.');
+    }
+    const result = await assignExecutionSeat(
+      pool, invoice.partyId, employeeId, actorName(auth));
+    if (!result.ok) return fail(res, result.status, result.message);
+    return ok(res, result.message, {});
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر إسناد مهندس التنفيذ.');
+  }
+}
+
+// حفظ صورة مرفوعة تحت uploads كما في بلازور، وإرجاع مسارها.
+function saveUpload(folderParts, kind, file) {
+  const ext = logic.imageExtension(file.originalname);
+  const folder = path.join(process.cwd(), 'uploads', ...folderParts.map(String));
+  fs.mkdirSync(folder, { recursive: true });
+  const stored = `${kind ? `${kind}-` : ''}${crypto.randomUUID().replace(/-/g, '')}${ext}`;
+  fs.writeFileSync(path.join(folder, stored), file.buffer);
+  return `/uploads/${folderParts.join('/')}/${stored}`;
+}
+
+function validateUpload(file, label) {
+  const error = logic.sampleFileError(file, label);
+  if (error) return error;
+  if (!logic.contentMatchesType(file.buffer, logic.imageExtension(file.originalname))) {
+    return `${label} تكون JPG أو PNG أو WEBP.`;
+  }
+  return null;
+}
+
+// ─── اعتماد أمر التنفيذ / إعادة الاعتماد ────────────────────
+async function approveExecution(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    if (!invoiceId) return fail(res, 400, 'اختر الفاتورة أولًا.');
+    if (!policy.jobOrder.canApproveExecution(auth)) {
+      return fail(res, 403, 'اعتماد أمر التنفيذ للمبيعات بمستوياتها أو الأدمن.');
+    }
+    const pool = await q.connectDB();
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    const existing = await q.executionOrderOfInvoice(pool, invoiceId);
+    const changePending = existing?.status === 'ChangeRequested';
+    if (existing && !changePending) {
+      return fail(res, 409, 'أمر التنفيذ معتمد أصلًا. إعادة الاعتماد بعد طلب تعديل الأدمن فقط.');
+    }
+    const marks = await q.deliveryMarks(pool, [invoiceId]);
+    if (marks.get(invoiceId)?.finished) {
+      return fail(res, 409, 'الفاتورة تم تسليمها. أمر التنفيذ منتهٍ ولا يُعتمد من جديد.');
+    }
+    const details = await q.invoiceDetails(pool, invoiceId);
+    if (details.length === 0) {
+      return fail(res, 400, 'لا يمكن الاعتماد. الفاتورة لا تحتوي على منتجات.');
+    }
+    const seats = await q.engineerSeats(pool, invoice.partyId);
+    const isDesignSeat = auth?.employeeId != null
+      && seats.designEmployeeId != null
+      && Number(auth.employeeId) === Number(seats.designEmployeeId);
+    const selectedExec = intParam(req.body?.executionEmployeeId);
+    if (isDesignSeat && !selectedExec) {
+      return fail(res, 400, 'اختر مهندس التنفيذ. الإسناد إلزامي مع اعتمادك.');
+    }
+
+    // تجميد العينة عند الاعتماد الأول (PrepareChoiceAsync).
+    const sampleRequired = !changePending
+      && (req.body?.sampleRequired === true
+        || req.body?.sampleRequired === 'true'
+        || req.body?.sampleRequired === '1');
+    let freeze = null;
+    if (!changePending) {
+      if (!sampleRequired) {
+        freeze = { required: false, note: null, imagePath: null, responsibleEmployeeId: null };
+      } else {
+        const note = String(req.body?.sampleNote || '').trim();
+        if (!note) return fail(res, 400, 'اكتب وصف العينة المطلوبة.');
+        const file = req.file || null;
+        const fileError = validateUpload(file, 'صورة العينة');
+        if (fileError) return fail(res, 400, fileError);
+        if (!(await q.columnReady(pool, 'ExecutionOrders', 'SampleImagePath'))) {
+          return fail(res, 409, 'شغّل سكربت صورة العينة مرة واحدة.');
+        }
+        const responsible = seats.executionEmployeeId ?? selectedExec;
+        if (!responsible) {
+          return fail(res, 400, 'العينة مطلوبة. عيّن مهندس التنفيذ قبل اعتماد أمر التنفيذ.');
+        }
+        let imagePath;
+        try {
+          imagePath = saveUpload(['execution-samples', invoiceId], '', file);
+        } catch (_) {
+          return fail(res, 500, 'تعذر حفظ صورة العينة.');
+        }
+        freeze = {
+          required: true,
+          note: note.slice(0, 500),
+          imagePath,
+          responsibleEmployeeId: responsible,
+        };
+      }
+    }
+
+    const questions = await q.standardQuestions(pool);
+    const components = await q.componentsOfProducts(
+      pool, details.map((d) => d.productId));
+    const componentsByProduct = new Map();
+    for (const component of components) {
+      const key = Number(component.productId);
+      const list = componentsByProduct.get(key) || [];
+      list.push(component);
+      componentsByProduct.set(key, list);
+    }
+    const productAnswers = await q.specAnswers(
+      pool, 'Product', details.map((d) => d.productId));
+    const alternativeAnswers = await q.specAnswers(
+      pool, 'Alternative', details.map((d) => d.alternativeId));
+    const lines = details.map((detail) => {
+      const ownerAnswers = detail.alternativeId
+        ? alternativeAnswers.get(Number(detail.alternativeId))
+        : productAnswers.get(Number(detail.productId));
+      const parts = componentsByProduct.get(Number(detail.productId)) || [];
+      return {
+        productId: detail.productId,
+        productName: detail.productName || `منتج ${detail.productId}`,
+        alternativeId: detail.alternativeId ?? null,
+        alternativeName: detail.alternativeName || null,
+        quantity: Number(detail.quantity),
+        periodDays: detail.alternativePeriod ?? detail.productPeriod ?? null,
+        specSnapshot: logic.specSnapshotText(questions, ownerAnswers || []),
+        componentSnapshot: parts.length === 0 ? null
+          : parts.map((p) => `${p.componentName} × ${logic.formatQty(p.quantity)}`).join('، '),
+      };
+    });
+    const approvalDate = cairoToday();
+    const { days, due } = logic.approvalDueDate(approvalDate, lines);
+    const delivered = await q.deliveredQtyByDetail(pool, invoiceId);
+    const shift = logic.shiftCustomBatches({
+      details, deliveredByDetail: delivered, oldDue: invoice.dueDate, newDue: due,
+    });
+    const actor = actorName(auth);
+    const changeRequester = existing?.changeRequestedBy || null;
+
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+    let orderId = existing?.executionOrderId ?? null;
+    try {
+      if (changePending) {
+        await transaction.request()
+          .input('orderId', sql.Int, orderId)
+          .query('DELETE FROM ExecutionOrderLines WHERE ExecutionOrderId = @orderId');
+        await transaction.request()
+          .input('orderId', sql.Int, orderId)
+          .input('days', sql.Int, days)
+          .input('due', sql.Date, due)
+          .query(`UPDATE ExecutionOrders
+                  SET Status = 'Approved', PeriodDays = @days, DueDate = @due,
+                      ChangeNote = NULL, ChangeRequestedBy = NULL,
+                      ChangeRequestedAt = NULL
+                  WHERE ExecutionOrderId = @orderId`);
+      } else {
+        const inserted = await transaction.request()
+          .input('invoiceId', sql.Int, invoiceId)
+          .input('actor', sql.NVarChar(100), actor)
+          .input('days', sql.Int, days)
+          .input('due', sql.Date, due)
+          .query(`INSERT INTO ExecutionOrders
+                    (TransactionId, Status, CreatedBy, CreatedAt, PeriodDays, DueDate)
+                  OUTPUT INSERTED.ExecutionOrderId AS orderId
+                  VALUES (@invoiceId, 'Approved', @actor, GETDATE(), @days, @due)`);
+        orderId = inserted.recordset[0].orderId;
+      }
+      for (const line of lines) {
+        await transaction.request()
+          .input('orderId', sql.Int, orderId)
+          .input('productId', sql.Int, line.productId)
+          .input('productName', sql.NVarChar(300), line.productName)
+          .input('alternativeId', sql.Int, line.alternativeId)
+          .input('alternativeName', sql.NVarChar(300), line.alternativeName)
+          .input('quantity', sql.Decimal(18, 3), line.quantity)
+          .input('periodDays', sql.Int, line.periodDays)
+          .input('specSnapshot', sql.NVarChar(sql.MAX), line.specSnapshot)
+          .input('componentSnapshot', sql.NVarChar(sql.MAX), line.componentSnapshot)
+          .query(`INSERT INTO ExecutionOrderLines
+                    (ExecutionOrderId, ProductId, ProductName, AlternativeId,
+                     AlternativeName, Quantity, PeriodDays, SpecSnapshot,
+                     ComponentSnapshot)
+                  VALUES (@orderId, @productId, @productName, @alternativeId,
+                          @alternativeName, @quantity, @periodDays,
+                          @specSnapshot, @componentSnapshot)`);
+      }
+      for (const item of shift.shifts) {
+        await transaction.request()
+          .input('detailId', sql.Int, item.detailId)
+          .input('after', sql.Date, new Date(`${item.after}T00:00:00Z`))
+          .query(`UPDATE TransactionDetails SET DeliveryDate = @after
+                  WHERE DetailID = @detailId`);
+      }
+      await transaction.request()
+        .input('invoiceId', sql.Int, invoiceId)
+        .input('due', sql.Date, due)
+        .input('actor', sql.NVarChar(100), actor)
+        .query(`UPDATE Transactions
+                SET DueDate = @due, EditBy = @actor, EditAt = GETDATE()
+                WHERE TransactionID = @invoiceId`);
+      if (freeze && (await q.columnReady(pool, 'ExecutionOrders', 'SampleRequired'))) {
+        const hasImage = await q.columnReady(pool, 'ExecutionOrders', 'SampleImagePath');
+        await transaction.request()
+          .input('orderId', sql.Int, orderId)
+          .input('required', sql.Bit, freeze.required)
+          .input('note', sql.NVarChar(500), freeze.note)
+          .input('responsible', sql.Int, freeze.responsibleEmployeeId)
+          .input('image', sql.NVarChar(500), freeze.imagePath)
+          .query(`UPDATE ExecutionOrders
+                  SET SampleRequired = @required, SampleNote = @note,
+                      SampleDueAt = CASE WHEN @required = 1
+                        THEN DATEADD(DAY, ${logic.SAMPLE_DUE_DAYS}, GETDATE())
+                        ELSE NULL END,
+                      SampleResponsibleEmployeeId = @responsible
+                      ${hasImage ? ', SampleImagePath = @image' : ''}
+                  WHERE ExecutionOrderId = @orderId`);
+      }
+      await transaction.request()
+        .input('invoiceId', sql.Int, invoiceId)
+        .input('actor', sql.NVarChar(100), actor)
+        .input('oldData', sql.NVarChar(sql.MAX), JSON.stringify({
+          DueDate: logic.isoDate(invoice.dueDate), Reason: 'قبل اعتماد أمر التنفيذ',
+        }))
+        .input('newData', sql.NVarChar(sql.MAX), JSON.stringify({
+          DueDate: logic.isoDate(due),
+          Reason: `اعتماد أمر التنفيذ. تاريخ الاعتماد زائد ${days} يوم.`,
+          Lines: shift.shifts,
+        }))
+        .query(`INSERT INTO [dbo].[Audit_Log]
+                  (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
+                   ActionDate, LoginName, AppName, AccessUserName)
+                VALUES (N'Transactions', N'ExecutionApprovalDate',
+                        CAST(@invoiceId AS NVARCHAR(200)), @oldData, @newData,
+                        GETDATE(), @actor, N'COCOBOLO Flutter', @actor)`);
+      await transaction.commit();
+    } catch (err) {
+      try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
+      return fail(res, 500,
+        'تعذر حفظ الاعتماد. يرجى تشغيل سكربت ExecutionOrder.sql مرة واحدة ثم إعادة المحاولة.');
+    }
+
+    const invoiceNumber = String(invoice.referenceNumber || '').trim()
+      || `#${invoiceId}`;
+    const sampleNow = changePending
+      ? (await q.sampleSnapshot(pool, orderId)).required : sampleRequired;
+    const [factoryManagers, productionManagers, execution, invite] = await Promise.all([
+      q.roleUsernamesAll(pool, 'FactoryManager'),
+      q.roleUsernamesAll(pool, 'ProductionManager'),
+      q.executionRecipients(pool, invoice.partyId),
+      q.executionInviteRecipients(pool, invoice.partyId),
+    ]);
+    await sendNotices(logic.approvedNotices({
+      partyId: invoice.partyId,
+      invoiceId,
+      executionOrderId: orderId,
+      partyName: invoice.partyName,
+      invoiceNumber,
+      dueDateText: logic.slashDate(due),
+      sampleRequired: sampleNow,
+      managerRecipients: [...factoryManagers, ...productionManagers],
+      executionRecipients: execution,
+      inviteRecipients: invite,
+    }), actor);
+
+    let assignWarning = null;
+    if (isDesignSeat && selectedExec) {
+      const assign = await assignExecutionSeat(
+        pool, invoice.partyId, selectedExec, actor);
+      if (!assign.ok) assignWarning = assign.message;
+    } else if (!isDesignSeat && seats.executionEmployeeId == null) {
+      const designHolder = seats.designEmployeeId != null
+        ? await q.usernameForEmployee(pool, seats.designEmployeeId) : null;
+      if (designHolder) {
+        await sendNotices([{
+          title: 'إسناد مهندس التنفيذ',
+          message: `${invoiceNumber}: اعتُمد أمر التنفيذ للعميل ${invoice.partyName} ولم يُسنَّد مهندس تنفيذ بعد. عيّن مهندس التنفيذ من صفحة أمر التنفيذ.`,
+          formName: `sales/invoices/${invoiceId}/execution`,
+          relatedTable: 'Transactions',
+          relatedId: invoiceId,
+          recipients: [designHolder],
+        }], actor);
+      }
+    }
+    if (changePending && changeRequester) {
+      await sendNotices([{
+        title: 'إعادة اعتماد أمر التنفيذ',
+        message: `تمت معالجة طلب التعديل وإعادة اعتماد أمر التنفيذ للعميل ${invoice.partyName} (فاتورة ${invoiceNumber}). تاريخ التسليم ${logic.slashDate(due)}.`,
+        formName: `sales/invoices/${invoiceId}/execution`,
+        relatedTable: 'Transactions',
+        relatedId: invoiceId,
+        recipients: [changeRequester],
+      }], actor);
+    }
+    const message = changePending
+      ? `تمت معالجة طلب التعديل وإعادة الاعتماد. تاريخ التسليم ${logic.slashDate(due)} على الأمر والفاتورة.${shift.note}`
+      : `تم الاعتماد. تاريخ التسليم ${logic.slashDate(due)} على الأمر والفاتورة.${shift.note}`;
+    return ok(res, assignWarning ? `${message} ${assignWarning}` : message, {
+      executionOrderId: orderId,
+      dueDate: logic.isoDate(due),
+      periodDays: days,
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر اعتماد أمر التنفيذ.');
+  }
+}
+
+// طلب تعديل الأدمن على أمر معتمد.
+async function requestChange(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    if (!invoiceId) return fail(res, 400, 'اختر الفاتورة أولًا.');
+    if (!policy.roles.admin(auth)) {
+      return fail(res, 403, 'طلب تعديل أمر التنفيذ للأدمن فقط.');
+    }
+    const note = String(req.body?.note || '').trim();
+    if (!note) return fail(res, 400, 'اكتب سبب طلب التعديل.');
+    const pool = await q.connectDB();
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    const order = await q.executionOrderOfInvoice(pool, invoiceId);
+    if (!order) return fail(res, 409, 'لا يوجد أمر تنفيذ معتمد لطلب تعديله.');
+    if (order.status === 'ChangeRequested') {
+      return fail(res, 409, 'طلب التعديل مسجل أصلًا وينتظر إعادة الاعتماد.');
+    }
+    const marks = await q.deliveryMarks(pool, [invoiceId]);
+    if (marks.get(invoiceId)?.finished) {
+      return fail(res, 409, 'الفاتورة تم تسليمها. لا يجوز طلب تعديل أمر التنفيذ.');
+    }
+    await pool.request()
+      .input('orderId', sql.Int, order.executionOrderId)
+      .input('note', sql.NVarChar(1000), note.slice(0, 1000))
+      .input('actor', sql.NVarChar(100), actorName(auth))
+      .query(`UPDATE ExecutionOrders
+              SET Status = 'ChangeRequested', ChangeNote = @note,
+                  ChangeRequestedBy = @actor, ChangeRequestedAt = GETDATE()
+              WHERE ExecutionOrderId = @orderId AND Status <> 'ChangeRequested'`);
+    return ok(res, 'سُجّل طلب التعديل. عدّل الفاتورة والمواصفات ثم أعد الاعتماد.', {});
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل طلب التعديل.');
+  }
+}
+
+// ─── مراجعة الجوب أوردر لكل فاتورة ───────────────────────────
+async function reviewTablesReady(pool) {
+  return (await q.tableReady(pool, 'JobOrderReviewStates'))
+    && (await q.tableReady(pool, 'JobOrderReviews'))
+    && (await q.columnReady(pool, 'JobOrderReviewStates', 'TransactionId'))
+    && (await q.columnReady(pool, 'JobOrderReviews', 'TransactionId'));
+}
+
+// EnsureStateAsync: تبنّي آمن للصفوف القديمة عند فاتورة واحدة.
+async function ensureReviewState(pool, partyId, invoiceId) {
+  const scoped = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM dbo.JobOrderReviewStates
+              WHERE PartyId = @partyId AND TransactionId = @invoiceId)
+            THEN 1 ELSE 0 END AS ok`);
+  if (scoped.recordset[0]?.ok === 1) return true;
+  const legacy = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM dbo.JobOrderReviewStates
+              WHERE PartyId = @partyId AND TransactionId IS NULL)
+            THEN 1 ELSE 0 END AS ok`);
+  if (legacy.recordset[0]?.ok === 1) {
+    const count = await pool.request()
+      .input('partyId', sql.Int, partyId)
+      .query(`SELECT COUNT(*) AS n FROM Transactions t
+              WHERE t.PartyID = @partyId AND t.TransactionType = 'Sale'
+                AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+                AND EXISTS (SELECT 1 FROM TransactionDetails d
+                            WHERE d.TransactionID = t.TransactionID)`);
+    if (Number(count.recordset[0]?.n) === 1) {
+      await pool.request()
+        .input('partyId', sql.Int, partyId)
+        .input('invoiceId', sql.Int, invoiceId)
+        .query(`UPDATE dbo.JobOrderReviewStates SET TransactionId = @invoiceId
+                WHERE PartyId = @partyId AND TransactionId IS NULL`);
+      await pool.request()
+        .input('partyId', sql.Int, partyId)
+        .input('invoiceId', sql.Int, invoiceId)
+        .query(`UPDATE dbo.JobOrderReviews SET TransactionId = @invoiceId
+                WHERE PartyId = @partyId AND TransactionId IS NULL`);
+      return true;
+    }
+  }
+  try {
+    await pool.request()
+      .input('partyId', sql.Int, partyId)
+      .input('invoiceId', sql.Int, invoiceId)
+      .query(`IF NOT EXISTS (
+                SELECT 1 FROM dbo.JobOrderReviewStates
+                WHERE PartyId = @partyId AND TransactionId = @invoiceId)
+                INSERT INTO dbo.JobOrderReviewStates (PartyId, TransactionId)
+                VALUES (@partyId, @invoiceId)`);
+    return true;
+  } catch (err) {
+    if (err.number === 2601 || err.number === 2627) {
+      const now = await pool.request()
+        .input('partyId', sql.Int, partyId)
+        .input('invoiceId', sql.Int, invoiceId)
+        .query(`SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM dbo.JobOrderReviewStates
+                  WHERE PartyId = @partyId AND TransactionId = @invoiceId)
+                THEN 1 ELSE 0 END AS ok`);
+      return now.recordset[0]?.ok === 1;
+    }
+    throw err;
+  }
+}
+
+async function readReviewState(pool, partyId, invoiceId) {
+  const result = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`SELECT RoundNo, Phase, FactoryCloseKind, ProductionCloseKind,
+                   FollowUpSentAt
+            FROM dbo.JobOrderReviewStates
+            WHERE PartyId = @partyId AND TransactionId = @invoiceId`);
+  const row = result.recordset[0];
+  if (!row) {
+    return {
+      roundNo: 1, phase: logic.PHASE.Reviewing,
+      factoryCloseKind: null, productionCloseKind: null, followUpSentAt: null,
+    };
+  }
+  return {
+    roundNo: row.RoundNo,
+    phase: row.Phase,
+    factoryCloseKind: row.FactoryCloseKind || null,
+    productionCloseKind: row.ProductionCloseKind || null,
+    followUpSentAt: row.FollowUpSentAt || null,
+  };
+}
+
+async function readReviewEntries(pool, partyId, invoiceId) {
+  const result = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`SELECT TOP 20 ReviewId, RoundNo, Kind, Body, TargetSeat,
+                   AffectsCost, CreatedBy, CreatedAt
+            FROM dbo.JobOrderReviews
+            WHERE PartyId = @partyId AND TransactionId = @invoiceId
+            ORDER BY ReviewId DESC`);
+  return result.recordset.reverse().map((row) => ({
+    reviewId: row.ReviewId,
+    roundNo: row.RoundNo,
+    kind: row.Kind,
+    kindText: logic.kindText(row.Kind, row.TargetSeat),
+    body: row.Body,
+    targetSeat: row.TargetSeat || null,
+    affectsCost: row.AffectsCost === true || row.AffectsCost === 1,
+    createdBy: row.CreatedBy,
+    createdAt: logic.isoDateTime(row.CreatedAt),
+  }));
+}
+
+// ApprovedOrderAtAsync: الاعتماد = التسليم − المدة، وإلا الإنشاء.
+async function approvedOrderAt(pool, invoiceId) {
+  if (!(await q.tableReady(pool, 'ExecutionOrders'))) return null;
+  const result = await pool.request()
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`SELECT TOP 1 CreatedAt, DueDate, PeriodDays
+            FROM ExecutionOrders
+            WHERE TransactionId = @invoiceId AND Status = 'Approved'
+            ORDER BY CreatedAt DESC`);
+  const row = result.recordset[0];
+  if (!row) return null;
+  if (Number(row.PeriodDays) > 0 && row.DueDate) {
+    return new Date(logic.dateOnlyMs(row.DueDate)
+      - Number(row.PeriodDays) * 86400000);
+  }
+  return row.CreatedAt ? new Date(row.CreatedAt) : null;
+}
+
+async function partyInvoices(pool, partyId) {
+  const result = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT t.TransactionID AS invoiceId,
+                   t.ReferenceNumber AS referenceNumber,
+                   t.TransactionDate AS transactionDate,
+                   (SELECT COUNT(*) FROM TransactionDetails d
+                    WHERE d.TransactionID = t.TransactionID) AS itemCount
+            FROM Transactions t
+            WHERE t.PartyID = @partyId AND t.TransactionType = 'Sale'
+              AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+            ORDER BY t.TransactionDate DESC, t.TransactionID DESC`);
+  return result.recordset.map((row) => ({
+    invoiceId: row.invoiceId,
+    invoiceNumber: String(row.referenceNumber || '').trim() || String(row.invoiceId),
+    invoiceDate: logic.isoDate(row.transactionDate),
+    itemCount: Number(row.itemCount),
+  }));
+}
+
+async function getReview(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    if (!invoiceId) return fail(res, 400, 'اختر فاتورة المراجعة أولًا.');
+    const pool = await q.connectDB();
+    if (!(await canViewReview(auth, pool))) {
+      return fail(res, 403, 'مراجعة الجوب أوردر لأصحاب صلاحيتها وطاقم المصنع والإنتاج والمهندسين فقط.');
+    }
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    const people = await q.peopleNames(
+      pool, invoice.partyId, invoice.createdBy, invoice.empId);
+    const details = await q.invoiceDetails(pool, invoiceId);
+    const hero = await q.heroImages(pool, details.map((d) => d.productId));
+    const base = {
+      invoice: {
+        invoiceId,
+        partyId: invoice.partyId,
+        partyName: invoice.partyName,
+        invoiceNumber: String(invoice.referenceNumber || '').trim()
+          || String(invoiceId),
+        invoiceDate: logic.isoDate(invoice.transactionDate),
+      },
+      invoices: await partyInvoices(pool, invoice.partyId),
+      people: {
+        designName: people.designName,
+        executionName: people.executionName,
+        salesName: people.salesName,
+      },
+      products: details.map((d) => ({
+        detailId: d.detailId,
+        productId: d.productId,
+        productName: d.productName,
+        alternativeName: d.alternativeName || null,
+        quantity: Number(d.quantity),
+        heroImageId: hero.get(Number(d.productId)) ?? null,
+      })),
+    };
+    if (!(await reviewTablesReady(pool))) {
+      return ok(res, '', {
+        ...base, ready: false,
+        message: 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.',
+      });
+    }
+    if (!(await ensureReviewState(pool, invoice.partyId, invoiceId))) {
+      return ok(res, '', {
+        ...base, ready: false,
+        message: 'شغّل سكربت Database/JobOrderReviewMultiInvoiceFix.sql مرة واحدة حتى تعمل مراجعة كل فاتورة على حدة.',
+      });
+    }
+    const state = await readReviewState(pool, invoice.partyId, invoiceId);
+    const entries = await readReviewEntries(pool, invoice.partyId, invoiceId);
+    const approvedAt = await approvedOrderAt(pool, invoiceId)
+      || (() => {
+        const entry = [...entries].reverse().find(
+          (e) => e.roundNo === state.roundNo && e.kind === logic.KIND.ClientApproved);
+        return entry ? new Date(entry.createdAt) : null;
+      })();
+    const closed = Boolean(approvedAt);
+    const actor = logic.reviewActor(auth, people.seats);
+    return ok(res, '', {
+      ...base,
+      ready: true,
+      phase: state.phase,
+      phaseText: logic.phaseText(state.phase, closed),
+      roundNo: state.roundNo,
+      factoryCloseKind: state.factoryCloseKind,
+      factoryCloseText: logic.closeText(state.factoryCloseKind),
+      productionCloseKind: state.productionCloseKind,
+      productionCloseText: logic.closeText(state.productionCloseKind),
+      closed,
+      approvedAt: approvedAt ? logic.isoDate(approvedAt) : null,
+      entries,
+      actions: logic.reviewActions(actor, state, closed),
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل المراجعة.');
+  }
+}
+
+async function addReviewEntry(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    if (!invoiceId) return fail(res, 400, 'اختر فاتورة المراجعة أولًا.');
+    const pool = await q.connectDB();
+    if (!(await canViewReview(auth, pool))) {
+      return fail(res, 403, 'مراجعة الجوب أوردر لأصحاب صلاحيتها وطاقم المصنع والإنتاج والمهندسين فقط.');
+    }
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    if (!(await reviewTablesReady(pool))) {
+      return fail(res, 409, 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.');
+    }
+    if (!(await ensureReviewState(pool, invoice.partyId, invoiceId))) {
+      return fail(res, 409, 'شغّل سكربت Database/JobOrderReviewMultiInvoiceFix.sql مرة واحدة حتى تعمل مراجعة كل فاتورة على حدة.');
+    }
+    const partyId = invoice.partyId;
+    const invoiceNumber = String(invoice.referenceNumber || '').trim()
+      || `#${invoiceId}`;
+    const state = await readReviewState(pool, partyId, invoiceId);
+    const seats = await q.engineerSeats(pool, partyId);
+    const actor = logic.reviewActor(auth, seats);
+    const by = actorName(auth);
+    const closedByOrder = Boolean(await approvedOrderAt(pool, invoiceId));
+    const kind = String(req.body?.kind || '');
+    const target = req.body?.target ? String(req.body.target) : null;
+    const seat = req.body?.seat ? String(req.body.seat) : null;
+    const affectsCost = req.body?.affectsCost === true;
+    const verdict = logic.validateReviewEntry({
+      kind, body: req.body?.body, target, seat, actor, state, closed: closedByOrder,
+    });
+    if (!verdict.ok) return fail(res, verdict.status, verdict.message);
+    const text = verdict.text;
+
+    await pool.request()
+      .input('partyId', sql.Int, partyId)
+      .input('invoiceId', sql.Int, invoiceId)
+      .input('roundNo', sql.Int, state.roundNo)
+      .input('kind', sql.NVarChar(30), kind)
+      .input('body', sql.NVarChar(1000), text)
+      .input('target', sql.NVarChar(20), target)
+      .input('affectsCost', sql.Bit, kind === logic.KIND.Change && affectsCost)
+      .input('by', sql.NVarChar(100), by)
+      .query(`INSERT INTO dbo.JobOrderReviews
+                (PartyId, TransactionId, RoundNo, Kind, Body, TargetSeat,
+                 AffectsCost, CreatedBy)
+              VALUES (@partyId, @invoiceId, @roundNo, @kind, @body, @target,
+                      @affectsCost, @by)`);
+
+    if (kind === logic.KIND.Finish) {
+      await pool.request()
+        .input('partyId', sql.Int, partyId)
+        .input('invoiceId', sql.Int, invoiceId)
+        .query(`UPDATE dbo.JobOrderReviewStates
+                SET Phase = 'WaitingManagers', ExecutionFinishedAt = GETDATE()
+                WHERE PartyId = @partyId AND TransactionId = @invoiceId
+                  AND Phase = 'Reviewing'`);
+      const [factoryManagers, productionManagers] = await Promise.all([
+        q.roleUsernamesAll(pool, 'FactoryManager'),
+        q.roleUsernamesAll(pool, 'ProductionManager'),
+      ]);
+      await sendNotices(logic.notifyManagers({
+        partyId, invoiceId, partyName: invoice.partyName, invoiceNumber,
+        recipients: [...factoryManagers, ...productionManagers],
+      }), by);
+      return ok(res, 'انتهت المراجعة. وصل الإشعار لمدير المصنع ومدير الإنتاج.', {});
+    }
+
+    if (kind === logic.KIND.Inquiry) {
+      const recipients = target === logic.TARGET.Design
+        ? await q.designRecipients(pool, partyId)
+        : await q.salesRecipients(pool, partyId);
+      await sendNotices(logic.notifyInquiry({
+        partyId, invoiceId, partyName: invoice.partyName, invoiceNumber,
+        text, recipients,
+      }), by);
+      return ok(res, 'تم إرسال الاستفسار.', {});
+    }
+
+    if (kind === logic.KIND.Preliminary || kind === logic.KIND.Change) {
+      const column = seat === logic.SEAT.Factory
+        ? 'FactoryCloseKind' : 'ProductionCloseKind';
+      await pool.request()
+        .input('partyId', sql.Int, partyId)
+        .input('invoiceId', sql.Int, invoiceId)
+        .input('kind', sql.NVarChar(30), kind)
+        .query(`UPDATE dbo.JobOrderReviewStates SET ${column} = @kind
+                WHERE PartyId = @partyId AND TransactionId = @invoiceId
+                  AND Phase = 'WaitingManagers' AND ${column} IS NULL`);
+      const sent = await trySendFollowUp(pool, invoice, invoiceNumber, by);
+      return ok(res, sent
+        ? 'أُغلق الدور، ووصل الإشعار لمتابعة العميل.'
+        : 'أُغلق الدور. الإشعار ينتظر إغلاق المدير الآخر.', {});
+    }
+
+    if (kind === logic.KIND.ClientApproved) {
+      const recipients = await q.concernedRecipients(pool, partyId);
+      await sendNotices(logic.clientApprovedNotice({
+        partyId, invoiceId, partyName: invoice.partyName, recipients,
+      }), by);
+      return ok(res, 'سُجّلت موافقة العميل. المراجعة معتمدة ومنتهية.', {});
+    }
+
+    if (kind === logic.KIND.ClientChange) {
+      await pool.request()
+        .input('partyId', sql.Int, partyId)
+        .input('invoiceId', sql.Int, invoiceId)
+        .query(`UPDATE dbo.JobOrderReviewStates
+                SET RoundNo = RoundNo + 1, Phase = 'Reviewing',
+                    ExecutionFinishedAt = NULL, FactoryCloseKind = NULL,
+                    ProductionCloseKind = NULL, FollowUpSentAt = NULL
+                WHERE PartyId = @partyId AND TransactionId = @invoiceId
+                  AND Phase = 'FollowUp'`);
+      const recipients = await q.concernedRecipients(pool, partyId);
+      await sendNotices(logic.clientChangeNotice({
+        partyId, invoiceId, partyName: invoice.partyName, text, recipients,
+      }), by);
+      return ok(res, 'سُجّل طلب تعديل العميل. عادت المراجعة لمهندس التنفيذ بجولة جديدة.', {});
+    }
+
+    return ok(res, 'تم التسجيل.', {});
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل المراجعة.');
+  }
+}
+
+// TrySendFollowUpAsync: طلب التعديل يغلب، ومرة واحدة بالحارس.
+async function trySendFollowUp(pool, invoice, invoiceNumber, actor) {
+  const partyId = invoice.partyId;
+  const invoiceId = invoice.invoiceId;
+  const state = await readReviewState(pool, partyId, invoiceId);
+  if (state.phase !== logic.PHASE.WaitingManagers
+    || !state.factoryCloseKind || !state.productionCloseKind
+    || state.followUpSentAt) return false;
+  const entries = await readReviewEntries(pool, partyId, invoiceId);
+  const roundChanges = entries.filter(
+    (e) => e.roundNo === state.roundNo && e.kind === logic.KIND.Change);
+  const marked = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`UPDATE dbo.JobOrderReviewStates
+            SET Phase = 'FollowUp', FollowUpSentAt = GETDATE()
+            WHERE PartyId = @partyId AND TransactionId = @invoiceId
+              AND FollowUpSentAt IS NULL
+              AND FactoryCloseKind IS NOT NULL
+              AND ProductionCloseKind IS NOT NULL`);
+  if (marked.rowsAffected[0] !== 1) return false;
+  const recipients = await q.followUpRecipients(pool, partyId);
+  await sendNotices([logic.followUpNotice({
+    partyId, invoiceId, partyName: invoice.partyName, invoiceNumber,
+    changeBodies: roundChanges.map((e) => e.body), recipients,
+  })], actor);
+  if (roundChanges.some((e) => e.affectsCost)) {
+    const [factoryRole, factoryManagers, execution] = await Promise.all([
+      q.roleUsernamesAll(pool, 'factory'),
+      q.roleUsernamesAll(pool, 'FactoryManager'),
+      q.executionRecipients(pool, partyId),
+    ]);
+    await sendNotices(logic.costReviewNotices({
+      partyId,
+      partyName: invoice.partyName,
+      reason: logic.COST_CHANGE_REASON,
+      factoryRecipients: [...factoryRole, ...factoryManagers],
+      executionRecipients: execution,
+    }), actor);
+  }
+  return true;
+}
+
+async function reopenReview(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    if (!invoiceId) return fail(res, 400, 'اختر فاتورة المراجعة أولًا.');
+    const pool = await q.connectDB();
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    if (!(await reviewTablesReady(pool))) {
+      return fail(res, 409, 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.');
+    }
+    const seats = await q.engineerSeats(pool, invoice.partyId);
+    const actor = logic.reviewActor(auth, seats);
+    if (!actor.canFinish) return fail(res, 403, 'إعادة الفتح لمهندس التنفيذ.');
+    if (await approvedOrderAt(pool, invoiceId)) {
+      return fail(res, 409, 'أمر التنفيذ معتمد ومنتهى. المراجعة مغلقة.');
+    }
+    const updated = await pool.request()
+      .input('partyId', sql.Int, invoice.partyId)
+      .input('invoiceId', sql.Int, invoiceId)
+      .query(`UPDATE dbo.JobOrderReviewStates
+              SET RoundNo = RoundNo + 1, Phase = 'Reviewing',
+                  ExecutionFinishedAt = NULL, FactoryCloseKind = NULL,
+                  ProductionCloseKind = NULL, FollowUpSentAt = NULL
+              WHERE PartyId = @partyId AND TransactionId = @invoiceId
+                AND Phase = 'FollowUp'`);
+    if (updated.rowsAffected[0] !== 1) {
+      return fail(res, 409, 'لا توجد متابعة مغلقة لإعادة فتحها.');
+    }
+    return ok(res, 'عادت المراجعة إلى مهندس التنفيذ.', {});
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر إعادة فتح المراجعة.');
+  }
+}
+
+// ─── ورقة أمر التشغيل ────────────────────────────────────────
+async function getSheet(req, res) {
+  try {
+    const auth = req.auth;
+    const invoiceId = intParam(req.params.invoiceId);
+    if (!invoiceId) return fail(res, 400, 'اختر الفاتورة أولًا.');
+    const pool = await q.connectDB();
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    const ownSales = (auth?.employeeId != null && invoice.empId != null
+      && Number(auth.employeeId) === Number(invoice.empId))
+      || (invoice.createdBy && auth?.username
+        && String(invoice.createdBy).toLowerCase()
+          === String(auth.username).toLowerCase());
+    if (!policy.jobOrder.canViewSheetByRole(auth)
+      && !(policy.roles.sales(auth) && ownSales)) {
+      return fail(res, 403, 'ورقة الجوب أوردر لأصحاب صلاحيتها وطاقم الإنتاج والمصنع ومهندسي التصميم والتنفيذ وموظف مبيعات العميل فقط.');
+    }
+    const details = await q.invoiceDetails(pool, invoiceId);
+    const seen = new Set();
+    const productLines = [];
+    for (const detail of details) {
+      const key = Number(detail.productId);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      productLines.push(detail);
+    }
+    const productIds = productLines.map((d) => d.productId);
+    const questions = await q.standardQuestions(pool);
+    const components = await q.componentsOfProducts(pool, productIds);
+    const componentIds = components.map((c) => c.componentId);
+    const [productAnswers, componentAnswers, productVarImages,
+      componentVarImages, compImages, hero] = await Promise.all([
+      q.specAnswers(pool, 'Product', productIds),
+      q.specAnswers(pool, 'Component', componentIds),
+      q.specVariableImages(pool, 'Product', productIds),
+      q.specVariableImages(pool, 'Component', componentIds),
+      q.componentImages(pool, componentIds),
+      q.heroImages(pool, productIds),
+    ]);
+    const linkedIds = [...new Set(components
+      .map((c) => c.linkedProductId).filter((id) => id != null).map(Number))];
+    const linkedNames = new Map();
+    if (linkedIds.length > 0) {
+      const request = pool.request();
+      const list = q.inParams(request, 'lp', linkedIds);
+      const result = await request.query(
+        `SELECT ProductID AS productId, ProductName AS productName
+         FROM Products WHERE ProductID IN (${list})`);
+      for (const row of result.recordset) {
+        linkedNames.set(Number(row.productId), row.productName);
+      }
+    }
+    // بدائل المصنع غير المرفوضة وصورها وإجاباتها.
+    const alternativesByProduct = new Map();
+    if (productIds.length > 0
+      && (await q.tableReady(pool, 'ProductFactoryAlternatives'))) {
+      const hasPrimary = await q.columnReady(
+        pool, 'ProductFactoryAlternatives', 'IsPrimary');
+      const request = pool.request();
+      const list = q.inParams(request, 'ap', productIds.map(Number));
+      const result = await request.query(`
+        SELECT AlternativeID AS alternativeId, ProductID AS productId,
+               AlternativeName AS name, SpecificationSummary AS summary,
+               ManufacturingDescription AS manufacturing,
+               Period AS periodDays, Status AS status
+               ${hasPrimary ? ', IsPrimary AS isPrimary' : ''}
+        FROM ProductFactoryAlternatives
+        WHERE ProductID IN (${list})
+          AND (Status IS NULL OR Status <> 'Rejected')
+        ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}AlternativeID`);
+      for (const row of result.recordset) {
+        const key = Number(row.productId);
+        const listForProduct = alternativesByProduct.get(key) || [];
+        listForProduct.push(row);
+        alternativesByProduct.set(key, listForProduct);
+      }
+    }
+    const alternativeIds = [...alternativesByProduct.values()]
+      .flat().map((a) => a.alternativeId);
+    const alternativeAnswers = await q.specAnswers(
+      pool, 'Alternative', alternativeIds);
+    const alternativeImages = new Map();
+    if (alternativeIds.length > 0
+      && (await q.tableReady(pool, 'ProductFactoryAlternativeImages'))) {
+      const hasPrimary = await q.columnReady(
+        pool, 'ProductFactoryAlternativeImages', 'IsPrimary');
+      const request = pool.request();
+      const list = q.inParams(request, 'ai', alternativeIds.map(Number));
+      const result = await request.query(`
+        SELECT AlternativeID AS alternativeId, ImagePath AS path,
+               Caption AS caption
+        FROM ProductFactoryAlternativeImages
+        WHERE AlternativeID IN (${list}) AND ImagePath <> ''
+        ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}AlternativeImageID`);
+      for (const row of result.recordset) {
+        const key = Number(row.alternativeId);
+        const images = alternativeImages.get(key) || [];
+        images.push({ path: row.path, caption: row.caption || null });
+        alternativeImages.set(key, images);
+      }
+    }
+    // استفسارات المصنع (PriceHistories بنوع FactoryInquiry) بلا مبالغ.
+    const inquiriesByProduct = new Map();
+    if (productIds.length > 0 && (await q.tableReady(pool, 'PriceHistories'))) {
+      const request = pool.request();
+      const list = q.inParams(request, 'iq', productIds.map(Number));
+      const result = await request.query(`
+        SELECT ProductID AS productId, ChangeReason AS reason,
+               ChangedBy AS changedBy, ChangedAt AS changedAt
+        FROM PriceHistories
+        WHERE ProductID IN (${list}) AND PriceType = 'FactoryInquiry'
+        ORDER BY ChangedAt`);
+      const usernames = [...new Set(result.recordset
+        .map((r) => r.changedBy).filter(Boolean))];
+      const fullNames = new Map();
+      if (usernames.length > 0) {
+        const users = await pool.request().query(
+          `SELECT Username, FullName FROM Users WHERE Username IS NOT NULL`);
+        for (const user of users.recordset) {
+          fullNames.set(String(user.Username).toLowerCase(), user.FullName);
+        }
+      }
+      for (const row of result.recordset) {
+        const parsed = logic.parseInquiry(row.reason);
+        const key = Number(row.productId);
+        const listForProduct = inquiriesByProduct.get(key) || [];
+        listForProduct.push({
+          target: parsed.target,
+          side: parsed.side,
+          text: parsed.text,
+          by: fullNames.get(String(row.changedBy || '').toLowerCase())
+            || row.changedBy || '',
+          at: logic.isoDateTime(row.changedAt),
+        });
+        inquiriesByProduct.set(key, listForProduct);
+      }
+    }
+
+    const variableRows = (answers, images) => logic.specItems(questions, answers || [])
+      .filter((item) => !logic.isSizeLabel(item.label)
+        && !logic.isNoneValue(item.value) && !logic.isExclusion(item.value))
+      .map((item) => ({
+        label: item.label,
+        value: item.value,
+        imagePath: (images || []).find(
+          (img) => Number(img.questionId) === Number(item.questionId))?.path || null,
+      }));
+
+    const products = productLines.map((detail, index) => {
+      const productId = Number(detail.productId);
+      const pieces = components
+        .filter((c) => Number(c.productId) === productId)
+        .map((component) => {
+          const answers = componentAnswers.get(Number(component.componentId)) || [];
+          const facts = logic.pieceFacts(questions, answers);
+          const images = compImages.get(Number(component.componentId)) || [];
+          const byKind = (kind) => images
+            .filter((img) => String(img.kind || '').toLowerCase() === kind)
+            .map((img) => img.path);
+          return {
+            componentId: component.componentId,
+            name: component.componentName,
+            quantity: Number(component.quantity),
+            quantityText: logic.formatQty(component.quantity),
+            linkedProductName: component.linkedProductId != null
+              ? (linkedNames.get(Number(component.linkedProductId)) || null) : null,
+            specNote: component.specNote || null,
+            size: facts.size,
+            variables: facts.variables,
+            exclusions: facts.exclusions,
+            variableRows: variableRows(
+              answers, componentVarImages.get(Number(component.componentId))),
+            finalImages: byKind('final'),
+            drawingImages: byKind('drawing'),
+            manufacturingImages: byKind('manufacturing'),
+          };
+        });
+      const productFacts = logic.pieceFacts(
+        questions, productAnswers.get(productId) || []);
+      return {
+        index: index + 1,
+        productId,
+        code: `P-${productId}`,
+        name: detail.productName,
+        description: detail.productDescription || null,
+        manufacturingDescription: detail.manufacturingDescription || null,
+        quantity: Number(detail.quantity),
+        quantityText: logic.formatQty(detail.quantity),
+        periodDays: detail.productPeriod ?? null,
+        heroImageId: hero.get(productId) ?? null,
+        size: productFacts.size,
+        variables: productFacts.variables,
+        exclusions: productFacts.exclusions,
+        variableRows: variableRows(
+          productAnswers.get(productId), productVarImages.get(productId)),
+        componentsText: logic.componentsText(pieces.length),
+        pieces,
+        alternatives: (alternativesByProduct.get(productId) || []).map((alt) => ({
+          alternativeId: alt.alternativeId,
+          name: alt.name,
+          summary: alt.summary || null,
+          manufacturing: alt.manufacturing || null,
+          periodDays: alt.periodDays ?? null,
+          status: alt.status || null,
+          statusText: logic.alternativeStatusText(alt.status),
+          variables: logic.pieceFacts(
+            questions, alternativeAnswers.get(Number(alt.alternativeId)) || []).variables,
+          images: alternativeImages.get(Number(alt.alternativeId)) || [],
+        })),
+        inquiries: inquiriesByProduct.get(productId) || [],
+        missingSize: pieces.some((piece) => !piece.size),
+      };
+    });
+
+    const people = await q.peopleNames(
+      pool, invoice.partyId, invoice.createdBy, invoice.empId);
+    const customFirst = [...details].sort((a, b) => {
+      const aCustom = a.deliveryDateIsCustom && a.deliveryDate ? 0 : 1;
+      const bCustom = b.deliveryDateIsCustom && b.deliveryDate ? 0 : 1;
+      return aCustom - bCustom;
+    });
+    const deliveryRaw = customFirst.find(
+      (d) => d.deliveryDateIsCustom && d.deliveryDate)?.deliveryDate
+      || invoice.dueDate;
+    const address = logic.composeAddress(invoice.address, invoice.area, invoice.city);
+    const receiveAddress = [invoice.city, invoice.area]
+      .map((v) => String(v || '').trim()).filter(Boolean).join(' - ')
+      || address;
+    return ok(res, '', {
+      invoice: {
+        invoiceId,
+        partyId: invoice.partyId,
+        invoiceNumber: String(invoice.referenceNumber || '').trim()
+          || String(invoiceId),
+        approvalDate: logic.isoDate(invoice.transactionDate),
+        deliveryDate: logic.isoDate(deliveryRaw),
+        manufacturingDays: products.reduce(
+          (max, p) => Math.max(max, Number(p.periodDays) || 0), 0),
+      },
+      customer: {
+        name: invoice.partyName,
+        phone: invoice.partyPhone || null,
+        address,
+        receiveAddress,
+      },
+      people: {
+        designName: people.designName,
+        executionName: people.executionName,
+        salesName: people.salesName,
+      },
+      products,
+      approvalTexts: [logic.APPROVAL_TEXT_1, logic.APPROVAL_TEXT_2],
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل ورقة الجوب أوردر.');
+  }
+}
+
+// ─── العينة الواحدة: قراءة وتسليم وإرسال وقرار ───────────────
+async function loadSampleOrder(req, res) {
+  const orderId = intParam(req.params.orderId);
+  if (!orderId) {
+    fail(res, 400, 'اختر أمر التنفيذ أولًا.');
+    return null;
+  }
+  const pool = await q.connectDB();
+  const order = await q.executionOrderById(pool, orderId);
+  if (!order) {
+    fail(res, 404, 'أمر التنفيذ غير موجود.');
+    return null;
+  }
+  return { pool, order, orderId };
+}
+
+async function getSample(req, res) {
+  try {
+    const loaded = await loadSampleOrder(req, res);
+    if (!loaded) return undefined;
+    const { pool, order, orderId } = loaded;
+    if (!(await canViewExecution(req.auth, pool))
+      && !policy.jobOrder.canPlanSample(req.auth)) {
+      return fail(res, 403, 'العينة لأصحاب صلاحية أمر التنفيذ وخطة الإنتاج فقط.');
+    }
+    return ok(res, '', {
+      order: {
+        executionOrderId: orderId,
+        invoiceId: order.invoiceId,
+        partyId: order.partyId,
+        partyName: order.partyName,
+        invoiceNumber: String(order.referenceNumber || '').trim()
+          || String(order.invoiceId),
+      },
+      sample: await sampleView(pool, req.auth, orderId),
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل العينة.');
+  }
+}
+
+async function deliverSample(req, res) {
+  try {
+    const loaded = await loadSampleOrder(req, res);
+    if (!loaded) return undefined;
+    const { pool, orderId } = loaded;
+    const snapshot = await q.sampleSnapshot(pool, orderId);
+    const isResponsible = req.auth?.employeeId != null
+      && snapshot.responsibleEmployeeId != null
+      && Number(req.auth.employeeId) === Number(snapshot.responsibleEmployeeId);
+    if (!isResponsible && !policy.jobOrder.canDeliverSampleByRole(req.auth)) {
+      return fail(res, 403, 'تسليم العينة لمسئولها أو لمدير الإنتاج أو مدير المصنع أو الأدمن.');
+    }
+    if (!(await q.columnReady(pool, 'ExecutionOrders', 'SampleDeliveredAt'))) {
+      return fail(res, 409, 'شغّل سكربت ExecutionSample.sql مرة واحدة.');
+    }
+    const updated = await pool.request()
+      .input('orderId', sql.Int, orderId)
+      .query(`UPDATE ExecutionOrders SET SampleDeliveredAt = GETDATE()
+              WHERE ExecutionOrderId = @orderId
+                AND SampleRequired = 1 AND SampleDeliveredAt IS NULL`);
+    if (updated.rowsAffected[0] !== 1) {
+      return fail(res, 409, 'العينة غير مطلوبة، أو سُجّل تسليمها من قبل.');
+    }
+    return ok(res, 'تم تسجيل تسليم العينة.', {
+      sample: await sampleView(pool, req.auth, orderId),
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل تسليم العينة.');
+  }
+}
+
+async function sendSample(req, res) {
+  try {
+    const loaded = await loadSampleOrder(req, res);
+    if (!loaded) return undefined;
+    const { pool, orderId } = loaded;
+    if (!policy.jobOrder.canPlanSample(req.auth)) {
+      return fail(res, 403, 'إرسال عينتي القشرة والدهان لمدير الإنتاج أو الأدمن.');
+    }
+    const batch = await q.sampleBatch(pool, orderId);
+    if (logic.sampleBatchLocked(batch)) {
+      return fail(res, 409, 'العينتان مرسلتان أصلًا وينتظران قرار العميل، أو اعتُمدتا.');
+    }
+    const veneer = req.files?.veneer?.[0] || null;
+    const paint = req.files?.paint?.[0] || null;
+    const veneerError = validateUpload(veneer, 'صورة القشرة');
+    if (veneerError) return fail(res, 400, veneerError);
+    const paintError = validateUpload(paint, 'صورة الدهان');
+    if (paintError) return fail(res, 400, paintError);
+    if (!(await q.tableReady(pool, 'ProductionPlanSampleBatches'))) {
+      return fail(res, 409, 'تعذر إرسال العينة.');
+    }
+    if (!(await q.columnReady(pool, 'ProductionPlanSampleBatches', 'VeneerImagePath'))) {
+      return fail(res, 409, 'شغّل سكربت صور عينتي القشرة والدهان مرة واحدة.');
+    }
+    let veneerPath;
+    let paintPath;
+    try {
+      veneerPath = saveUpload(['plan-samples', orderId], 'veneer', veneer);
+      paintPath = saveUpload(['plan-samples', orderId], 'paint', paint);
+    } catch (_) {
+      return fail(res, 500, 'تعذر حفظ صور العينتين.');
+    }
+    const inserted = await pool.request()
+      .input('orderId', sql.Int, orderId)
+      .input('actor', sql.NVarChar(100), actorName(req.auth))
+      .input('veneerPath', sql.NVarChar(500), veneerPath)
+      .input('paintPath', sql.NVarChar(500), paintPath)
+      .query(`INSERT INTO ProductionPlanSampleBatches
+                (ExecutionOrderId, SentAt, DueAt, Status, SentBy, Note,
+                 VeneerImagePath, PaintImagePath)
+              OUTPUT INSERTED.BatchId AS batchId
+              VALUES (@orderId, GETDATE(),
+                      DATEADD(DAY, ${logic.SAMPLE_REPLY_DAYS},
+                              CAST(GETDATE() AS DATE)),
+                      'Pending', @actor, N'قشرة ودهان',
+                      @veneerPath, @paintPath)`);
+    return ok(res, 'أُرسلت عينتا القشرة والدهان معًا. مهلة الرد 5 أيام.', {
+      batchId: inserted.recordset[0].batchId,
+      sample: await sampleView(pool, req.auth, orderId),
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر إرسال العينتين.');
+  }
+}
+
+async function decideSample(req, res) {
+  try {
+    const loaded = await loadSampleOrder(req, res);
+    if (!loaded) return undefined;
+    const { pool, orderId } = loaded;
+    if (!policy.jobOrder.canPlanSample(req.auth)) {
+      return fail(res, 403, 'قرار عينتي القشرة والدهان لمدير الإنتاج أو الأدمن.');
+    }
+    const status = String(req.body?.status || '');
+    if (!['Approved', 'Rejected', 'Released'].includes(status)) {
+      return fail(res, 400, 'اختر قرار العميل.');
+    }
+    const batch = await q.sampleBatch(pool, orderId);
+    if (!batch || batch.status !== 'Pending') {
+      return fail(res, 409, 'لا توجد عينتان بانتظار قرار العميل.');
+    }
+    if (status === 'Released'
+      && !logic.sampleBatchExpired(batch, cairoToday())) {
+      return fail(res, 409, 'مهلة رد العميل لم تنتهِ بعد.');
+    }
+    const updated = await pool.request()
+      .input('batchId', sql.Int, batch.batchId)
+      .input('status', sql.NVarChar(20), status)
+      .input('actor', sql.NVarChar(100), actorName(req.auth))
+      .query(`UPDATE ProductionPlanSampleBatches
+              SET Status = @status, DecidedAt = GETDATE(), DecidedBy = @actor
+              WHERE BatchId = @batchId AND Status = 'Pending'`);
+    if (updated.rowsAffected[0] !== 1) {
+      return fail(res, 409, 'سُجّل قرار العينتين أصلًا.');
+    }
+    const message = status === 'Approved' ? 'تم تسجيل اعتماد العميل.'
+      : status === 'Rejected' ? 'تم تسجيل رفض العميل.'
+        : 'تمت المتابعة بعد انتهاء المهلة.';
+    return ok(res, message, {
+      sample: await sampleView(pool, req.auth, orderId),
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل قرار العينتين.');
+  }
+}
+
+// ─── ساعة العينة (RunDueAsync) ───────────────────────────────
+async function createSystemDayPenalty(pool, employeeId, reason) {
+  const employee = await penalties.getTargetEmployee(employeeId);
+  if (!employee) return false;
+  const requestedMonth = penalties.currentMonth();
+  const { month } = await penalties.rollOverTargetMonth(employeeId, requestedMonth);
+  const { computedAmount } = await penalties.computePenaltyAmount(
+    employee, { type: 'Days', daysCount: 1 }, month);
+  const adminResult = await pool.request().query(`
+    SELECT TOP 1 UserID FROM Users
+    WHERE REPLACE(ISNULL(Role, ''), ' ', '') = 'Admin'
+      AND (IsActive IS NULL OR IsActive = 1)
+    ORDER BY UserID`);
+  let createdBy = adminResult.recordset[0]?.UserID;
+  if (!createdBy) {
+    const anyResult = await pool.request().query(
+      'SELECT TOP 1 UserID FROM Users ORDER BY UserID');
+    createdBy = anyResult.recordset[0]?.UserID;
+  }
+  if (!createdBy) return false;
+  await penalties.insertPenalty({
+    employeeId,
+    type: 'Days',
+    daysCount: 1,
+    computedAmount,
+    targetMonth: month,
+    reason: String(reason).slice(0, 500),
+    status: 'Approved',
+    createdBy,
+    approvedBy: createdBy,
+    approvedAt: new Date(),
+  });
+  return true;
+}
+
+async function markSampleClock(pool, orderId, column) {
+  const updated = await pool.request()
+    .input('orderId', sql.Int, orderId)
+    .query(`UPDATE ExecutionOrders SET ${column} = GETDATE()
+            WHERE ExecutionOrderId = @orderId
+              AND ${column} IS NULL AND SampleDeliveredAt IS NULL`);
+  return updated.rowsAffected[0] === 1;
+}
+
+async function runSampleClock(now = new Date()) {
+  const pool = await q.connectDB();
+  const rows = await q.sampleDueRows(pool);
+  let acted = 0;
+  for (const row of rows) {
+    const actions = logic.sampleClockActions(row, now);
+    for (const action of actions) {
+      try {
+        if (action === 'remind') {
+          if (!(await markSampleClock(pool, row.orderId, 'SampleReminderAt'))) continue;
+          const user = await q.usernameForEmployee(pool, row.responsibleEmployeeId);
+          if (user) {
+            await sendNotices([{
+              ...logic.sampleReminderNotice(row), recipients: [user],
+            }], 'system');
+          }
+          acted += 1;
+        } else if (action === 'penalizeOwner') {
+          if (!(await markSampleClock(pool, row.orderId, 'SampleOwnerPenaltyAt'))) continue;
+          if (row.responsibleEmployeeId != null) {
+            const penalty = logic.sampleOwnerPenalty(row);
+            await createSystemDayPenalty(pool, row.responsibleEmployeeId, penalty.reason);
+            const user = await q.usernameForEmployee(pool, row.responsibleEmployeeId);
+            if (user) {
+              await sendNotices([{
+                ...penalty.notice, recipients: [user],
+              }], 'system');
+            }
+          }
+          acted += 1;
+        } else if (action === 'penalizeManagers') {
+          if (!(await markSampleClock(pool, row.orderId, 'SampleManagerPenaltyAt'))) continue;
+          const managers = await pool.request().query(`
+            SELECT Username, employeeID, Role FROM Users
+            WHERE (IsActive IS NULL OR IsActive = 1)
+              AND Username IS NOT NULL AND employeeID IS NOT NULL
+              AND Role IS NOT NULL`);
+          for (const manager of managers.recordset) {
+            const role = String(manager.Role).replace(/\s+/g, '').toLowerCase();
+            if (role !== 'productionmanager' && role !== 'factorymanager') continue;
+            const seat = role === 'productionmanager' ? 'مدير الإنتاج' : 'مدير المصنع';
+            const penalty = logic.sampleManagerPenalty(row, seat);
+            await createSystemDayPenalty(pool, manager.employeeID, penalty.reason);
+            await sendNotices([{
+              ...penalty.notice, recipients: [manager.Username],
+            }], 'system');
+          }
+          acted += 1;
+        }
+      } catch (err) {
+        console.error('sample clock row failed:', row.orderId, err.message);
+      }
+    }
+  }
+  return acted;
+}
+
+module.exports = {
+  listExecutionOrders,
+  getExecutionOrder,
+  approveExecution,
+  requestChange,
+  assignExecution,
+  getReview,
+  addReviewEntry,
+  reopenReview,
+  getSheet,
+  getSample,
+  deliverSample,
+  sendSample,
+  decideSample,
+  runSampleClock,
+  // للاختبارات النقية
+  cairoToday,
+  sampleView,
+};

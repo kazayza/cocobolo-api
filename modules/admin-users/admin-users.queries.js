@@ -152,9 +152,12 @@ async function deleteUser(userId) {
 async function getAllPermissions() {
   const pool = await connectDB();
   const result = await pool.request().query(`
-    SELECT PermissionID, PermissionName, Description, Category, FormName
-    FROM Permissions
-    ORDER BY Category, PermissionName
+    SELECT p.PermissionID, p.PermissionName, p.Description, p.Category,
+      p.FormName, p.CreatedBy, p.CreatedAt,
+      (SELECT COUNT(DISTINCT up.UserID) FROM UserPermissions up
+       WHERE up.PermissionID = p.PermissionID) AS UsersCount
+    FROM Permissions p
+    ORDER BY p.Category, p.PermissionName
   `);
   return result.recordset;
 }
@@ -215,6 +218,97 @@ async function replaceUserPermissions(userId, permissions, assignedBy) {
   return true;
 }
 
+// ═══════════════════════════════════════════════════════════
+// كتالوج الصلاحيات — مرآة Admin/Permissions في بلازور:
+// الاسم والشاشة والفئة مطلوبة، الاسم فريد، والحذف ممنوع
+// ما دامت مرتبطة بمستخدمين.
+// ═══════════════════════════════════════════════════════════
+function catalogError(message) {
+  const err = new Error(message);
+  err.statusCode = 400;
+  return err;
+}
+
+async function savePermission(permissionId, data, createdBy) {
+  const name = String(data.permissionName || '').trim();
+  const form = String(data.formName || '').trim();
+  const category = String(data.category || '').trim();
+  const description = String(data.description || '').trim() || null;
+  if (!name || !form || !category) {
+    throw catalogError('اسم الصلاحية واسم الشاشة والفئة مطلوبة.');
+  }
+  const pool = await connectDB();
+  const id = Number(permissionId) || 0;
+  const dup = await pool.request()
+    .input('name', sql.NVarChar(200), name)
+    .input('id', sql.Int, id)
+    .query(`SELECT COUNT(*) AS C FROM Permissions
+            WHERE PermissionID <> @id AND LOWER(PermissionName) = LOWER(@name)`);
+  if (dup.recordset[0].C > 0) throw catalogError('اسم الصلاحية موجود بالفعل.');
+
+  const request = pool.request()
+    .input('name', sql.NVarChar(200), name)
+    .input('form', sql.NVarChar(200), form)
+    .input('category', sql.NVarChar(100), category)
+    .input('description', sql.NVarChar(sql.MAX), description);
+  if (!id) {
+    const inserted = await request
+      .input('createdBy', sql.NVarChar(100), createdBy || 'system')
+      .query(`
+        INSERT INTO Permissions
+          (PermissionName, Description, Category, FormName, CreatedBy, CreatedAt)
+        OUTPUT INSERTED.PermissionID AS PermissionId
+        VALUES (@name, @description, @category, @form, @createdBy, GETDATE())
+      `);
+    return { id: inserted.recordset[0].PermissionId, message: 'تم حفظ الصلاحية' };
+  }
+  const updated = await request
+    .input('id', sql.Int, id)
+    .query(`
+      UPDATE Permissions SET
+        PermissionName = @name, FormName = @form,
+        Category = @category, Description = @description
+      OUTPUT INSERTED.PermissionID AS PermissionId
+      WHERE PermissionID = @id
+    `);
+  if (!updated.recordset.length) throw catalogError('الصلاحية غير موجودة.');
+  return { id, message: 'تم حفظ الصلاحية' };
+}
+
+async function deletePermission(permissionId) {
+  const pool = await connectDB();
+  const id = Number(permissionId);
+  const usage = await pool.request()
+    .input('id', sql.Int, id)
+    .query(`SELECT COUNT(DISTINCT UserID) AS C FROM UserPermissions
+            WHERE PermissionID = @id`);
+  const count = usage.recordset[0].C;
+  if (count > 0) {
+    throw catalogError(
+      `لا يمكن حذف صلاحية مرتبطة بمستخدمين. مرتبطة بـ ${count} مستخدم. أزل الربط أولًا من شاشة ربط الصلاحيات.`,
+    );
+  }
+  const deleted = await pool.request()
+    .input('id', sql.Int, id)
+    .query('DELETE FROM Permissions OUTPUT DELETED.PermissionID AS PermissionId WHERE PermissionID = @id');
+  if (!deleted.recordset.length) throw catalogError('الصلاحية غير موجودة.');
+  return { message: 'تم حذف الصلاحية' };
+}
+
+// نسخ صلاحيات مستخدم لآخر واستبدالها كاملة — مرآة
+// «نسخ من مستخدم» ثم «نسخ واستبدال» في ManagePermissions.
+async function copyUserPermissions(sourceUserId, targetUserId, assignedBy) {
+  const source = await getUserPermissions(sourceUserId);
+  await replaceUserPermissions(targetUserId, source.map((p) => ({
+    permissionId: p.PermissionID,
+    canView: p.CanView === 1 || p.CanView === true,
+    canAdd: p.CanAdd === 1 || p.CanAdd === true,
+    canEdit: p.CanEdit === 1 || p.CanEdit === true,
+    canDelete: p.CanDelete === 1 || p.CanDelete === true,
+  })), assignedBy);
+  return { copied: source.length, message: 'تم نسخ الصلاحيات' };
+}
+
 module.exports = {
   getAllUsers,
   getUserById,
@@ -225,4 +319,7 @@ module.exports = {
   getAllPermissions,
   getUserPermissions,
   replaceUserPermissions,
+  savePermission,
+  deletePermission,
+  copyUserPermissions,
 };

@@ -1,0 +1,65 @@
+// Module C — مسارات مراجعة الجوب أوردر وورقته وأمر التنفيذ
+// والعينة الواحدة: كلها بجلسة صالحة، والبوابات الدقيقة داخل
+// المتحكم مرآةً لبلازور.
+const express = require('express');
+const multer = require('multer');
+const router = express.Router();
+const controller = require('./job-order.controller');
+const { authenticate } = require('../../core/auth.middleware');
+
+router.use(authenticate);
+
+// صورة عينة واحدة بحد بلازور (5 ميجابايت، JPG/PNG/WEBP).
+const uploadSample = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 2 },
+});
+
+function uploadMiddleware(fields) {
+  return (req, res, next) => {
+    const handler = fields.length === 1
+      ? uploadSample.single(fields[0].name)
+      : uploadSample.fields(fields);
+    handler(req, res, (err) => {
+      if (err) {
+        const message = err.code === 'LIMIT_FILE_SIZE'
+          ? 'حجم الصورة يتجاوز 5MB.'
+          : 'تعذر قراءة ملف الصورة.';
+        return res.status(400).json({ success: false, message });
+      }
+      return next();
+    });
+  };
+}
+
+// أوامر التنفيذ
+router.get('/execution-orders', controller.listExecutionOrders);
+router.get('/execution-orders/invoice/:invoiceId', controller.getExecutionOrder);
+router.post('/execution-orders/invoice/:invoiceId/approve',
+  uploadMiddleware([{ name: 'sampleImage', maxCount: 1 }]),
+  controller.approveExecution);
+router.post('/execution-orders/invoice/:invoiceId/request-change',
+  controller.requestChange);
+router.post('/execution-orders/invoice/:invoiceId/assign-execution',
+  controller.assignExecution);
+
+// مراجعة الجوب أوردر لكل فاتورة
+router.get('/review/invoice/:invoiceId', controller.getReview);
+router.post('/review/invoice/:invoiceId/entries', controller.addReviewEntry);
+router.post('/review/invoice/:invoiceId/reopen', controller.reopenReview);
+
+// ورقة أمر التشغيل
+router.get('/sheet/invoice/:invoiceId', controller.getSheet);
+
+// العينة الواحدة
+router.get('/samples/order/:orderId', controller.getSample);
+router.post('/samples/order/:orderId/deliver', controller.deliverSample);
+router.post('/samples/order/:orderId/send',
+  uploadMiddleware([
+    { name: 'veneer', maxCount: 1 },
+    { name: 'paint', maxCount: 1 },
+  ]),
+  controller.sendSample);
+router.post('/samples/order/:orderId/decide', controller.decideSample);
+
+module.exports = router;

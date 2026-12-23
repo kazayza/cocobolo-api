@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 const KINDS = new Set(['Visit', 'Delivery', 'SalesInvoice', 'ComplaintFollowUp']);
 const OUTCOMES = new Set([
@@ -533,9 +534,9 @@ function buildHistoryWhere(request, filters, auth, canViewAll) {
     clauses.push('f.Status = @status');
   }
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(250), `%${String(filters.search).trim()}%`);
-    clauses.push(`(f.ClientName LIKE @search OR f.Phone LIKE @search
-      OR f.Notes LIKE @search OR f.EmployeeNotes LIKE @search)`);
+    request.input('search', sql.NVarChar(250), likePattern(String(filters.search).trim()));
+    clauses.push(`(${normSql('f.ClientName')} LIKE @search OR ${normSql('f.Phone')} LIKE @search
+      OR ${normSql('f.Notes')} LIKE @search OR ${normSql('f.EmployeeNotes')} LIKE @search)`);
   }
   if (filters.feedbackId) {
     request.input('feedbackId', sql.Int, assertId(filters.feedbackId, 'معرّف الفيدباك'));

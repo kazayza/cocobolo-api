@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 const SQL_INT_MAX = 2147483647;
 
@@ -43,10 +44,10 @@ function buildWhere(request, filters = {}, { includeStatus = true } = {}) {
     clauses.push(`CAST(${dateColumn} AS DATE) <= @dateTo`);
   }
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
     clauses.push(`(
-      p.PartyName LIKE @search OR p.Phone LIKE @search
-      OR w.WarehouseName LIKE @search OR t.ReferenceNumber LIKE @search
+      ${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search
+      OR ${normSql('w.WarehouseName')} LIKE @search OR ${normSql('t.ReferenceNumber')} LIKE @search
       OR CAST(t.TransactionID AS NVARCHAR(30)) LIKE @search
     )`);
   }

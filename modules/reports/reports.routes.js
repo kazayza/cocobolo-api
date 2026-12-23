@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const controller = require('./reports.controller');
 const financial = require('./financial-reports.controller');
+const partyStatement = require('./party-statement.controller');
 const { authenticate, requirePolicy } = require('../../core/auth.middleware');
 const { reports } = require('../../shared/authorization.policy');
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
@@ -45,5 +46,17 @@ router.get('/cash-flow', requirePolicy(
 // (FinancialDashboard.razor:18) — تبقى على التوثيق وحده تحقيقًا للتطابق،
 // مع استبعاد المنشئين المحميين داخل الاستعلام لمن لا يملك رؤيتهم.
 router.get('/financial-dashboard', financial.getFinancialDashboard);
+
+// كشف حساب العملاء والموردين (قرار المالك 2026-12-22): الأدمن
+// ومدير الحسابات والمحاسب بصيغتي دوره فقط، خادميًا قبل أي رصيد —
+// مرآة AppAuthorization.CanViewPartyStatement في بلازور.
+const partyStatementGate = requirePolicy(
+  reports.canViewPartyStatement,
+  'كشف الحساب للأدمن ومدير الحسابات والمحاسب فقط.',
+);
+router.get('/party-statement/branches', partyStatementGate, partyStatement.getBranches);
+router.get('/party-statement/parties', partyStatementGate, partyStatement.searchParties);
+router.get('/party-statement/statement', partyStatementGate, partyStatement.getStatement);
+router.get('/party-statement/balances', partyStatementGate, partyStatement.getBalances);
 
 module.exports = router;

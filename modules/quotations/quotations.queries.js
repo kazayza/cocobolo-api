@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 const policy = require('../../shared/authorization.policy');
 
 const TIERS = new Set(['CClass', 'Premium', 'Elite']);
@@ -56,10 +57,10 @@ function normalizeTier(value) {
 function buildWhere(request, filters = {}, options = {}) {
   const clauses = ['1=1'];
   if (filters.search && String(filters.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filters.search).trim()}%`);
+    request.input('search', sql.NVarChar(200), likePattern(String(filters.search).trim()));
     clauses.push(`(
-      p.PartyName LIKE @search OR p.Phone LIKE @search
-      OR q.Notes LIKE @search OR q.ReferenceNumber LIKE @search
+      ${normSql('p.PartyName')} LIKE @search OR ${normSql('p.Phone')} LIKE @search
+      OR ${normSql('q.Notes')} LIKE @search OR ${normSql('q.ReferenceNumber')} LIKE @search
       OR CAST(q.QuotationID AS NVARCHAR(30)) LIKE @search
     )`);
   }
@@ -316,13 +317,13 @@ async function searchParties(search, limit = 30) {
   const safeSearch = String(search || '').trim();
   const safeLimit = Math.min(Math.max(intValue(limit, 30), 1), 100);
   const result = await pool.request()
-    .input('search', sql.NVarChar(200), `%${safeSearch}%`)
+    .input('search', sql.NVarChar(200), likePattern(safeSearch))
     .input('limit', sql.Int, safeLimit)
     .query(`
       SELECT TOP (@limit) PartyID, PartyName, Phone, Phone2, Address, City
       FROM Parties
       WHERE IsActive = 1 AND PartyType = 1
-        AND (PartyName LIKE @search OR Phone LIKE @search OR Phone2 LIKE @search)
+        AND (${normSql('PartyName')} LIKE @search OR ${normSql('Phone')} LIKE @search OR ${normSql('Phone2')} LIKE @search)
       ORDER BY PartyName
     `);
   return result.recordset;
@@ -363,7 +364,7 @@ async function getAvailableProducts(partyId, warehouseId = null, search = '') {
   const pool = await connectDB();
   const request = pool.request()
     .input('partyId', sql.Int, partyId)
-    .input('search', sql.NVarChar(200), `%${String(search || '').trim()}%`);
+    .input('search', sql.NVarChar(200), likePattern(String(search || '').trim()));
   const hasWarehouse = intValue(warehouseId) > 0;
   if (hasWarehouse) request.input('warehouseId', sql.Int, warehouseId);
   const result = await request.query(`
@@ -390,7 +391,7 @@ async function getAvailableProducts(partyId, warehouseId = null, search = '') {
       ORDER BY pi.CreatedAt DESC, pi.ProductImagesID DESC
     ) imageData
     WHERE (p.Customer = @partyId OR p.Customer IS NULL)
-      AND (p.ProductName LIKE @search OR p.ProductDescription LIKE @search
+      AND (${normSql('p.ProductName')} LIKE @search OR ${normSql('p.ProductDescription')} LIKE @search
            OR CAST(p.ProductID AS NVARCHAR(30)) LIKE @search)
       AND (p.Customer = @partyId OR ISNULL(stock.AvailableStock, 0) > 0)
     ORDER BY CASE WHEN p.Customer = @partyId THEN 0 ELSE 1 END, p.ProductName

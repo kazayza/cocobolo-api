@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 const payrollEngine = require('../payroll/payroll.queries');
 
 // ============================================================
@@ -71,10 +72,10 @@ function buildWhere(filter, req) {
     where += ` AND EXISTS (SELECT 1 FROM PayrollDetails d WHERE d.PayrollID = p.PayrollID AND d.PaymentType = 'Separate' AND d.DetailType = @paymentType)`;
   }
   if (filter.search) {
-    req.input('search', sql.NVarChar(100), `%${filter.search}%`);
-    where += ` AND (e.FullName LIKE @search OR e.Department LIKE @search OR p.Notes LIKE @search
+    req.input('search', sql.NVarChar(100), likePattern(filter.search));
+    where += ` AND (${normSql('e.FullName')} LIKE @search OR ${normSql('e.Department')} LIKE @search OR ${normSql('p.Notes')} LIKE @search
       OR EXISTS (SELECT 1 FROM PayrollDetails d WHERE d.PayrollID = p.PayrollID
-        AND (d.DetailDescription LIKE @search OR d.DetailType LIKE @search)))`;
+        AND (${normSql('d.DetailDescription')} LIKE @search OR ${normSql('d.DetailType')} LIKE @search)))`;
   }
   return where;
 }
@@ -270,7 +271,7 @@ async function getCashBalance(makeRequest, cashBoxId) {
 // Pending جديد؛ لا LoanDeduction على صف الدفعة إطلاقًا.
 // ============================================================
 async function payWithAllocations(payrollId, cashBoxId, allocations, auth) {
-  if (!payrollEngine.isPayrollReviewer(auth)) {
+  if (!payrollEngine.isPayrollPayer(auth)) {
     throw offError('ليس لديك صلاحية صرف الرواتب', 403);
   }
   if (!cashBoxId) throw offError('اختيار الخزينة مطلوب');

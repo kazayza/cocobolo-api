@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 // ═══════════════════════════════════════════════════════════════════
 // وحدة المدفوعات — مرآة Services/PaymentService.cs في بلازور:
@@ -181,11 +182,11 @@ async function getPayments(filter = {}) {
 
   const clauses = [`t.TransactionType = @type`, `p.PaymentMethod <> 'Advance'`];
   if (filter.search && String(filter.search).trim()) {
-    request.input('search', sql.NVarChar(200), `%${String(filter.search).trim()}%`);
+    request.input('search', sql.NVarChar(200), likePattern(String(filter.search).trim()));
     clauses.push(`(
-      t.ReferenceNumber LIKE @search
-      OR party.PartyName LIKE @search OR party.Phone LIKE @search OR party.Phone2 LIKE @search
-      OR (t.TransactionType = 'Purchase' AND empParty.PartyName LIKE @search)
+      ${normSql('t.ReferenceNumber')} LIKE @search
+      OR ${normSql('party.PartyName')} LIKE @search OR ${normSql('party.Phone')} LIKE @search OR ${normSql('party.Phone2')} LIKE @search
+      OR (t.TransactionType = 'Purchase' AND ${normSql('empParty.PartyName')} LIKE @search)
     )`);
   }
   if (filter.from) {

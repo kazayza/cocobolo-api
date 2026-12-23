@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 /**
  * Unified "My Follow-ups" — mirrors Blazor TaskService.GetTasksAsync merge:
@@ -136,10 +137,10 @@ async function getFollowUps(filters = {}) {
       where += ` AND i.CreatedAt >= @accessFromLead`;
     }
     if (search) {
-      req.input('qLead', sql.NVarChar(120), `%${search}%`);
+      req.input('qLead', sql.NVarChar(120), likePattern(search));
       where += ` AND (
-        l.FullName LIKE @qLead OR l.Phone LIKE @qLead OR l.Phone2 LIKE @qLead
-        OR i.Summary LIKE @qLead OR l.CampaignName LIKE @qLead OR l.City LIKE @qLead
+        ${normSql('l.FullName')} LIKE @qLead OR ${normSql('l.Phone')} LIKE @qLead OR ${normSql('l.Phone2')} LIKE @qLead
+        OR ${normSql('i.Summary')} LIKE @qLead OR ${normSql('l.CampaignName')} LIKE @qLead OR ${normSql('l.City')} LIKE @qLead
       )`;
     }
     try {
@@ -205,10 +206,10 @@ async function getFollowUps(filters = {}) {
       where += ` AND t.CreatedAt >= @accessFromTask`;
     }
     if (search) {
-      req.input('qTask', sql.NVarChar(120), `%${search}%`);
+      req.input('qTask', sql.NVarChar(120), likePattern(search));
       where += ` AND (
-        p.PartyName LIKE @qTask OR p.Phone LIKE @qTask
-        OR t.TaskDescription LIKE @qTask
+        ${normSql('p.PartyName')} LIKE @qTask OR ${normSql('p.Phone')} LIKE @qTask
+        OR ${normSql('t.TaskDescription')} LIKE @qTask
       )`;
     }
     try {

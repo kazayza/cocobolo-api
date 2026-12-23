@@ -1,4 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
+const { normSql, likePattern } = require('../../shared/arabic-search');
 
 async function getStats(){
   // مطابق 100% لـ EmployeeLoanService.GetStatsAsync في البلازور
@@ -28,7 +29,7 @@ async function getLoans(filter={}){
   const req = pool.request();
   let where="WHERE l.Status IS NOT NULL";
   if(filter.status && filter.status!=='all'){ req.input('status', sql.NVarChar(20), filter.status); where+=` AND l.Status=@status`; }
-  if(filter.search){ req.input('search', sql.NVarChar(100), `%${filter.search}%`); where+=` AND (e.FullName LIKE @search OR e.Department LIKE @search OR e.JobTitle LIKE @search)`; }
+  if(filter.search){ req.input('search', sql.NVarChar(100), likePattern(filter.search)); where+=` AND (${normSql('e.FullName')} LIKE @search OR ${normSql('e.Department')} LIKE @search OR ${normSql('e.JobTitle')} LIKE @search)`; }
   // فلتر الشهر — تطابق حرفي مع بلازور GetLoansAsync:52-57: شهر بداية
   // الخصم يساوي الشهر أو أي قسط من أقساط السلفة يقع في الشهر
   if(filter.month){ req.input('month', sql.NVarChar(7), filter.month); where+=` AND (l.StartDeductionMonth=@month OR EXISTS (SELECT 1 FROM LoanInstallments i WHERE i.LoanId=l.LoanId AND i.DeductionMonth=@month))`; }
@@ -46,7 +47,7 @@ async function getLoans(filter={}){
   `);
   const cntReq = pool.request();
   if(filter.status && filter.status!=='all') cntReq.input('status2', sql.NVarChar(20), filter.status);
-  if(filter.search) cntReq.input('search2', sql.NVarChar(100), `%${filter.search}%`);
+  if(filter.search) cntReq.input('search2', sql.NVarChar(100), likePattern(filter.search));
   if(filter.month) cntReq.input('month2', sql.NVarChar(7), filter.month);
   if(filter.branchId) cntReq.input('branchId2', sql.Int, parseInt(filter.branchId,10));
   let where2 = where.replace(/@status/g,'@status2').replace(/@search/g,'@search2').replace(/@month/g,'@month2').replace(/@branchId/g,'@branchId2');
@@ -617,8 +618,8 @@ async function getEmployeesLookup(search){
   const req = pool.request();
   let where = `WHERE (Status = N'نشط' OR Status = 'Active')`;
   if (search) {
-    req.input('search', sql.NVarChar(100), `%${String(search).trim()}%`);
-    where += ` AND FullName LIKE @search`;
+    req.input('search', sql.NVarChar(100), likePattern(String(search).trim()));
+    where += ` AND ${normSql('FullName')} LIKE @search`;
   }
   const rs = await req.query(`
     SELECT TOP 50 EmployeeID, EmployeeID AS EmployeeId, FullName, Department, JobTitle
