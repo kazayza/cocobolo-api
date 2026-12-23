@@ -133,9 +133,13 @@ const PENALTY_SELECT = `
          p.ComputedAmount, p.TargetMonth, p.Reason, p.Status,
          p.CreatedBy, p.ApprovedBy, p.CreatedAt, p.ApprovedAt,
          p.AppliedPayrollID,
-         e.FullName AS EmployeeName, e.DirectManagerID
+         e.FullName AS EmployeeName, e.DirectManagerID,
+         e.Department, e.JobTitle,
+         cu.FullName AS CreatedByName, au.FullName AS ApprovedByName
   FROM EmployeePenalties p
   INNER JOIN Employees e ON e.EmployeeID = p.EmployeeID
+  LEFT JOIN Users cu ON cu.UserID = p.CreatedBy
+  LEFT JOIN Users au ON au.UserID = p.ApprovedBy
 `;
 
 async function getPenaltyById(id) {
