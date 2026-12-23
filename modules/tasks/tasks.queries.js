@@ -783,6 +783,24 @@ async function resolveLinkedEntity(pool, entityType, entityId) {
       const party = await partyNameById(pool, row.PartyID);
       title = `عرض سعر ${row.ReferenceNumber || `#${entityId}`} — ${party}`;
     }
+  } else if (entityType === 'ProductionStage') {
+    // تكليف النظام لتنبيه تأخر المرحلة (يُنشأ في الويب): العنوان
+    // نفسه الذي يكتبه الويب، حتى لا يسقط الربط عند أي تعديل.
+    const res = await pool.request()
+      .input('id', sql.Int, entityId)
+      .query(`
+        SELECT s.StageName, pp.ExecutionOrderId, p.PartyName
+        FROM ProductionStages s
+        JOIN ProductionPlans pp ON pp.PlanId = s.PlanId
+        LEFT JOIN ExecutionOrders eo ON eo.ExecutionOrderId = pp.ExecutionOrderId
+        LEFT JOIN Transactions t ON t.TransactionID = eo.TransactionId
+        LEFT JOIN Parties p ON p.PartyID = t.PartyId
+        WHERE s.StageId = @id`);
+    if (res.recordset.length) {
+      const row = res.recordset[0];
+      const number = `EXE-${String(row.ExecutionOrderId || 0).padStart(5, '0')}`;
+      title = `${number} — ${row.StageName || ''} — ${row.PartyName || 'عميل'}`;
+    }
   } else if (entityType === 'Maintenance') {
     const res = await pool.request()
       .input('id', sql.Int, entityId)
