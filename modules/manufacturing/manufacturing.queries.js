@@ -18,8 +18,24 @@ async function planSelect(pool) {
 }
 
 async function planSelectInner(pool) {
-  const maintenance = await columnReady(pool, 'ProductionPlans', 'PlanKind')
-    && await columnReady(pool, 'ProductionPlans', 'MaintenanceId');
+  // لا يكفي وجود عمودي الخطة: الاستعلام يلمس أعمدة أمر الصيانة
+  // كلها، وغياب أي منها (سكربت لم يُشغَّل بعد) كان يُسقط قائمة
+  // خطط الإنتاج كلها بخطأ عمود بدل عرض خطط الإنتاج وحدها.
+  const maintenanceColumns = [
+    'MaintenanceId', 'PartyId', 'IssueDescription', 'CostBearer',
+    'Status', 'DueDate', 'IsVoided',
+  ];
+  let maintenance = await columnReady(pool, 'ProductionPlans', 'PlanKind')
+    && await columnReady(pool, 'ProductionPlans', 'MaintenanceId')
+    && await tableReady(pool, 'DeliveryMaintenanceItems');
+  if (maintenance) {
+    for (const column of maintenanceColumns) {
+      if (!await columnReady(pool, 'DeliveryMaintenanceItems', column)) {
+        maintenance = false;
+        break;
+      }
+    }
+  }
   if (!maintenance) {
     return {
       maintenance: false,
