@@ -793,6 +793,7 @@ async function maintenancePiece(pool, maintenanceId) {
 }
 
 async function stageImages(pool, stageId, imageKind) {
+  const hasContent = await columnReady(pool, 'ProductionStageImages', 'ImageContent');
   const result = await pool.request()
     .input('stageId', sql.Int, stageId)
     .input('kind', sql.NVarChar(20), imageKind)
@@ -802,7 +803,8 @@ async function stageImages(pool, stageId, imageKind) {
              ComponentId AS componentId, ComponentName AS componentName,
              FileName AS fileName, OriginalFileName AS originalFileName,
              FileSize AS fileSize, MimeType AS mimeType,
-             UploadedBy AS uploadedBy, UploadedAt AS uploadedAt
+             UploadedBy AS uploadedBy, UploadedAt AS uploadedAt,
+             ${hasContent ? 'CASE WHEN ImageContent IS NULL THEN 0 ELSE 1 END' : '0'} AS hasContent
       FROM ProductionStageImages
       WHERE StageId = @stageId AND ImageKind = @kind
       ORDER BY UploadedAt, ImageId`);
@@ -810,6 +812,7 @@ async function stageImages(pool, stageId, imageKind) {
 }
 
 async function getImage(pool, imageId) {
+  const hasContent = await columnReady(pool, 'ProductionStageImages', 'ImageContent');
   const result = await pool.request()
     .input('imageId', sql.Int, imageId)
     .query(`
@@ -818,7 +821,8 @@ async function getImage(pool, imageId) {
              ComponentId AS componentId, ComponentName AS componentName,
              FileName AS fileName, OriginalFileName AS originalFileName,
              FileSize AS fileSize, MimeType AS mimeType,
-             UploadedBy AS uploadedBy, UploadedAt AS uploadedAt
+             UploadedBy AS uploadedBy, UploadedAt AS uploadedAt,
+             ${hasContent ? 'ImageContent' : 'CAST(NULL AS VARBINARY(MAX))'} AS imageContent
       FROM ProductionStageImages
       WHERE ImageId = @imageId`);
   return result.recordset[0] || null;

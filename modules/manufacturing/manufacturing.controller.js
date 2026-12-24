@@ -1549,10 +1549,10 @@ async function deleteMaterial(req, res) {
 }
 
 // ─── صور المرحلة ─────────────────────────────────────────────
-// التخزين كبلازور: ملف خارج مجلد الويب + صف في ProductionStageImages،
-// وبنفس التخطيط {stageId}/{guid.ext}. الجذر من STAGE_IMAGES_DIR
-// (مجلد مشترك/مزامَن مع App_Data/stage-images في بلازور)، وافتراضيًا
-// App_Data/stage-images تحت مجلد تشغيل الواجهة.
+// التخزين الأصلي محتوى الصورة في ProductionStageImages.ImageContent
+// بقاعدة البيانات المشتركة، حتى يراه الويب والموبايل معًا رغم اختلاف
+// الخادمين. الملف المحلي نسخة توافق اختيارية فقط، والصور القديمة
+// تُرحَّل منه إلى قاعدة البيانات عند أول قائمة/فتح من هذا الخادم.
 function stageImagesRoot() {
   return process.env.STAGE_IMAGES_DIR
     || path.join(process.cwd(), 'App_Data', 'stage-images');
@@ -1564,6 +1564,24 @@ function imageFilePath(stageId, fileName) {
     String(Number(stageId)),
     path.basename(String(fileName || '')),
   );
+}
+
+async function backfillImageContent(pool, image) {
+  if (!image || image.hasContent || image.imageContent?.length) return null;
+  if (!(await queries.columnReady(pool, 'ProductionStageImages', 'ImageContent'))) return null;
+  let content;
+  try {
+    content = await fs.promises.readFile(imageFilePath(image.stageId, image.fileName));
+  } catch (_) {
+    return null;
+  }
+  await pool.request()
+    .input('imageId', sql.Int, image.imageId)
+    .input('content', sql.VarBinary(sql.MAX), content)
+    .query(`UPDATE ProductionStageImages
+            SET ImageContent = @content
+            WHERE ImageId = @imageId AND ImageContent IS NULL`);
+  return content;
 }
 
 function canViewImages(auth, stage) {
@@ -1609,6 +1627,13 @@ async function listImages(req, res) {
         : queries.stagePieces(pool, stage.executionOrderId),
       queries.stageImages(pool, stageId, kind),
     ]);
+    // استرجاع صور رُفعت من الموبايل قبل التخزين المشترك: ملفها هنا
+    // على خادم الواجهة، فيُنسخ لقاعدة البيانات ليراه الويب.
+    for (const image of images) {
+      try { await backfillImageContent(pool, image); } catch (err) {
+        console.error('manufacturing stage image backfill:', err.message);
+      }
+    }
     const slots = pieces.map((piece) => ({
       slotKey: logic.slotKeyOf(piece.productId, piece.componentId),
       slotName: piece.componentId != null
@@ -1688,13 +1713,11 @@ async function uploadImage(req, res) {
       return fail(res, 409, `بلغت المرحلة الحد الأقصى للصور (${MAX_IMAGES_PER_STAGE}).`);
     }
     const storedName = `${crypto.randomUUID().replace(/-/g, '')}${ext}`;
-    const folder = path.join(stageImagesRoot(), String(stageId));
-    await fs.promises.mkdir(folder, { recursive: true });
-    const fullPath = path.join(folder, storedName);
-    await fs.promises.writeFile(fullPath, file.buffer);
+    const fullPath = imageFilePath(stageId, storedName);
+    const hasContent = await queries.columnReady(pool, 'ProductionStageImages', 'ImageContent');
     let imageId;
     try {
-      const result = await pool.request()
+      const request = pool.request()
         .input('stageId', sql.Int, stageId)
         .input('kind', sql.NVarChar(20), kind)
         .input('productId', sql.Int, piece.productId)
@@ -1705,21 +1728,25 @@ async function uploadImage(req, res) {
         .input('originalFileName', sql.NVarChar(300), originalName.slice(0, 300))
         .input('fileSize', sql.BigInt, file.buffer.length)
         .input('mimeType', sql.NVarChar(100), mimeType)
-        .input('uploadedBy', sql.NVarChar(100), auth.username)
-        .query(`
+        .input('uploadedBy', sql.NVarChar(100), auth.username);
+      if (hasContent) request.input('content', sql.VarBinary(sql.MAX), file.buffer);
+      const result = await request.query(`
           INSERT INTO ProductionStageImages
             (StageId, ImageKind, ProductId, ProductName, ComponentId,
              ComponentName, FileName, OriginalFileName, FileSize, MimeType,
-             UploadedBy, UploadedAt)
+             UploadedBy, UploadedAt${hasContent ? ', ImageContent' : ''})
           OUTPUT INSERTED.ImageId AS imageId
           VALUES (@stageId, @kind, @productId, @productName, @componentId,
                   @componentName, @fileName, @originalFileName, @fileSize,
-                  @mimeType, @uploadedBy, GETDATE())`);
+                  @mimeType, @uploadedBy, GETDATE()${hasContent ? ', @content' : ''})`);
       imageId = result.recordset[0]?.imageId;
     } catch (err) {
-      try { await fs.promises.unlink(fullPath); } catch (_) { /* لا ملف */ }
       throw err;
     }
+    try {
+      await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
+      await fs.promises.writeFile(fullPath, file.buffer);
+    } catch (_) { /* قاعدة البيانات هي الأصل المشترك */ }
     await notifyIfComplete(pool, stageId, auth.username);
     const created = await queries.getImage(pool, imageId);
     return ok(res, { image: shapeImage(created) }, 'تم إرفاق صورة المرحلة.', 201);
@@ -1770,12 +1797,13 @@ async function imageContent(req, res) {
     if (!canViewImages(req.auth, stage)) {
       return fail(res, 403, 'غير مصرح لك بعرض صور هذه المرحلة.');
     }
-    let content;
-    try {
-      content = await fs.promises.readFile(imageFilePath(image.stageId, image.fileName));
-    } catch (_) {
+    let content = image.imageContent?.length ? image.imageContent : null;
+    if (!content) {
+      try { content = await backfillImageContent(pool, image); } catch (_) { content = null; }
+    }
+    if (!content) {
       return fail(res, 404,
-        'ملف الصورة غير موجود على خادم الواجهة. يلزم ضبط مجلد صور المراحل المشترك مع بلازور.');
+        'محتوى الصورة غير موجود في قاعدة البيانات ولا على خادم الواجهة.');
     }
     res.set('Content-Type', image.mimeType || 'application/octet-stream');
     res.set('X-Content-Type-Options', 'nosniff');
