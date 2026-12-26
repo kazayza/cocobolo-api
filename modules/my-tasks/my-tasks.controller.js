@@ -28,7 +28,8 @@ async function getMyTasks(req, res) {
     return successResponse(res, data);
   } catch (err) {
     console.error('my-tasks.getMyTasks:', err);
-    return errorResponse(res, 'فشل تحميل مهامي', 500, err.message);
+    // لا err.message خام للعميل؛ التفاصيل في سجل الخادم أعلاه.
+    return errorResponse(res, 'فشل تحميل مهامي', 500);
   }
 }
 

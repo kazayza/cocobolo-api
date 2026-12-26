@@ -7,6 +7,9 @@ const {
   resolveBranchScope,
   isOpenStatus,
   refForTask,
+  sourceTypeForTask,
+  materialVisibility,
+  sourceTabMatch,
 } = require('./my-tasks.scope');
 
 test('parseTab: الافتراضي all والقيم الغريبة مرفوضة', () => {
@@ -23,6 +26,7 @@ test('أدمن/مدير عام: كل الفروع، وbranchId فلتر اختي
       filterBranchId: null,
       scopeBranchId: null,
       isBranchManager: false,
+      canBranch: true,
     },
   );
   const filtered = resolveBranchScope({
@@ -59,19 +63,31 @@ test('مدير عدة فروع: الفلتر داخل فروعه فقط', () => 
   assert.equal(outside.scopeBranchId, null);
 });
 
-test('موظف عادي: فرعه فقط وbranchId يُتجاهل', () => {
+test('موظف عادي: لا تبويب فرع ولا مهام زملاء وbranchId يُتجاهل', () => {
   const scope = resolveBranchScope({
     ownBranchId: 5, requestedBranchId: 6,
   });
-  assert.deepEqual(scope.allowedBranchIds, [5]);
+  assert.deepEqual(scope.allowedBranchIds, []);
   assert.equal(scope.filterBranchId, null);
-  assert.equal(scope.scopeBranchId, 5);
+  assert.equal(scope.scopeBranchId, null);
+  assert.equal(scope.canBranch, false);
+});
+
+test('مدير فرع فعلي وأدمن: canBranch فقط لهما', () => {
+  assert.equal(
+    resolveBranchScope({ managedBranchIds: [3] }).canBranch, true,
+  );
+  assert.equal(
+    resolveBranchScope({ canSeeAllBranches: true }).canBranch, true,
+  );
+  assert.equal(resolveBranchScope({ ownBranchId: 3 }).canBranch, false);
 });
 
 test('بلا فرع ولا إدارة: نطاق فرع فارغ لا كل الفروع', () => {
   const scope = resolveBranchScope({ requestedBranchId: 1 });
   assert.deepEqual(scope.allowedBranchIds, []);
   assert.equal(scope.scopeBranchId, null);
+  assert.equal(scope.canBranch, false);
 });
 
 test('isOpenStatus: المكتملة والملغية فقط مغلقتان', () => {
@@ -95,4 +111,45 @@ test('refForTask: العام لتفاصيله والنظام لمستنده', ()
     refForTask({ source: 'system', id: 12 }),
     { refType: 'task', refId: 12, route: 'task-details' },
   );
+});
+
+test('sourceTypeForTask: نوع واضح لكل مصدر', () => {
+  assert.equal(sourceTypeForTask({ source: 'general' }), 'generalTask');
+  assert.equal(
+    sourceTypeForTask({ source: 'system', linkedEntityType: 'JobOrder' }),
+    'jobOrder',
+  );
+  assert.equal(
+    sourceTypeForTask({ source: 'system', opportunityId: 3 }),
+    'opportunity',
+  );
+  assert.equal(sourceTypeForTask({ source: 'system' }), 'crmTask');
+});
+
+test('materialVisibility: قاعدة الخامات بالدور وحده', () => {
+  assert.deepEqual(materialVisibility({ isFactory: true }),
+    { purchase: true, issue: true });
+  assert.deepEqual(materialVisibility({ isStorekeeper: true }),
+    { purchase: false, issue: true });
+  assert.deepEqual(materialVisibility({ isAccountant: true }),
+    { purchase: true, issue: true });
+  // مبيعات/معرض: لا شيء، ولو مدير فرع أو مدير مباشر (لا مدخل لهما هنا).
+  assert.deepEqual(materialVisibility({}),
+    { purchase: false, issue: false });
+});
+
+test('sourceTabMatch: دوري لي، وفريقي وفرعي بالنطاق فقط', () => {
+  const ctx = {
+    employeeId: 1, canTeam: true, teamIds: [2],
+    branchScope: { canBranch: true, filterBranchId: null, allowedBranchIds: [3] },
+  };
+  const role = { roleMine: true, assignees: [], assigneeBranchIds: [] };
+  assert.equal(sourceTabMatch(role, 'all', ctx), true);
+  assert.equal(sourceTabMatch(role, 'general', ctx), false);
+  const team = { assignees: [{ id: 2 }], assigneeBranchIds: [9] };
+  assert.equal(sourceTabMatch(team, 'team', ctx), true);
+  assert.equal(sourceTabMatch(team, 'branch', ctx), false);
+  const branch = { assignees: [{ id: 7 }], assigneeBranchIds: [3] };
+  assert.equal(sourceTabMatch(branch, 'branch', ctx), true);
+  assert.equal(sourceTabMatch(branch, 'all', ctx), false);
 });

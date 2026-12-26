@@ -6,8 +6,9 @@
 //     ويقدران على فلترة أي فرع بـ branchId أو الكل بلا فلتر.
 //   - مدير الفرع (Branches.ManagerEmployeeID = موظف الجلسة) مقيد
 //     بالفرع/الفروع التي يديرها؛ branchId غريب يُتجاهل ولا يوسّع.
-//   - غيرهما مقيد بفرع موظفه (Employees.BranchID)؛ branchId يُتجاهل.
-//   - بلا فرع ولا إدارة فرع: نطاق فرع فارغ (لا مهام فرع)، لا الكل.
+//   - الموظف العادي لا تبويب فرع له أصلًا (canBranch=false) ولا يرى
+//     مهام زملائه في فرعه في أي تبويب أو عدّاد؛ فرع موظفه لا يمنح
+//     رؤية فرع. بلا إدارة فرع: نطاق فرع فارغ، لا الكل.
 // ════════════════════════════════════════════════════════════════════
 
 const TABS = ['all', 'system', 'general', 'team', 'branch'];
@@ -39,6 +40,8 @@ function cleanIds(ids) {
 //  filterBranchId:   فلتر فرع واحد داخل النطاق المسموح أو null.
 //  scopeBranchId:    فرع النطاق الواحد إن وُجد (للعرض في scope).
 //  isBranchManager:  هل يدير فرعًا واحدًا على الأقل؟
+//  canBranch:        هل له تبويب «فرعي» أصلًا؟ (أدمن/مدير عام أو
+//                    مدير فرع فعلي فقط)
 function resolveBranchScope({
   canSeeAllBranches,
   managedBranchIds,
@@ -56,6 +59,7 @@ function resolveBranchScope({
       filterBranchId: requested,
       scopeBranchId: requested,
       isBranchManager,
+      canBranch: true,
     };
   }
 
@@ -71,23 +75,18 @@ function resolveBranchScope({
       scopeBranchId: filterBranchId
         || (managed.length === 1 ? managed[0] : null),
       isBranchManager,
+      canBranch: true,
     };
   }
 
-  if (own) {
-    return {
-      allowedBranchIds: [own],
-      filterBranchId: null,
-      scopeBranchId: own,
-      isBranchManager,
-    };
-  }
-
+  // ownBranchId لا يمنح رؤية فرع: الموظف العادي لا يرى مهام زملائه.
+  void own;
   return {
     allowedBranchIds: [],
     filterBranchId: null,
     scopeBranchId: null,
     isBranchManager,
+    canBranch: false,
   };
 }
 
@@ -118,11 +117,80 @@ function refForTask(row) {
   return { refType: 'task', refId: row.id, route: 'task-details' };
 }
 
+
+// نوع مصدر واضح للفرونت يفتح به الشاشة الأصلية. مصدر النظام
+// الحالي صف CRM_Tasks؛ نوعه الفرعي من ربطه المخزن كما هو،
+// والتكليف العام نوعه generalTask ومسؤوله واحد دائمًا.
+const LINKED_SOURCE_TYPES = {
+  joborder: 'jobOrder',
+  invoice: 'invoice',
+  delivery: 'delivery',
+  quotation: 'quotation',
+  productionstage: 'productionStage',
+  maintenance: 'maintenance',
+  complaint: 'complaint',
+  opportunity: 'opportunity',
+  lead: 'lead',
+  client: 'client',
+};
+
+function sourceTypeForTask(row) {
+  if (row.source === 'general') return 'generalTask';
+  const linked = String(row.linkedEntityType || '')
+    .toLowerCase().replace(/[\s_-]+/g, '');
+  if (LINKED_SOURCE_TYPES[linked]) return LINKED_SOURCE_TYPES[linked];
+  if (row.opportunityId) return 'opportunity';
+  if (row.leadId) return 'lead';
+  if (row.partyId) return 'client';
+  return 'crmTask';
+}
+
+// قاعدة الخامات (قرار بيومى): طلبات الشراء للمصنع ومدير الحسابات
+// والأدمن والمحاسب فقط، والصرف يزيد عليه أمين المخزن. المعرض
+// والمبيعات محجوبان حتى لو مدير فرع أو مدير مباشر — البوابة بالدور
+// وحده وتُفرض خادميًا في الاستعلام والعدّاد معًا.
+function materialVisibility({
+  isAdmin, isAccountManager, isAccountant, isFactory, isStorekeeper,
+} = {}) {
+  const purchase = Boolean(
+    isAdmin || isAccountManager || isAccountant || isFactory,
+  );
+  return { purchase, issue: purchase || Boolean(isStorekeeper) };
+}
+
+// ترشيح بنود المصادر الأصلية بنفس نطاق التبويبات: أنا (مسند أو
+// مهمة دوري/اعتماد أدمن) في الكل/النظام، فريقي بمسؤولي الفريق،
+// فرعي بفروع المسؤولين داخل النطاق والفلتر. البحث نصي بسيط.
+function sourceTabMatch(item, tab, ctx) {
+  const ids = item.assignees.map((a) => a.id).filter(Boolean);
+  const mine = item.roleMine || ids.includes(ctx.employeeId);
+  switch (tab) {
+    case 'system': return mine;
+    case 'general': return false;
+    case 'team':
+      return ctx.canTeam && ids.some((id) => ctx.teamIds.includes(id));
+    case 'branch': {
+      if (!ctx.branchScope.canBranch) return false;
+      const branches = item.assigneeBranchIds;
+      if (ctx.branchScope.filterBranchId) {
+        return branches.includes(ctx.branchScope.filterBranchId);
+      }
+      if (ctx.branchScope.allowedBranchIds === null) return branches.length > 0;
+      return branches.some((b) => ctx.branchScope.allowedBranchIds.includes(b));
+    }
+    case 'all':
+    default: return mine;
+  }
+}
+
 module.exports = {
+  sourceTabMatch,
   TABS,
   parseTab,
   parsePositiveInt,
   resolveBranchScope,
   isOpenStatus,
   refForTask,
+  sourceTypeForTask,
+  materialVisibility,
 };

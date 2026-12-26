@@ -1,8 +1,11 @@
 const { sql, connectDB } = require('../../core/database');
 const policy = require('../../shared/authorization.policy');
 const crmScope = require('../../shared/crm-scope');
+const { loadSourceItems, tableReady } = require('./my-tasks.sources');
 const { normSql, likePattern } = require('../../shared/arabic-search');
-const { resolveBranchScope, refForTask } = require('./my-tasks.scope');
+const {
+  resolveBranchScope, refForTask, sourceTypeForTask, sourceTabMatch,
+} = require('./my-tasks.scope');
 
 // ════════════════════════════════════════════════════════════════════
 //  «مهامي» الموحدة — تجميع قراءة فقط فوق الموجود فعلًا، بلا جداول
@@ -14,10 +17,11 @@ const { resolveBranchScope, refForTask } = require('./my-tasks.scope');
 //     (AssignedTo مفرد في المخطط القائم)؛ assignees مصفوفة حتى
 //     يستوعب العقد تعددًا مستقبليًا، وتظهر المهمة تحت فرع مسؤولها.
 //   - فرع المستند عمود منفصل يُشتق من المستند المرتبط حيث توجد
-//     بيانات حقيقية: Transactions.BranchId للفاتورة/التسليمة/أمر
-//     التشغيل، وفرع مخزن عرض السعر، وفرع معاملة أمر تنفيذ مرحلة
-//     الإنتاج. لا فرع معروفًا للعميل/الفرصة/الليد/الصيانة في
-//     المخطط الحالي فيعود null صراحة بدل اختراع قيمة.
+//     بيانات حقيقية: Transactions.BranchID للفاتورة/التسليمة/أمر
+//     التشغيل، وQuotations.BranchID نفسه لعرض السعر (لا فرع
+//     مخزنه)، وفرع معاملة أمر تنفيذ مرحلة الإنتاج. فرع الفرصة من
+//     مصدرها الأصلي لم يُتحقق منه بعد في كود الفرص فيعود null
+//     صراحة بدل اختراع قيمة حتى يُراجع المصدر.
 //   - الفريق = التسلسل الإداري تحت الموظف عبر Employees.
 //     DirectManagerID (مباشرون ومن تحتهم، بلا الموظف نفسه).
 //   - مدير الفرع = Branches.ManagerEmployeeID؛ لا دور BranchManager
@@ -37,14 +41,20 @@ const OPEN_EXPR = `CASE WHEN UPPER(ISNULL(t.Status, N''))
 // فرع المستند المرتبط (انظر الترويسة) — null حيث لا بيانات فرع.
 const DOCUMENT_BRANCH_EXPR = `CASE
   WHEN t.LinkedEntityType IN (N'Invoice', N'Delivery', N'JobOrder')
-    THEN (SELECT tr.BranchId FROM Transactions tr
+    THEN (SELECT tr.BranchID FROM Transactions tr
           WHERE tr.TransactionID = t.LinkedEntityId)
+  WHEN t.LinkedEntityType = N'Opportunity' OR t.OpportunityID IS NOT NULL
+    THEN (SELECT TOP 1 e2.BranchID FROM SalesOpportunities so
+          INNER JOIN Quotations qt ON qt.PartyID = so.PartyID
+            AND qt.Status = 'Accepted'
+          LEFT JOIN Employees e2 ON e2.EmployeeID = qt.EmpId
+          WHERE so.OpportunityID = COALESCE(t.OpportunityID, t.LinkedEntityId)
+          ORDER BY qt.QuotationID DESC)
   WHEN t.LinkedEntityType = N'Quotation'
-    THEN (SELECT w.BranchID FROM Quotations q
-          LEFT JOIN Warehouses w ON w.WarehouseID = q.WarehouseID
+    THEN (SELECT q.BranchID FROM Quotations q
           WHERE q.QuotationID = t.LinkedEntityId)
   WHEN t.LinkedEntityType = N'ProductionStage'
-    THEN (SELECT tr.BranchId FROM ProductionStages s
+    THEN (SELECT tr.BranchID FROM ProductionStages s
           JOIN ProductionPlans pp ON pp.PlanId = s.PlanId
           LEFT JOIN ExecutionOrders eo
             ON eo.ExecutionOrderId = pp.ExecutionOrderId
@@ -95,7 +105,10 @@ function bindVisibility(request, ctx) {
   return request
     .input('empId', sql.Int, ctx.employeeId)
     .input('canSeeSystem', sql.Bit, ctx.canSeeSystem ? 1 : 0)
-    .input('accessFrom', sql.DateTime, ctx.accessFrom);
+    .input('accessFrom', sql.DateTime, ctx.accessFrom)
+    .input('canTeam', sql.Bit, ctx.canTeam ? 1 : 0)
+    .input('canBranch', sql.Bit, ctx.branchScope.canBranch ? 1 : 0)
+    .input('userName', sql.NVarChar(100), ctx.username || '');
 }
 
 // شرط تبويب «فرعي» داخل النطاق المحسوم خادميًا. allowedBranchIds
@@ -116,19 +129,42 @@ function branchCondition(request, branchScope, { withFilter }) {
   return `e.BranchID IN (${names.join(', ')})`;
 }
 
-function tabCondition(request, tab, branchScope) {
+// علاقات التكليف العام: مسند إليّ أو أنشأته (CreatedBy=اسم المستخدم)
+// أو ذُكرت فيه بتعليق (TaskCommentMentions إن وُجد جدولها).
+function generalRelation(ctx) {
+  const mentioned = ctx.mentionsReady
+    ? `OR EXISTS (SELECT 1 FROM TaskCommentMentions m
+        INNER JOIN TaskComments c ON c.Id = m.CommentId
+        WHERE c.TaskId = t.TaskID AND m.MentionedEmployeeId = @empId)`
+    : '';
+  return `(t.AssignedTo = @empId
+    OR LOWER(ISNULL(t.CreatedBy, N'')) = LOWER(@userName) ${mentioned})`;
+}
+function mineCondition(ctx) {
+  return `(t.AssignedTo = @empId
+    OR (${SOURCE_EXPR} = N'general' AND ${generalRelation(ctx)}))`;
+}
+
+function tabCondition(request, tab, ctx) {
+  const { branchScope } = ctx;
   switch (tab) {
     case 'system':
       return `t.AssignedTo = @empId AND ${SOURCE_EXPR} = N'system'`;
     case 'general':
-      return `t.AssignedTo = @empId AND ${SOURCE_EXPR} = N'general'`;
+      return `${generalRelation(ctx)} AND ${SOURCE_EXPR} = N'general'`;
     case 'team':
-      return 't.AssignedTo IN (SELECT EmployeeID FROM Team)';
+      // بلا مرؤوسين لا فريق أصلًا، حتى لو طُلب التبويب مباشرة.
+      return ctx.canTeam
+        ? 't.AssignedTo IN (SELECT EmployeeID FROM Team)'
+        : '1 = 0';
     case 'branch':
-      return branchCondition(request, branchScope, { withFilter: true });
+      // غير مدير فرع فعلي/أدمن/مدير عام: لا مهام زملاء إطلاقًا.
+      return branchScope.canBranch
+        ? branchCondition(request, branchScope, { withFilter: true })
+        : '1 = 0';
     case 'all':
     default:
-      return 't.AssignedTo = @empId';
+      return mineCondition(ctx);
   }
 }
 
@@ -143,8 +179,9 @@ async function loadScopeContext(pool, auth, requestedBranchId) {
 
   let ownBranchId = null;
   let managedBranchIds = [];
+  let canTeam = false;
   if (employeeId > 0) {
-    const [own, managed] = await Promise.all([
+    const [own, managed, subordinates] = await Promise.all([
       pool.request()
         .input('empId', sql.Int, employeeId)
         .query('SELECT BranchID FROM Employees WHERE EmployeeID = @empId'),
@@ -153,11 +190,26 @@ async function loadScopeContext(pool, auth, requestedBranchId) {
         .query(`SELECT BranchID FROM Branches
           WHERE ManagerEmployeeID = @empId AND IsActive = 1
           ORDER BY BranchNameAr`),
+      // الفريق لمن له مرؤوس مباشر واحد على الأقل فقط.
+      pool.request()
+        .input('empId', sql.Int, employeeId)
+        .query(`SELECT TOP 1 EmployeeID FROM Employees
+          WHERE DirectManagerID = @empId AND EmployeeID <> @empId`),
     ]);
     ownBranchId = own.recordset[0]?.BranchID ?? null;
     managedBranchIds = managed.recordset.map((r) => r.BranchID);
+    canTeam = subordinates.recordset.length > 0;
   }
 
+  let teamIds = [];
+  if (employeeId > 0 && canTeam) {
+    const team = await pool.request()
+      .input('empId', sql.Int, employeeId)
+      .query(`${TEAM_CTE} SELECT EmployeeID FROM Team OPTION (MAXRECURSION 100)`);
+    teamIds = team.recordset.map((r) => r.EmployeeID);
+  }
+  const mentionsReady = await tableReady(pool, sql, 'TaskCommentMentions')
+    && await tableReady(pool, sql, 'TaskComments');
   const branchScope = resolveBranchScope({
     canSeeAllBranches,
     managedBranchIds,
@@ -169,6 +221,10 @@ async function loadScopeContext(pool, auth, requestedBranchId) {
     employeeId,
     canSeeAllBranches,
     canSeeSystem: policy.crm.tasks.canView(auth),
+    canTeam,
+    teamIds,
+    username: auth?.username || '',
+    mentionsReady,
     accessFrom: crmScope.getCrmAccessFrom(auth),
     branchScope,
   };
@@ -203,14 +259,16 @@ async function loadCounts(pool, ctx) {
   const result = await request.query(`
     ${TEAM_CTE}
     SELECT
-      SUM(CASE WHEN t.AssignedTo = @empId THEN 1 ELSE 0 END) AS allCount,
+      SUM(CASE WHEN ${mineCondition(ctx)} THEN 1 ELSE 0 END) AS allCount,
       SUM(CASE WHEN t.AssignedTo = @empId
         AND ${SOURCE_EXPR} = N'system' THEN 1 ELSE 0 END) AS systemCount,
-      SUM(CASE WHEN t.AssignedTo = @empId
+      SUM(CASE WHEN ${generalRelation(ctx)}
         AND ${SOURCE_EXPR} = N'general' THEN 1 ELSE 0 END) AS generalCount,
-      SUM(CASE WHEN t.AssignedTo IN (SELECT EmployeeID FROM Team)
+      SUM(CASE WHEN @canTeam = 1
+        AND t.AssignedTo IN (SELECT EmployeeID FROM Team)
         THEN 1 ELSE 0 END) AS teamCount,
-      SUM(CASE WHEN ${branch} THEN 1 ELSE 0 END) AS branchCount
+      SUM(CASE WHEN @canBranch = 1 AND (${branch})
+        THEN 1 ELSE 0 END) AS branchCount
     ${baseFrom()}
     ${visibilityWhere()}
       AND ${OPEN_EXPR} = 1
@@ -245,7 +303,15 @@ function mapItem(row) {
   });
   return {
     id: row.TaskID,
+    itemKey: `${source}:${row.TaskID}`,
     source,
+    sourceType: sourceTypeForTask({
+      source,
+      linkedEntityType: row.LinkedEntityType ?? null,
+      opportunityId: row.OpportunityID ?? null,
+      leadId: row.LeadID ?? null,
+      partyId: row.PartyID ?? null,
+    }),
     title: row.LinkedEntityTitle
       || row.ClientName
       || row.LeadName
@@ -263,6 +329,9 @@ function mapItem(row) {
     assigneeBranchNames: [...new Set(
       assignees.map((a) => a.branchName).filter(Boolean),
     )],
+    assigneeBranchIds: [...new Set(
+      assignees.map((a) => a.branchId).filter(Boolean),
+    )],
     documentBranchId: row.DocumentBranchId ?? null,
     documentBranchName: row.DocumentBranchName ?? null,
     refType: ref.refType,
@@ -273,13 +342,19 @@ function mapItem(row) {
     linkedEntityId: row.LinkedEntityId ?? null,
     linkedEntityTitle: row.LinkedEntityTitle ?? null,
     clientName: row.ClientName ?? row.LeadName ?? null,
+    relation: source === 'general' ? [
+      ...(row.IsAssigned ? ['assigned'] : []),
+      ...(row.IsCreated ? ['created'] : []),
+      ...(row.IsMentioned ? ['mentioned'] : []),
+    ] : null,
+    roleMine: false,
   };
 }
 
 async function loadItems(pool, ctx, { tab, search, limit }) {
   const request = bindVisibility(pool.request(), ctx)
     .input('limit', sql.Int, limit);
-  let where = `${visibilityWhere()} AND (${tabCondition(request, tab, ctx.branchScope)})`;
+  let where = `${visibilityWhere()} AND (${tabCondition(request, tab, ctx)})`;
   if (search) {
     request.input('search', sql.NVarChar(160), likePattern(search));
     const columns = [
@@ -304,7 +379,15 @@ async function loadItems(pool, ctx, { tab, search, limit }) {
       t.OpportunityID, t.PartyID, t.LeadID,
       t.LinkedEntityType, t.LinkedEntityId, t.LinkedEntityTitle,
       p.PartyName AS ClientName, l.FullName AS LeadName,
-      tt.TaskTypeName, tt.TaskTypeNameAr
+      tt.TaskTypeName, tt.TaskTypeNameAr,
+      CASE WHEN t.AssignedTo = @empId THEN 1 ELSE 0 END AS IsAssigned,
+      CASE WHEN LOWER(ISNULL(t.CreatedBy, N'')) = LOWER(@userName)
+        THEN 1 ELSE 0 END AS IsCreated,
+      ${ctx.mentionsReady ? `CASE WHEN EXISTS (
+        SELECT 1 FROM TaskCommentMentions m
+        INNER JOIN TaskComments c ON c.Id = m.CommentId
+        WHERE c.TaskId = t.TaskID AND m.MentionedEmployeeId = @empId)
+        THEN 1 ELSE 0 END` : '0'} AS IsMentioned
     ${baseFrom()}
     ${where}
     ORDER BY IsOpen DESC,
@@ -316,27 +399,56 @@ async function loadItems(pool, ctx, { tab, search, limit }) {
   return result.recordset.map(mapItem);
 }
 
+function sourceSearchMatch(item, search) {
+  if (!search) return true;
+  const hay = [item.title, item.description, item.clientName, item.status,
+    ...item.assignees.map((a) => a.name)].filter(Boolean).join(' ').toLowerCase();
+  return hay.includes(search.toLowerCase());
+}
+
 async function getMyTasks(auth, { tab, branchId, search, limit }) {
   const pool = await connectDB();
   const ctx = await loadScopeContext(pool, auth, branchId);
-  const [items, counts, branches] = await Promise.all([
+  const branches = await loadBranches(pool, ctx);
+  ctx.branches = branches;
+  const [crmItems, crmCounts, sources] = await Promise.all([
     loadItems(pool, ctx, { tab, search, limit }),
     loadCounts(pool, ctx),
-    loadBranches(pool, ctx),
+    loadSourceItems(pool, sql, auth, ctx),
   ]);
+  const counts = { ...crmCounts };
+  for (const t of ['all', 'system', 'team', 'branch']) {
+    counts[t] += sources.items.filter((i) => sourceTabMatch(i, t, ctx)).length;
+  }
+  const sourceItems = tab === 'general' ? [] : sources.items
+    .filter((i) => sourceTabMatch(i, tab, ctx) && sourceSearchMatch(i, search));
+  const items = [...crmItems, ...sourceItems]
+    .sort((a, b) => {
+      const ao = a.isOpen ? 0 : 1; const bo = b.isOpen ? 0 : 1;
+      if (ao !== bo) return ao - bo;
+      const ad = a.dueDate ? new Date(a.dueDate).getTime() : Infinity;
+      const bd = b.dueDate ? new Date(b.dueDate).getTime() : Infinity;
+      return ad - bd;
+    })
+    .slice(0, limit);
   return {
     items,
     counts,
+    canTeam: ctx.canTeam,
+    canBranch: ctx.branchScope.canBranch,
     branches,
+    // مصادر غائبة الجدول/العمود صراحة، لا بنود مخترعة بدلها.
+    sourcesUnavailable: sources.unavailable,
     scope: {
       canSeeAllBranches: ctx.canSeeAllBranches,
       branchId: ctx.branchScope.scopeBranchId,
       role: auth?.role || '',
-      // إضافات موثقة فوق العقد ليعرف الفرونت نطاقه بلا تخمين.
       branchIds: ctx.branchScope.allowedBranchIds,
       isBranchManager: ctx.branchScope.isBranchManager,
       employeeId: ctx.employeeId > 0 ? ctx.employeeId : null,
       canSeeSystemTasks: ctx.canSeeSystem,
+      canTeam: ctx.canTeam,
+      canBranch: ctx.branchScope.canBranch,
     },
   };
 }
