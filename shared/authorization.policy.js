@@ -361,6 +361,31 @@ const jobOrder = {
   canEditGalleryByRole: (a) => roles.admin(a)
     || roles.designEngineer(a)
     || roles.executionEngineer(a),
+  // طلب رأي من ملف الجوب أوردر: الأدمن والمصنع ومدير المصنع
+  // ومدير الإنتاج فقط، ويُرسل لمهندسي التنفيذ ومديري المصنع
+  // والإنتاج المختارين وحدهم — لا يصل للمبيعات ولا يقفل
+  // المراجعة ولا يغيّر التكلفة (إشعار فقط).
+  canRequestOpinion: (a) => roles.admin(a)
+    || roles.factory(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  // إضافة صور المنتج من الملف والمعرض: المهندسون المسندون
+  // (فحص مقعد في المتحكم) ومديرا المصنع والإنتاج والأدمن.
+  canAddGalleryByRole: (a) => roles.admin(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a),
+  // إعفاء المدير عن خانة صورة مطلوبة: مديرا المصنع والإنتاج
+  // والأدمن فقط، بسبب إلزامي.
+  canExemptGallerySlot: (a) => roles.admin(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  // إعادة المراجعة لمهندس التنفيذ بعد الإغلاق: مديرا المصنع
+  // والإنتاج والأدمن فقط (الفرض في المتحكم).
+  canReopenClosedReview: (a) => roles.admin(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
 };
 
 // DeliveryPermissions.cs is the source of truth for this matrix.

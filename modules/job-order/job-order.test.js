@@ -122,7 +122,12 @@ test('أفعال المراجعة مقيدة بالمرحلة والإغلاق',
   assert.equal(waiting.canCloseFactory, false);
   assert.equal(waiting.canCloseProduction, true);
   const closed = logic.reviewActions(actor, state('FollowUp'), true);
-  assert.equal(Object.values(closed).every((v) => v === false), true);
+  // بعد الإغلاق لا أفعال إلا إعادة المراجعة لمن يسمح الخادم
+  // (الأدمن ومديرا المصنع والإنتاج).
+  assert.equal(closed.canReopenClosed, true);
+  assert.equal(Object.entries(closed)
+    .filter(([k]) => k !== 'canReopenClosed')
+    .every(([, v]) => v === false), true);
   assert.equal(logic.phaseText('FollowUp', true), 'معتمد ومنتهى');
 });
 
@@ -537,4 +542,136 @@ test('مركز المراجعة: أربع تبويبات هي المراحل ا�
   assert.equal(logic.reviewTabOf('Reviewing', true), 'Closed');
   assert.equal(logic.reviewTabOf(null, false), 'Reviewing');
   assert.equal(logic.reviewTabOf('SomethingElse', false), 'Reviewing');
+});
+
+test('طلب رأي: أدمن/مصنع/مديرا المصنع والإنتاج فقط، والمستقبلون مقيدون', () => {
+  for (const role of ['Admin', 'factory', 'FactoryManager', 'ProductionManager']) {
+    assert.equal(policy.jobOrder.canRequestOpinion(auth(role)), true, role);
+  }
+  for (const role of ['Sales', 'SalesManager', 'AccountManager', 'Account',
+    'DesignEngineer', 'ExecutionEngineer', 'GeneralManager']) {
+    assert.equal(policy.jobOrder.canRequestOpinion(auth(role)), false, role);
+  }
+  const eligible = ['exec1', 'fmgr', 'pmgr'];
+  assert.equal(logic.opinionVerdict({
+    text: 'رأيكم؟', usernames: ['exec1', 'pmgr'], eligible,
+  }).ok, true);
+  assert.equal(logic.opinionVerdict({
+    text: 'رأيكم؟', usernames: ['sales1'], eligible,
+  }).ok, false);
+  assert.equal(logic.opinionVerdict({
+    text: '', usernames: ['exec1'], eligible,
+  }).ok, false);
+  assert.equal(logic.opinionVerdict({
+    text: 'رأيكم؟', usernames: [], eligible,
+  }).ok, false);
+  const notice = logic.opinionNotice({
+    partyId: 7, invoiceId: 9, partyName: 'عميل', invoiceNumber: '100',
+    text: 'رأيكم؟', recipients: ['exec1'],
+  })[0];
+  assert.match(notice.message, /عميل/);
+  assert.deepEqual(notice.recipients, ['exec1']);
+});
+
+test('تحويل مهندس التصميم: صاحب المقعد أو الأدمن وبسبب إلزامي', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  assert.equal(logic.transferDesignVerdict({
+    auth: auth('DesignEngineer', 10), seats, employeeId: 11, reason: 'إجازة',
+  }).ok, true);
+  assert.equal(logic.transferDesignVerdict({
+    auth: auth('Admin', 1), seats, employeeId: 11, reason: 'إجازة',
+  }).ok, true);
+  assert.equal(logic.transferDesignVerdict({
+    auth: auth('DesignEngineer', 11), seats, employeeId: 12, reason: 'x',
+  }).ok, false);
+  assert.equal(logic.transferDesignVerdict({
+    auth: auth('Sales', 5), seats, employeeId: 11, reason: 'x',
+  }).ok, false);
+  assert.equal(logic.transferDesignVerdict({
+    auth: auth('Admin', 1), seats, employeeId: 11, reason: '',
+  }).ok, false);
+  assert.equal(logic.transferDesignVerdict({
+    auth: auth('DesignEngineer', 11), seats: {}, employeeId: 11, reason: 'x',
+  }).ok, true);
+});
+
+test('إعادة المراجعة بعد الإغلاق تفتح جولة، وموافقة العميل بعدها تغلق', () => {
+  assert.equal(logic.reviewClosed({
+    approvedOrder: true, entries: [], roundNo: 1,
+  }), true);
+  assert.equal(logic.reviewClosed({
+    approvedOrder: true,
+    entries: [{ roundNo: 2, kind: 'Reopen', reviewId: 5 }],
+    roundNo: 2,
+  }), false);
+  assert.equal(logic.reviewClosed({
+    approvedOrder: true,
+    entries: [
+      { roundNo: 2, kind: 'Reopen', reviewId: 5 },
+      { roundNo: 2, kind: 'ClientApproved', reviewId: 9 },
+    ],
+    roundNo: 2,
+  }), true);
+  for (const role of ['Admin', 'FactoryManager', 'ProductionManager']) {
+    assert.equal(policy.jobOrder.canReopenClosedReview(auth(role)), true, role);
+  }
+  for (const role of ['Sales', 'factory', 'ExecutionEngineer']) {
+    assert.equal(policy.jobOrder.canReopenClosedReview(auth(role)), false, role);
+  }
+  const actor = logic.reviewActor(auth('FactoryManager'), {});
+  const actions = logic.reviewActions(actor, state('FollowUp'), true);
+  assert.equal(actions.canReopenClosed, true);
+  assert.equal(actions.canFinish, false);
+});
+
+test('دورك والمطلوب الآن والمسؤول بحسب المرحلة', () => {
+  const exec = logic.reviewActor(
+    auth('ExecutionEngineer', 20),
+    { designEmployeeId: 10, executionEmployeeId: 20 });
+  const r1 = logic.reviewResponsibility({
+    actor: exec, state: state('Reviewing'), closed: false,
+    people: { executionName: 'مهندس التنفيذ أ' },
+  });
+  assert.equal(r1.yourTurn, true);
+  assert.match(r1.requiredNow, /اكتمال الصور المطلوبة/);
+  assert.equal(r1.responsible, 'مهندس التنفيذ أ');
+  const fmgr = logic.reviewActor(auth('FactoryManager'), {});
+  const r2 = logic.reviewResponsibility({
+    actor: fmgr,
+    state: state('WaitingManagers', { productionCloseKind: 'Preliminary' }),
+    closed: false, people: {},
+  });
+  assert.equal(r2.yourTurn, true);
+  assert.equal(r2.responsible, 'مدير المصنع');
+  const r3 = logic.reviewResponsibility({
+    actor: fmgr, state: state('FollowUp'), closed: true, people: {},
+  });
+  assert.equal(r3.yourTurn, false);
+});
+
+test('خانة الصورة: لا ينطبق وإعفاء المدير بسبب، والإعفاء للمديرين', () => {
+  assert.equal(gallery.validateSlotState({
+    state: 'NotApplicable', reason: 'بلا مكوّن', canExempt: false,
+  }).state, 'NotApplicable');
+  assert.ok(gallery.validateSlotState({
+    state: 'NotApplicable', reason: '', canExempt: true,
+  }).error);
+  assert.equal(gallery.validateSlotState({
+    state: 'ManagerExempt', reason: 'x', canExempt: false,
+  }).status, 403);
+  assert.equal(gallery.validateSlotState({
+    state: 'ManagerExempt', reason: 'x', canExempt: true,
+  }).state, 'ManagerExempt');
+  const summary = gallery.missingSummary([{
+    productId: 1, productName: 'كنبة', hasThreeD: false, threeDExempt: true,
+    components: [{
+      componentId: 2, componentName: 'ذراع',
+      hasDrawing: false, drawingExempt: true,
+      hasManufacturing: false, manufacturingExempt: false,
+    }],
+  }]);
+  assert.equal(summary.missingCount, 1);
+  assert.equal(gallery.canAddGallery({ isFactoryManager: true, seats: {} }), true);
+  assert.equal(gallery.canAddGallery({ isProductionManager: true, seats: {} }), true);
+  assert.equal(gallery.canAddGallery({ seats: {} }), false);
 });

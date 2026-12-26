@@ -518,6 +518,26 @@ async function getProductFile(productId, auth) {
   };
 }
 
+async function factoryReplyState(productId) {
+  const pool = await connectDB();
+  const product = await productContext(productId);
+  if (!product) return null;
+  const last = await pool.request()
+    .input('id', sql.Int, productId)
+    .query(`
+      SELECT TOP 1 ChangeReason FROM PriceHistory
+      WHERE ProductID = @id AND PriceType = 'FactoryInquiry'
+      ORDER BY ChangedAt DESC
+    `);
+  const parsed = last.recordset[0]
+    ? logic.parseInquiry(last.recordset[0].ChangeReason) : null;
+  return {
+    pricingStatusId: product.PricingStatusID,
+    hasOpenChangeRequest: Boolean(parsed
+      && parsed.target === 'طلب تعديل' && parsed.side === 'المبيعات'),
+  };
+}
+
 async function productContext(productId) {
   const pool = await connectDB();
   const result = await pool.request()
@@ -1100,6 +1120,7 @@ module.exports = {
   getPartyFile,
   getProductFile,
   productContext,
+  factoryReplyState,
   getPricing,
   savePricing,
   closeChangeRequest,

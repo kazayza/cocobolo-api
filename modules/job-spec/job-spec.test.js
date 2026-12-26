@@ -206,3 +206,22 @@ test('arabic search normalization', () => {
   assert.equal(logic.containsArabic('01001234567', '0100'), true);
   assert.equal(logic.containsArabic('أحمد', 'محمود'), false);
 });
+
+test('رد المصنع فقط عند انتظار الرد أو طلب تعديل مفتوح أو الامتناع', () => {
+  assert.equal(logic.canFactoryReply(
+    { pricingStatusId: 2, hasOpenChangeRequest: false }), true);
+  assert.equal(logic.canFactoryReply(
+    { pricingStatusId: 4, hasOpenChangeRequest: false }), true);
+  assert.equal(logic.canFactoryReply(
+    { pricingStatusId: 3, hasOpenChangeRequest: true }), true);
+  assert.equal(logic.canFactoryReply(
+    { pricingStatusId: 6, hasOpenChangeRequest: false }), true);
+  assert.equal(logic.canFactoryReply(
+    { pricingStatusId: 3, hasOpenChangeRequest: false }), false);
+  assert.equal(logic.canFactoryReply(
+    { pricingStatusId: 5, hasOpenChangeRequest: false }), false);
+  assert.ok(logic.factoryReplyError(
+    { pricingStatusId: 3, hasOpenChangeRequest: false }));
+  assert.equal(logic.factoryReplyError(
+    { pricingStatusId: 6, hasOpenChangeRequest: false }), null);
+});

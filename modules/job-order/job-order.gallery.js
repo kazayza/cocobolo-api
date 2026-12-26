@@ -80,6 +80,62 @@ function isRequiredKind({ kind, componentId } = {}) {
 // التصميم أو التنفيذ لهذا العميل، أو مهندس بالدور حين مقعده
 // فارغ (نفس قاعدة «مهامي» لبند مراجعة الجوب أوردر). مقعد
 // مسند لغيره لا يفتح التحرير لمهندس آخر بالدور وحده.
+// حالات خانة مطلوبة بلا صورة: «لا ينطبق» بسبب من المهندس أو
+// المدير، و«إعفاء المدير» بسبب من مديري المصنع والإنتاج
+// والأدمن. الخانة المعفاة/غير المنطبقة لا تُحتسب ناقصة.
+const SLOT_STATE = {
+  NotApplicable: 'NotApplicable',
+  ManagerExempt: 'ManagerExempt',
+};
+const SLOT_STATE_LABELS = {
+  NotApplicable: 'لا ينطبق',
+  ManagerExempt: 'إعفاء المدير',
+};
+
+function slotStateLabel(state) {
+  return SLOT_STATE_LABELS[state] || '';
+}
+
+function validateSlotState({ state, reason, canExempt } = {}) {
+  const text = String(reason ?? '').trim();
+  if (state !== SLOT_STATE.NotApplicable
+    && state !== SLOT_STATE.ManagerExempt) {
+    return { error: 'اختر «لا ينطبق» أو «إعفاء المدير».' };
+  }
+  if (!text) {
+    return {
+      error: state === SLOT_STATE.ManagerExempt
+        ? 'اكتب سبب إعفاء المدير.'
+        : 'اكتب سبب «لا ينطبق».',
+    };
+  }
+  if (state === SLOT_STATE.ManagerExempt && !canExempt) {
+    return {
+      error: 'إعفاء المدير لمدير المصنع أو مدير الإنتاج أو الأدمن فقط.',
+      status: 403,
+    };
+  }
+  return { state, reason: text.slice(0, 1000) };
+}
+
+// إضافة الصور: المهندسون المسندون (أو بالدور عند فراغ المقعد)
+// ومديرا المصنع والإنتاج والأدمن. اعتماد الصورة المرفوعة
+// للمهندسين والأدمن (canEditGallery)، فصورة المدير تنتظر اعتمادًا.
+function canAddGallery({
+  isAdmin = false,
+  isFactoryManager = false,
+  isProductionManager = false,
+  employeeId = null,
+  seats = {},
+  isDesignRole = false,
+  isExecutionRole = false,
+} = {}) {
+  if (isFactoryManager || isProductionManager) return true;
+  return canEditGallery({
+    isAdmin, employeeId, seats, isDesignRole, isExecutionRole,
+  });
+}
+
 function canEditGallery({
   isAdmin = false,
   employeeId = null,
@@ -108,11 +164,16 @@ function canEditGallery({
 // يرجع لكل منتج ولكل مكوّن قائمة الناقص بعناوينها، والمجموع.
 function missingSummary(products) {
   const rows = (products || []).map((product) => {
-    const productMissing = product.hasThreeD ? [] : [KIND.ThreeD];
+    const productMissing = product.hasThreeD || product.threeDExempt
+      ? [] : [KIND.ThreeD];
     const components = (product.components || []).map((component) => {
       const missing = [];
-      if (!component.hasDrawing) missing.push(KIND.Drawing);
-      if (!component.hasManufacturing) missing.push(KIND.Manufacturing);
+      if (!component.hasDrawing && !component.drawingExempt) {
+        missing.push(KIND.Drawing);
+      }
+      if (!component.hasManufacturing && !component.manufacturingExempt) {
+        missing.push(KIND.Manufacturing);
+      }
       return {
         componentId: component.componentId,
         componentName: component.componentName || '',
@@ -174,6 +235,11 @@ module.exports = {
   validateGalleryKind,
   isRequiredKind,
   canEditGallery,
+  canAddGallery,
+  SLOT_STATE,
+  SLOT_STATE_LABELS,
+  slotStateLabel,
+  validateSlotState,
   missingSummary,
   missingDescription,
 };

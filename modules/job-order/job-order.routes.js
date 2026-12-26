@@ -43,6 +43,12 @@ router.post('/execution-orders/invoice/:invoiceId/request-change',
 router.post('/execution-orders/invoice/:invoiceId/assign-execution',
   controller.assignExecution);
 
+// ملف الجوب أوردر للعميل: المقاعد والفواتير والأعلام، وطلب
+// رأي، وتحويل مهندس التصميم — البوابات داخل المتحكم.
+router.get('/file/:partyId/context', controller.getFileContext);
+router.post('/file/:partyId/opinion', controller.requestOpinion);
+router.post('/file/:partyId/transfer-design', controller.transferDesign);
+
 // مركز مراجعة أوامر التشغيل (بند بيومى 6): تجميع التبويبات
 // الأربع بمراحل المراجعة الحقيقية وعدّ الصور الناقصة، للعرض
 // فقط؛ الإجراءات على مسارات المراجعة التالية ببواباتها.
@@ -69,6 +75,14 @@ router.post('/gallery/invoice/:invoiceId/images',
   controller.addGalleryImage);
 router.post('/gallery/invoice/:invoiceId/approve-catalog',
   controller.approveCatalogImage);
+router.post('/gallery/invoice/:invoiceId/approve-all-catalog',
+  controller.approveAllCatalog);
+router.post('/gallery/invoice/:invoiceId/images/:galleryImageId/approve',
+  controller.approveGalleryImage);
+router.post('/gallery/invoice/:invoiceId/slot-state',
+  controller.setGallerySlotState);
+router.delete('/gallery/invoice/:invoiceId/slot-state/:slotStateId',
+  controller.clearGallerySlotState);
 router.delete('/gallery/invoice/:invoiceId/images/:galleryImageId',
   controller.deleteGalleryImage);
 router.get('/gallery/images/:galleryImageId/content',

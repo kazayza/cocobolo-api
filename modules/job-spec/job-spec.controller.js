@@ -57,6 +57,20 @@ async function notify(req, { title, message, customerId, productId, targets }) {
   }
 }
 
+async function factoryReplyGate(res, productId) {
+  const state = await queries.factoryReplyState(productId);
+  if (!state) {
+    notFoundResponse(res, 'المنتج غير موجود.');
+    return false;
+  }
+  const error = logic.factoryReplyError(state);
+  if (error) {
+    errorResponse(res, error, 409);
+    return false;
+  }
+  return true;
+}
+
 async function searchCustomers(req, res) {
   try {
     const data = await queries.searchCustomers(req.query?.search);
@@ -118,6 +132,7 @@ async function savePricing(req, res) {
   try {
     const productId = positiveInt(req.params.productId);
     if (!productId) return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    if (!(await factoryReplyGate(res, productId))) return undefined;
     const result = await queries.savePricing(productId, req.body, usernameOf(req));
     if (!result) return notFoundResponse(res, 'المنتج غير موجود.');
     if (result.error) return errorResponse(res, result.error, 400);
@@ -175,6 +190,7 @@ async function saveNoPrice(req, res) {
   try {
     const productId = positiveInt(req.params.productId);
     if (!productId) return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    if (!(await factoryReplyGate(res, productId))) return undefined;
     const result = await queries.saveNoPrice(productId, req.body?.reason, usernameOf(req));
     if (!result) return notFoundResponse(res, 'المنتج غير موجود.');
     if (result.error) return errorResponse(res, result.error, 400);
@@ -290,6 +306,7 @@ async function proposeAlternative(req, res) {
   try {
     const productId = positiveInt(req.params.productId);
     if (!productId) return errorResponse(res, 'رقم المنتج غير صالح', 400);
+    if (!(await factoryReplyGate(res, productId))) return undefined;
     const body = {
       alternativeName: req.body?.alternativeName,
       specificationSummary: req.body?.specificationSummary,

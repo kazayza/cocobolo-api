@@ -1261,14 +1261,26 @@ async function getReview(req, res) {
     }
     const state = await readReviewState(pool, invoice.partyId, invoiceId);
     const entries = await readReviewEntries(pool, invoice.partyId, invoiceId);
-    const approvedAt = await approvedOrderAt(pool, invoiceId)
-      || (() => {
+    const approvedOrder = await approvedOrderAt(pool, invoiceId);
+    const closed = logic.reviewClosed({
+      approvedOrder: Boolean(approvedOrder), entries, roundNo: state.roundNo,
+    });
+    const approvedAt = closed
+      ? (approvedOrder || (() => {
         const entry = [...entries].reverse().find(
-          (e) => e.roundNo === state.roundNo && e.kind === logic.KIND.ClientApproved);
+          (e) => e.roundNo === state.roundNo
+            && e.kind === logic.KIND.ClientApproved);
         return entry ? new Date(entry.createdAt) : null;
-      })();
-    const closed = Boolean(approvedAt);
+      })())
+      : null;
     const actor = logic.reviewActor(auth, people.seats);
+    const gallerySummary = await gallerySummaryOfInvoice(
+      pool, invoiceId, details);
+    const responsibility = logic.reviewResponsibility({
+      actor, state, closed, people,
+    });
+    const roundEntries = entries.filter(
+      (e) => Number(e.roundNo) === Number(state.roundNo));
     return ok(res, '', {
       ...base,
       ready: true,
@@ -1282,6 +1294,19 @@ async function getReview(req, res) {
       closed,
       approvedAt: approvedAt ? logic.isoDate(approvedAt) : null,
       entries,
+      roundEntries,
+      lastEntry: entries.length ? entries[entries.length - 1] : null,
+      yourTurn: responsibility.yourTurn,
+      requiredNow: responsibility.requiredNow,
+      responsible: responsibility.responsible,
+      gallerySummary: {
+        missingCount: gallerySummary.missingCount,
+        requiredCount: gallerySummary.requiredCount,
+        readyCount: gallerySummary.requiredCount
+          - gallerySummary.missingCount,
+        complete: gallerySummary.missingCount === 0,
+        missingText: gallery.missingDescription(gallerySummary),
+      },
       actions: logic.reviewActions(actor, state, closed),
     });
   } catch (err) {
@@ -1313,16 +1338,29 @@ async function addReviewEntry(req, res) {
     const seats = await q.engineerSeats(pool, partyId);
     const actor = logic.reviewActor(auth, seats);
     const by = actorName(auth);
-    const closedByOrder = Boolean(await approvedOrderAt(pool, invoiceId));
+    const existingEntries = await readReviewEntries(pool, partyId, invoiceId);
+    const closed = logic.reviewClosed({
+      approvedOrder: Boolean(await approvedOrderAt(pool, invoiceId)),
+      entries: existingEntries, roundNo: state.roundNo,
+    });
     const kind = String(req.body?.kind || '');
     const target = req.body?.target ? String(req.body.target) : null;
     const seat = req.body?.seat ? String(req.body.seat) : null;
     const affectsCost = req.body?.affectsCost === true;
     const verdict = logic.validateReviewEntry({
-      kind, body: req.body?.body, target, seat, actor, state, closed: closedByOrder,
+      kind, body: req.body?.body, target, seat, actor, state, closed,
     });
     if (!verdict.ok) return fail(res, verdict.status, verdict.message);
     const text = verdict.text;
+    if (kind === logic.KIND.Finish) {
+      const details = await q.invoiceDetails(pool, invoiceId);
+      const summary = await gallerySummaryOfInvoice(pool, invoiceId, details);
+      if (summary.missingCount > 0) {
+        return fail(res, 409,
+          'إنهاء المراجعة بعد اكتمال الصور المطلوبة. الناقص: '
+          + `${gallery.missingDescription(summary) || summary.missingCount}.`);
+      }
+    }
 
     await pool.request()
       .input('partyId', sql.Int, partyId)
@@ -1472,9 +1510,22 @@ async function reopenReview(req, res) {
     }
     const seats = await q.engineerSeats(pool, invoice.partyId);
     const actor = logic.reviewActor(auth, seats);
-    if (!actor.canFinish) return fail(res, 403, 'إعادة الفتح لمهندس التنفيذ.');
-    if (await approvedOrderAt(pool, invoiceId)) {
-      return fail(res, 409, 'أمر التنفيذ معتمد ومنتهى. المراجعة مغلقة.');
+    const state = await readReviewState(pool, invoice.partyId, invoiceId);
+    const entries = await readReviewEntries(pool, invoice.partyId, invoiceId);
+    const closed = logic.reviewClosed({
+      approvedOrder: Boolean(await approvedOrderAt(pool, invoiceId)),
+      entries, roundNo: state.roundNo,
+    });
+    const reason = String(req.body?.reason || '').trim().slice(0, 1000);
+    if (closed) {
+      // بعد الإغلاق: مديرا المصنع والإنتاج والأدمن فقط،
+      // وتُسجّل حركة Reopen في الجولة الجديدة.
+      if (!actor.canReopenClosed) {
+        return fail(res, 403,
+          'إعادة المراجعة بعد الإغلاق لمدير المصنع أو مدير الإنتاج أو الأدمن فقط.');
+      }
+    } else if (!actor.canFinish) {
+      return fail(res, 403, 'إعادة الفتح لمهندس التنفيذ.');
     }
     const updated = await pool.request()
       .input('partyId', sql.Int, invoice.partyId)
@@ -1484,13 +1535,354 @@ async function reopenReview(req, res) {
                   ExecutionFinishedAt = NULL, FactoryCloseKind = NULL,
                   ProductionCloseKind = NULL, FollowUpSentAt = NULL
               WHERE PartyId = @partyId AND TransactionId = @invoiceId
-                AND Phase = 'FollowUp'`);
+                ${closed ? '' : "AND Phase = 'FollowUp'"}`);
     if (updated.rowsAffected[0] !== 1) {
       return fail(res, 409, 'لا توجد متابعة مغلقة لإعادة فتحها.');
     }
+    const newState = await readReviewState(pool, invoice.partyId, invoiceId);
+    await pool.request()
+      .input('partyId', sql.Int, invoice.partyId)
+      .input('invoiceId', sql.Int, invoiceId)
+      .input('roundNo', sql.Int, newState.roundNo)
+      .input('body', sql.NVarChar(1000),
+        reason || 'أُعيدت المراجعة لمهندس التنفيذ.')
+      .input('by', sql.NVarChar(100), actorName(auth))
+      .query(`INSERT INTO dbo.JobOrderReviews
+                (PartyId, TransactionId, RoundNo, Kind, Body, TargetSeat,
+                 AffectsCost, CreatedBy)
+              VALUES (@partyId, @invoiceId, @roundNo, N'Reopen', @body,
+                      NULL, 0, @by)`);
+    const recipients = await q.concernedRecipients(pool, invoice.partyId);
+    await sendNotices(logic.concernedNotice({
+      partyId: invoice.partyId, invoiceId,
+      title: 'إعادة المراجعة لمهندس التنفيذ',
+      message: `جوب أوردر العميل ${invoice.partyName}: أُعيدت المراجعة `
+        + `لمهندس التنفيذ بجولة جديدة.${reason ? ` السبب: ${reason}` : ''}`,
+      recipients,
+    }), actorName(auth));
     return ok(res, 'عادت المراجعة إلى مهندس التنفيذ.', {});
   } catch (err) {
     return fail(res, err.statusCode || 500, err.message || 'تعذر إعادة فتح المراجعة.');
+  }
+}
+
+// ─── ملف الجوب أوردر للعميل: المقاعد وطلب رأي وتحويل التصميم ──
+async function opinionRecipients(pool) {
+  const result = await pool.request().query(`
+    SELECT u.Username AS username, u.Role AS role,
+           u.employeeID AS employeeId, e.FullName AS name
+    FROM Users u
+    LEFT JOIN Employees e ON e.EmployeeID = u.employeeID
+    WHERE (u.IsActive IS NULL OR u.IsActive = 1)
+      AND u.Username IS NOT NULL AND u.Role IS NOT NULL`);
+  const labels = {
+    executionengineer: 'مهندس تنفيذ',
+    factorymanager: 'مدير مصنع',
+    productionmanager: 'مدير إنتاج',
+  };
+  const seen = new Map();
+  for (const row of result.recordset) {
+    const role = String(row.role).replace(/\s+/g, '').toLowerCase();
+    if (!labels[role]) continue;
+    const key = String(row.username).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.set(key, {
+      username: row.username,
+      name: row.name || row.username,
+      role,
+      roleLabel: labels[role],
+      employeeId: row.employeeId ?? null,
+    });
+  }
+  return [...seen.values()]
+    .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+}
+
+async function designEngineerOptions(pool) {
+  const result = await pool.request().query(`
+    SELECT u.employeeID AS employeeId, u.Role AS role, e.FullName AS name
+    FROM Users u
+    INNER JOIN Employees e ON e.EmployeeID = u.employeeID
+    WHERE (u.IsActive IS NULL OR u.IsActive = 1)
+      AND u.employeeID IS NOT NULL AND u.Role IS NOT NULL`);
+  const seen = new Map();
+  for (const row of result.recordset) {
+    if (String(row.role).replace(/\s+/g, '').toLowerCase()
+      !== 'designengineer') continue;
+    if (!seen.has(Number(row.employeeId))) {
+      seen.set(Number(row.employeeId),
+        { employeeId: row.employeeId, name: row.name || '' });
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+}
+
+async function partyRow(pool, partyId) {
+  const result = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT PartyID AS partyId, PartyName AS partyName,
+                   Phone AS phone
+            FROM Parties WHERE PartyID = @partyId`);
+  return result.recordset[0] || null;
+}
+
+// سياق ملف العميل داخل شاشة الجوب أوردر: مقاعد المهندسين
+// وموظف المبيعات وفواتير العميل بأمر تنفيذها وعينتها وأعلام
+// الشريط العلوي والمقاعد من الخادم. بلا أسعار ولا تكاليف.
+async function getFileContext(req, res) {
+  try {
+    const auth = req.auth;
+    const partyId = intParam(req.params.partyId);
+    if (!partyId) return fail(res, 400, 'اختر العميل أولًا.');
+    const pool = await q.connectDB();
+    if (!(await canViewReview(auth, pool))) {
+      return fail(res, 403, 'ملف الجوب أوردر لأصحاب صلاحيته وطاقم المصنع والإنتاج والمهندسين فقط.');
+    }
+    const party = await partyRow(pool, partyId);
+    if (!party) return fail(res, 404, 'العميل غير موجود.');
+    const invoices = await partyInvoices(pool, partyId);
+    const invoiceRows = [];
+    for (const inv of invoices) {
+      const invoice = await q.getInvoice(pool, inv.invoiceId);
+      const order = invoice
+        ? await q.executionOrderOfInvoice(pool, inv.invoiceId) : null;
+      const sample = order
+        ? await sampleView(pool, auth, order.executionOrderId) : null;
+      const clientApproved = invoice
+        ? await clientApprovedOfInvoice(pool, invoice) : false;
+      invoiceRows.push({
+        ...inv,
+        hasExecutionOrder: Boolean(order),
+        executionOrderId: order?.executionOrderId ?? null,
+        orderStatus: order?.status || null,
+        clientApproved,
+        sample: sample ? {
+          required: sample.required,
+          stateText: sample.stateText,
+          note: sample.note,
+          imagePath: sample.imagePath,
+          responsibleName: sample.responsibleName,
+        } : null,
+      });
+    }
+    const latest = invoices.length
+      ? await q.getInvoice(pool, invoices[0].invoiceId) : null;
+    const people = await q.peopleNames(
+      pool, partyId, latest?.createdBy, latest?.empId);
+    const seats = people.seats;
+    const canRequestOpinion = policy.jobOrder.canRequestOpinion(auth);
+    const canTransferDesign = policy.roles.admin(auth)
+      || logic.isDesignSeat(auth, seats)
+      || (seats.designEmployeeId == null
+        && policy.roles.designEngineer(auth));
+    const assignByInvoice = {};
+    for (const inv of invoiceRows) {
+      assignByInvoice[inv.invoiceId] = logic.canAssignExecution({
+        auth, seats, clientApproved: inv.clientApproved,
+      });
+    }
+    const canAssignAny = Object.values(assignByInvoice).some(Boolean);
+    return ok(res, '', {
+      party: {
+        partyId: party.partyId,
+        partyName: party.partyName,
+        phone: party.phone || null,
+      },
+      people: {
+        designName: people.designName,
+        executionName: people.executionName,
+        salesName: people.salesName,
+        designEmployeeId: seats.designEmployeeId,
+        executionEmployeeId: seats.executionEmployeeId,
+      },
+      invoices: invoiceRows,
+      executionAssignHistory: await executionAssignHistory(pool, partyId),
+      executionEngineerOptions: canAssignAny
+        ? await executionEngineerOptions(pool) : [],
+      designEngineerOptions: canTransferDesign
+        ? await designEngineerOptions(pool) : [],
+      opinionRecipients: canRequestOpinion
+        ? await opinionRecipients(pool) : [],
+      permissions: {
+        canRequestOpinion,
+        canTransferDesign,
+        canAssignExecutionByInvoice: assignByInvoice,
+        canAddImages: gallery.canAddGallery({
+          isAdmin: policy.roles.admin(auth),
+          isFactoryManager: policy.roles.factoryManager(auth),
+          isProductionManager: policy.roles.productionManager(auth),
+          employeeId: auth?.employeeId,
+          seats,
+          isDesignRole: policy.roles.designEngineer(auth),
+          isExecutionRole: policy.roles.executionEngineer(auth),
+        }),
+        canSelectSheetProducts:
+          policy.jobOrder.canSelectSheetProducts(auth),
+        canViewSheet: policy.jobOrder.canViewSheetByRole(auth),
+      },
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500,
+      err.message || 'تعذر تحميل سياق ملف الجوب أوردر.');
+  }
+}
+
+// «طلب رأي»: إشعار فقط للمختارين من مهندسي التنفيذ ومديري
+// المصنع والإنتاج. لا يقفل المراجعة ولا يغيّر التكلفة ولا
+// يصل للمبيعات — الفرض هنا قبل أي إرسال.
+async function requestOpinion(req, res) {
+  try {
+    const auth = req.auth;
+    const partyId = intParam(req.params.partyId);
+    if (!partyId) return fail(res, 400, 'اختر العميل أولًا.');
+    if (!policy.jobOrder.canRequestOpinion(auth)) {
+      return fail(res, 403,
+        'طلب الرأي للأدمن والمصنع ومدير المصنع ومدير الإنتاج فقط.');
+    }
+    const pool = await q.connectDB();
+    const party = await partyRow(pool, partyId);
+    if (!party) return fail(res, 404, 'العميل غير موجود.');
+    const invoiceId = req.body?.invoiceId
+      ? intParam(req.body.invoiceId) : null;
+    let invoiceNumber = null;
+    if (invoiceId) {
+      const invoice = await q.getInvoice(pool, invoiceId);
+      if (!invoice || Number(invoice.partyId) !== partyId) {
+        return fail(res, 400, 'الفاتورة ليست لهذا العميل.');
+      }
+      invoiceNumber = String(invoice.referenceNumber || '').trim()
+        || String(invoiceId);
+    }
+    const eligible = (await opinionRecipients(pool)).map((r) => r.username);
+    const verdict = logic.opinionVerdict({
+      text: req.body?.text,
+      usernames: req.body?.usernames,
+      eligible,
+    });
+    if (!verdict.ok) return fail(res, verdict.status, verdict.message);
+    await sendNotices(logic.opinionNotice({
+      partyId, invoiceId, partyName: party.partyName,
+      invoiceNumber, text: verdict.text,
+      recipients: verdict.recipients,
+    }), actorName(auth));
+    return ok(res,
+      `أُرسل طلب الرأي إلى ${verdict.recipients.length} من مهندسي `
+      + 'التنفيذ ومديري المصنع والإنتاج.', {
+        recipients: verdict.recipients,
+      });
+  } catch (err) {
+    return fail(res, err.statusCode || 500,
+      err.message || 'تعذر إرسال طلب الرأي.');
+  }
+}
+
+// «تحويل» مهندس التصميم: مقعد لكل عميل كما هو، سبب إلزامي،
+// سجل في Audit_Log وإشعارات باسم العميل.
+async function transferDesign(req, res) {
+  try {
+    const auth = req.auth;
+    const partyId = intParam(req.params.partyId);
+    const employeeId = intParam(req.body?.employeeId);
+    if (!partyId) return fail(res, 400, 'اختر العميل أولًا.');
+    const pool = await q.connectDB();
+    const party = await partyRow(pool, partyId);
+    if (!party) return fail(res, 404, 'العميل غير موجود.');
+    if (!(await q.tableReady(pool, 'JobOrderEngineers'))) {
+      return fail(res, 409, 'شغّل سكربت مهندسي الجوب أوردر مرة واحدة.');
+    }
+    const seats = await q.engineerSeats(pool, partyId);
+    const verdict = logic.transferDesignVerdict({
+      auth, seats, employeeId, reason: req.body?.reason,
+    });
+    if (!verdict.ok) return fail(res, verdict.status, verdict.message);
+    const holder = await pool.request()
+      .input('employeeId', sql.Int, employeeId)
+      .query(`SELECT TOP 1 Role FROM Users
+              WHERE employeeID = @employeeId
+                AND (IsActive IS NULL OR IsActive = 1)`);
+    const role = holder.recordset[0]?.Role;
+    if (!role
+      || String(role).replace(/\s+/g, '').toLowerCase() !== 'designengineer') {
+      return fail(res, 400,
+        'المهندس المختار ليس له دور DesignEngineer أو غير مربوط بموظف.');
+    }
+    if (seats.executionEmployeeId != null
+      && Number(seats.executionEmployeeId) === Number(employeeId)) {
+      return fail(res, 400,
+        'مهندس التصميم ومهندس التنفيذ لا يكونان نفس الشخص.');
+    }
+    const oldEmployeeId = seats.designEmployeeId ?? null;
+    const [oldName, newName] = await Promise.all([
+      employeeName(pool, oldEmployeeId),
+      employeeName(pool, employeeId),
+    ]);
+    const actor = actorName(auth);
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+    try {
+      await transaction.request()
+        .input('partyId', sql.Int, partyId)
+        .query(`IF NOT EXISTS (SELECT 1 FROM dbo.JobOrderEngineers WHERE PartyId = @partyId)
+                  INSERT INTO dbo.JobOrderEngineers (PartyId) VALUES (@partyId)`);
+      const updated = await transaction.request()
+        .input('partyId', sql.Int, partyId)
+        .input('employeeId', sql.Int, employeeId)
+        .input('oldId', sql.Int, oldEmployeeId)
+        .query(`UPDATE dbo.JobOrderEngineers
+                SET DesignEmployeeId = @employeeId
+                WHERE PartyId = @partyId
+                  AND ((@oldId IS NULL AND DesignEmployeeId IS NULL)
+                       OR DesignEmployeeId = @oldId)`);
+      if (updated.rowsAffected[0] !== 1) {
+        await transaction.rollback();
+        return fail(res, 409,
+          'تغيّر مهندس التصميم أثناء الحفظ. حدّث الشاشة وحاول مرة أخرى.');
+      }
+      if (await q.tableReady(pool, 'Audit_Log')) {
+        await transaction.request()
+          .input('partyKey', sql.NVarChar(200), String(partyId))
+          .input('oldData', sql.NVarChar(sql.MAX), JSON.stringify({
+            DesignEmployeeId: oldEmployeeId, DesignName: oldName,
+          }))
+          .input('newData', sql.NVarChar(sql.MAX), JSON.stringify({
+            DesignEmployeeId: Number(employeeId), DesignName: newName,
+            Reason: verdict.reason, PartyName: party.partyName,
+          }))
+          .input('actor', sql.NVarChar(100), actor)
+          .query(`INSERT INTO [dbo].[Audit_Log]
+                    (TableName, ActionType, PrimaryKeyValue, OldData,
+                     NewData, ActionDate, LoginName, AppName,
+                     AccessUserName)
+                  VALUES (N'JobOrderEngineers',
+                          N'DesignEngineerTransferred', @partyKey,
+                          @oldData, @newData, GETDATE(), @actor,
+                          N'COCOBOLO Flutter', @actor)`);
+      }
+      await transaction.commit();
+    } catch (err) {
+      try { await transaction.rollback(); } catch (_) { /* ignore */ }
+      throw err;
+    }
+    const [newUser, oldUser, executionUser, factoryManagers, admins] =
+      await Promise.all([
+        q.usernameForEmployee(pool, employeeId),
+        q.usernameForEmployee(pool, oldEmployeeId),
+        q.usernameForEmployee(pool, seats.executionEmployeeId),
+        q.roleUsernamesAll(pool, 'FactoryManager'),
+        q.roleUsernamesAll(pool, 'Admin'),
+      ]);
+    await sendNotices(logic.transferDesignNotice({
+      partyId, partyName: party.partyName, oldName,
+      newName: newName || 'مهندس التصميم', reason: verdict.reason,
+      recipients: [newUser, oldUser, executionUser,
+        ...factoryManagers, ...admins].filter(Boolean),
+    }), actor);
+    return ok(res,
+      `تم تحويل مهندس التصميم للعميل ${party.partyName} إلى ${newName}.`,
+      { isChange: verdict.isChange });
+  } catch (err) {
+    return fail(res, err.statusCode || 500,
+      err.message || 'تعذر تحويل مهندس التصميم.');
   }
 }
 
@@ -1646,11 +2038,12 @@ async function getReviewCenter(req, res) {
         SELECT GalleryImageId AS galleryImageId,
                TransactionId AS invoiceId, ProductId AS productId,
                ComponentId AS componentId, ImageKind AS kind,
-               CatalogImageId AS catalogImageId,
+               CatalogImageId AS catalogImageId, ApprovedBy AS approvedBy,
                CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END
                  AS hasContent
         FROM dbo.JobOrderGalleryImages
         WHERE TransactionId IN (${list})`) : [];
+    const slotStateRows = await q.gallerySlotStates(pool, invoiceIds);
 
     const lastEntries = reviewReady
       ? await queryIn(invoiceIds, 'l', (list) => `
@@ -1689,6 +2082,18 @@ async function getReviewCenter(req, res) {
         clientApprovedByInvoice.set(key, entry);
       }
     }
+    const reopenEntries = reviewReady
+      ? await queryIn(invoiceIds, 'r', (list) => `
+        SELECT TransactionId AS invoiceId, RoundNo AS roundNo,
+               ReviewId AS reviewId
+        FROM dbo.JobOrderReviews
+        WHERE TransactionId IN (${list}) AND Kind = N'Reopen'
+        ORDER BY ReviewId DESC`) : [];
+    const reopenByInvoice = new Map();
+    for (const entry of reopenEntries) {
+      const key = Number(entry.invoiceId);
+      if (!reopenByInvoice.has(key)) reopenByInvoice.set(key, entry);
+    }
 
     const hidden = await protectedCreators(pool, auth);
     const rows = heads.map((head) => {
@@ -1717,7 +2122,14 @@ async function getReviewCenter(req, res) {
           approvedAt = entry.createdAt ? new Date(entry.createdAt) : null;
         }
       }
-      const closed = Boolean(approvedAt);
+      const reopen = reopenByInvoice.get(invoiceId);
+      const reopenedThisRound = reopen
+        && Number(reopen.roundNo) === Number(state.roundNo);
+      const closed = reopenedThisRound
+        ? Boolean(clientApprovedByInvoice.get(invoiceId)
+          && Number(clientApprovedByInvoice.get(invoiceId).roundNo)
+            === Number(state.roundNo))
+        : Boolean(approvedAt);
       const seats = seatsByParty.get(partyId)
         || { designEmployeeId: null, executionEmployeeId: null };
       const actor = logic.reviewActor(auth, seats);
@@ -1746,6 +2158,14 @@ async function getReviewCenter(req, res) {
       }
       const invoiceGallery = galleryRows
         .filter((row) => Number(row.invoiceId) === invoiceId);
+      const invoiceSlots = slotStateRows
+        .filter((row) => Number(row.invoiceId) === invoiceId);
+      const slotExempt = (productId, componentId, kind) => invoiceSlots.some(
+        (row) => Number(row.productId) === Number(productId)
+          && (componentId == null
+            ? row.componentId == null
+            : Number(row.componentId) === Number(componentId))
+          && row.kind === kind);
       const summary = gallery.missingSummary(productLines.map((detail) => {
         const productId = Number(detail.productId);
         return {
@@ -1754,7 +2174,8 @@ async function getReviewCenter(req, res) {
           hasThreeD: invoiceGallery.some((row) =>
             Number(row.productId) === productId
             && row.componentId == null
-            && row.kind === gallery.KIND.ThreeD),
+            && row.kind === gallery.KIND.ThreeD && row.approvedBy),
+          threeDExempt: slotExempt(productId, null, gallery.KIND.ThreeD),
           components: components
             .filter((c) => Number(c.productId) === productId)
             .map((component) => ({
@@ -1762,10 +2183,15 @@ async function getReviewCenter(req, res) {
               componentName: component.componentName,
               hasDrawing: invoiceGallery.some((row) =>
                 Number(row.componentId) === Number(component.componentId)
-                && row.kind === gallery.KIND.Drawing),
+                && row.kind === gallery.KIND.Drawing && row.approvedBy),
+              drawingExempt: slotExempt(
+                productId, component.componentId, gallery.KIND.Drawing),
               hasManufacturing: invoiceGallery.some((row) =>
                 Number(row.componentId) === Number(component.componentId)
-                && row.kind === gallery.KIND.Manufacturing),
+                && row.kind === gallery.KIND.Manufacturing && row.approvedBy),
+              manufacturingExempt: slotExempt(
+                productId, component.componentId,
+                gallery.KIND.Manufacturing),
             })),
         };
       }));
@@ -1780,7 +2206,7 @@ async function getReviewCenter(req, res) {
         const threeD = invoiceGallery.find((row) =>
           Number(row.productId) === productId
           && row.componentId == null
-          && row.kind === gallery.KIND.ThreeD) || null;
+          && row.kind === gallery.KIND.ThreeD && row.approvedBy) || null;
         return {
           productId,
           name: detail.productName,
@@ -2150,6 +2576,77 @@ async function buildSheetProducts(pool, productLines) {
   return products;
 }
 
+// بيانات الورقة الإضافية: المطلوب الآن والمسؤول من مراجعة
+// الفاتورة، وعدد الصور الجاهزة من نموذج المعرض الثابت،
+// وروابط الجوب أوردر وخطة الإنتاج عند وجودها. بلا أسعار.
+async function sheetExtras(pool, auth, invoiceId, partyId) {
+  let review = null;
+  if (invoiceId && partyId && (await reviewTablesReady(pool))) {
+    const invoice = await q.getInvoice(pool, invoiceId);
+    if (invoice) {
+      const state = await readReviewState(pool, partyId, invoiceId);
+      const entries = await readReviewEntries(pool, partyId, invoiceId);
+      const closed = logic.reviewClosed({
+        approvedOrder: Boolean(await approvedOrderAt(pool, invoiceId)),
+        entries, roundNo: state.roundNo,
+      });
+      const people = await q.peopleNames(
+        pool, partyId, invoice.createdBy, invoice.empId);
+      const actor = logic.reviewActor(auth, people.seats);
+      const responsibility = logic.reviewResponsibility({
+        actor, state, closed, people,
+      });
+      review = {
+        phase: state.phase,
+        phaseText: logic.phaseText(state.phase, closed),
+        roundNo: state.roundNo,
+        closed,
+        requiredNow: responsibility.requiredNow,
+        responsible: responsibility.responsible,
+        yourTurn: responsibility.yourTurn,
+      };
+    }
+  }
+  let gallerySummary = null;
+  if (invoiceId) {
+    const details = await q.invoiceDetails(pool, invoiceId);
+    const summary = await gallerySummaryOfInvoice(pool, invoiceId, details);
+    gallerySummary = {
+      missingCount: summary.missingCount,
+      requiredCount: summary.requiredCount,
+      readyCount: summary.requiredCount - summary.missingCount,
+      complete: summary.missingCount === 0,
+      missingText: gallery.missingDescription(summary),
+    };
+  }
+  let hasProductionPlan = false;
+  if (invoiceId && (await q.tableReady(pool, 'ProductionPlans'))
+    && (await q.tableReady(pool, 'ExecutionOrders'))) {
+    const result = await pool.request()
+      .input('invoiceId', sql.Int, invoiceId)
+      .query(`SELECT TOP 1 p.PlanId AS planId
+              FROM ProductionPlans p
+              INNER JOIN ExecutionOrders o
+                ON o.ExecutionOrderId = p.ExecutionOrderId
+              WHERE o.TransactionId = @invoiceId`);
+    hasProductionPlan = result.recordset.length > 0;
+  }
+  return {
+    review,
+    gallerySummary,
+    links: {
+      partyId: partyId ?? null,
+      invoiceId: invoiceId ?? null,
+      hasProductionPlan,
+    },
+    permissions: {
+      canSelectSheetProducts: policy.jobOrder.canSelectSheetProducts(auth),
+      canViewSheet: policy.jobOrder.canViewSheetByRole(auth),
+    },
+    partyInvoices: partyId ? await partyInvoices(pool, partyId) : [],
+  };
+}
+
 // ─── ورقة أمر التشغيل ────────────────────────────────────────
 async function getSheet(req, res) {
   try {
@@ -2224,6 +2721,7 @@ async function getSheet(req, res) {
       },
       products,
       approvalTexts: [logic.APPROVAL_TEXT_1, logic.APPROVAL_TEXT_2],
+      ...(await sheetExtras(pool, auth, invoiceId, invoice.partyId)),
     });
   } catch (err) {
     return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل ورقة الجوب أوردر.');
@@ -2339,6 +2837,10 @@ async function getSheetSelection(req, res) {
       },
       products,
       approvalTexts: [logic.APPROVAL_TEXT_1, logic.APPROVAL_TEXT_2],
+      ...(await sheetExtras(
+        pool, req.auth,
+        invoiceLine ? Number(invoiceLine.invoiceId) : null,
+        party ? party.partyId : null)),
     });
   } catch (err) {
     return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل ورقة المنتجات المختارة.');
@@ -2630,14 +3132,21 @@ async function galleryPermissions(pool, auth, invoice) {
     pool, invoice.partyId, invoice.createdBy, invoice.empId);
   const canView = policy.jobOrder.canViewGallery(auth)
     || await q.isEngineerAccount(pool, auth);
-  const canEdit = gallery.canEditGallery({
+  const seatArgs = {
     isAdmin: policy.roles.admin(auth),
     employeeId: auth?.employeeId,
     seats: people.seats,
     isDesignRole: policy.roles.designEngineer(auth),
     isExecutionRole: policy.roles.executionEngineer(auth),
+  };
+  const canEdit = gallery.canEditGallery(seatArgs);
+  const canAdd = gallery.canAddGallery({
+    ...seatArgs,
+    isFactoryManager: policy.roles.factoryManager(auth),
+    isProductionManager: policy.roles.productionManager(auth),
   });
-  return { people, canView, canEdit };
+  const canExempt = policy.jobOrder.canExemptGallerySlot(auth);
+  return { people, canView, canEdit, canAdd, canExempt };
 }
 
 function galleryImageShape(row, componentCatalogById) {
@@ -2665,12 +3174,13 @@ function galleryImageShape(row, componentCatalogById) {
     createdAt: logic.isoDateTime(row.createdAt),
     approvedBy: row.approvedBy || null,
     approvedAt: logic.isoDateTime(row.approvedAt),
+    approved: Boolean(row.approvedBy),
   };
 }
 
 async function buildGallery(pool, auth, invoice) {
-  const { people, canView, canEdit } = await galleryPermissions(
-    pool, auth, invoice);
+  const { people, canView, canEdit, canAdd, canExempt } =
+    await galleryPermissions(pool, auth, invoice);
   const details = await q.invoiceDetails(pool, invoice.invoiceId);
   const productLines = [];
   const seen = new Set();
@@ -2688,7 +3198,7 @@ async function buildGallery(pool, auth, invoice) {
   const components = await q.componentsOfProducts(pool, productIds);
   const componentIds = components.map((c) => c.componentId);
   const [questions, productAnswers, componentAnswers, catalog,
-    componentCatalog, rows, order] = await Promise.all([
+    componentCatalog, rows, order, slotStates, movements] = await Promise.all([
     q.standardQuestions(pool),
     q.specAnswers(pool, 'Product', productIds),
     q.specAnswers(pool, 'Component', componentIds),
@@ -2696,6 +3206,8 @@ async function buildGallery(pool, auth, invoice) {
     q.componentCatalogImages(pool, componentIds),
     q.galleryRows(pool, invoice.invoiceId),
     q.executionOrderOfInvoice(pool, invoice.invoiceId),
+    q.gallerySlotStates(pool, [invoice.invoiceId]),
+    q.galleryMovements(pool, invoice.invoiceId),
   ]);
   const linkedIds = [...new Set(components
     .map((c) => c.linkedProductId).filter((id) => id != null).map(Number))];
@@ -2717,6 +3229,21 @@ async function buildGallery(pool, auth, invoice) {
     }
   }
   const shaped = rows.map((row) => galleryImageShape(row, componentCatalogById));
+  const slotOf = (productId, componentId, kind) => slotStates.find(
+    (s) => Number(s.productId) === Number(productId)
+      && (componentId == null
+        ? s.componentId == null
+        : Number(s.componentId) === Number(componentId))
+      && s.kind === kind) || null;
+  const slotShape = (slot) => (slot ? {
+    slotStateId: slot.slotStateId,
+    state: slot.state,
+    stateLabel: gallery.slotStateLabel(slot.state),
+    reason: slot.reason,
+    createdBy: slot.createdBy || null,
+    createdAt: logic.isoDateTime(slot.createdAt),
+  } : null);
+  const approvedImg = (img) => Boolean(img.approvedBy);
   const summaryInput = productLines.map((detail) => {
     const productId = Number(detail.productId);
     const productComponents = components
@@ -2725,16 +3252,22 @@ async function buildGallery(pool, auth, invoice) {
       productId,
       productName: detail.productName,
       hasThreeD: shaped.some((img) => Number(img.productId) === productId
-        && img.componentId == null && img.kind === gallery.KIND.ThreeD),
+        && img.componentId == null && img.kind === gallery.KIND.ThreeD
+        && approvedImg(img)),
+      threeDExempt: Boolean(slotOf(productId, null, gallery.KIND.ThreeD)),
       components: productComponents.map((component) => ({
         componentId: component.componentId,
         componentName: component.componentName,
         hasDrawing: shaped.some(
           (img) => Number(img.componentId) === Number(component.componentId)
-            && img.kind === gallery.KIND.Drawing),
+            && img.kind === gallery.KIND.Drawing && approvedImg(img)),
+        drawingExempt: Boolean(slotOf(
+          productId, component.componentId, gallery.KIND.Drawing)),
         hasManufacturing: shaped.some(
           (img) => Number(img.componentId) === Number(component.componentId)
-            && img.kind === gallery.KIND.Manufacturing),
+            && img.kind === gallery.KIND.Manufacturing && approvedImg(img)),
+        manufacturingExempt: Boolean(slotOf(
+          productId, component.componentId, gallery.KIND.Manufacturing)),
       })),
     };
   });
@@ -2765,6 +3298,7 @@ async function buildGallery(pool, auth, invoice) {
       variables: facts.variables,
       exclusions: facts.exclusions,
       threeD,
+      threeDSlot: slotShape(slotOf(productId, null, gallery.KIND.ThreeD)),
       images: productImages,
       // اقتراحات الكتالوج: لا تُحتسب 3D مكتملة إلا باعتمادها.
       suggestions: (catalog.get(productId) || []).map((image) => ({
@@ -2817,6 +3351,10 @@ async function buildGallery(pool, auth, invoice) {
             missingLabels: componentSummary?.missingLabels || [],
             missingCount: componentSummary?.missingCount ?? 0,
             requiredCount: componentSummary?.requiredCount ?? 0,
+            drawingSlot: slotShape(slotOf(
+              productId, componentId, gallery.KIND.Drawing)),
+            manufacturingSlot: slotShape(slotOf(
+              productId, componentId, gallery.KIND.Manufacturing)),
           };
         }),
     };
@@ -2854,7 +3392,8 @@ async function buildGallery(pool, auth, invoice) {
       complete: summary.missingCount === 0,
       missingText: gallery.missingDescription(summary),
     },
-    permissions: { canView, canEdit },
+    permissions: { canView, canEdit, canAdd, canExempt },
+    movements,
     help: [
       'لكل منتج صورة 3D واحدة مطلوبة ومعتمدة، وأي صور إضافية معنونة (عينة أو صورة نهائية) اختيارية.',
       'لكل مكوّن رسم 2D وتصميم تصنيع مطلوبان، والصورة النهائية اختيارية.',
@@ -2882,7 +3421,7 @@ async function galleryTarget(pool, invoiceId, productId, componentId) {
   return { detail, component: null };
 }
 
-async function loadGalleryInvoice(req, res, { edit = false } = {}) {
+async function loadGalleryInvoice(req, res, { edit = false, add = false, exempt = false } = {}) {
   const invoiceId = intParam(req.params.invoiceId);
   if (!invoiceId) {
     fail(res, 400, 'اختر الفاتورة أولًا.');
@@ -2894,16 +3433,25 @@ async function loadGalleryInvoice(req, res, { edit = false } = {}) {
     fail(res, 404, 'الفاتورة غير موجودة.');
     return null;
   }
-  const { canView, canEdit } = await galleryPermissions(pool, req.auth, invoice);
+  const { canView, canEdit, canAdd, canExempt } =
+    await galleryPermissions(pool, req.auth, invoice);
   if (!canView) {
     fail(res, 403, 'معرض صور الجوب أوردر لأصحاب صلاحية أمر التنفيذ وطاقم المصنع والإنتاج والمهندسين فقط.');
     return null;
   }
   if (edit && !canEdit) {
-    fail(res, 403, 'إضافة صور المعرض واعتماد اقتراحات الكتالوج لمهندس التصميم أو التنفيذ المسند أو بالدور عند فراغ المقعد، أو الأدمن فقط.');
+    fail(res, 403, 'اعتماد صور المعرض واقتراحات الكتالوج لمهندس التصميم أو التنفيذ المسند أو بالدور عند فراغ المقعد، أو الأدمن فقط.');
     return null;
   }
-  return { pool, invoice, canView, canEdit };
+  if (add && !canAdd) {
+    fail(res, 403, 'إضافة صور المنتج للمهندسين المسندين ومديري المصنع والإنتاج والأدمن فقط.');
+    return null;
+  }
+  if (exempt && !canExempt) {
+    fail(res, 403, 'إعفاء المدير لمدير المصنع أو مدير الإنتاج أو الأدمن فقط.');
+    return null;
+  }
+  return { pool, invoice, canView, canEdit, canAdd, canExempt };
 }
 
 async function getGallery(req, res) {
@@ -2925,7 +3473,7 @@ function galleryNoteFields(body) {
 
 async function addGalleryImage(req, res) {
   try {
-    const loaded = await loadGalleryInvoice(req, res, { edit: true });
+    const loaded = await loadGalleryInvoice(req, res, { add: true });
     if (!loaded) return undefined;
     const productId = intParam(req.body?.productId);
     const componentId = req.body?.componentId
@@ -2944,6 +3492,10 @@ async function addGalleryImage(req, res) {
       req.file, gallery.kindLabel(kindCheck.kind));
     if (fileError) return fail(res, 400, fileError);
     const { note, dimensions } = galleryNoteFields(req.body);
+    const replace = req.body?.replace === 'true' || req.body?.replace === true;
+    // صورة المهندس/الأدمن معتمدة فورًا، وصورة مدير المصنع أو
+    // الإنتاج تنتظر «اعتماد الصورة» من المهندس.
+    const approved = loaded.canEdit;
     const galleryImageId = await q.insertGalleryImage(loaded.pool, {
       invoiceId: loaded.invoice.invoiceId,
       productId,
@@ -2954,9 +3506,25 @@ async function addGalleryImage(req, res) {
       note,
       dimensions,
       actor: actorName(req.auth),
+      approved,
+      replace,
+    });
+    await q.galleryMovement(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      action: replace ? 'GalleryImageReplaced' : 'GalleryImageAdded',
+      actor: actorName(req.auth),
+      data: {
+        text: `${replace ? 'استُبدلت' : 'أُضيفت'} ${gallery.kindLabel(kindCheck.kind)}`
+          + ` لمنتج ${target.detail.productName}`
+          + `${target.component ? ` — ${target.component.componentName}` : ''}`
+          + `${approved ? ' معتمدة' : ' بانتظار اعتماد المهندس'}.`,
+        productId, componentId, kind: kindCheck.kind, galleryImageId,
+      },
     });
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
-    return ok(res, `تمت إضافة ${gallery.kindLabel(kindCheck.kind)} إلى معرض الجوب أوردر.`, {
+    return ok(res, approved
+      ? `تمت إضافة ${gallery.kindLabel(kindCheck.kind)} معتمدة إلى معرض الجوب أوردر.`
+      : `أُضيفت ${gallery.kindLabel(kindCheck.kind)} وتنتظر اعتماد المهندس.`, {
       galleryImageId, gallery: data,
     });
   } catch (err) {
@@ -2995,19 +3563,27 @@ async function approveCatalogImage(req, res) {
       loaded.pool, loaded.invoice.invoiceId, productId, componentId);
     if (target.error) return fail(res, 400, target.error);
     let kind;
+    const wantedKind = req.body?.kind
+      ? gallery.normalizeKind(req.body.kind) : null;
     if (catalogImageId) {
       const catalog = await q.catalogImages(loaded.pool, [productId]);
       const image = (catalog.get(Number(productId)) || [])
         .find((img) => Number(img.catalogImageId) === Number(catalogImageId));
       if (!image) return fail(res, 404, 'صورة الكتالوج المقترحة ليست لهذا المنتج.');
-      kind = gallery.KIND.ThreeD;
+      // استخدام المقترح كـ3D أو إضافته للمعرض تحديدًا
+      // (عينة/نهائية) باختيار المهندس.
+      kind = wantedKind || gallery.KIND.ThreeD;
+      const kindCheck = gallery.validateGalleryKind({ kind, componentId });
+      if (kindCheck.error) return fail(res, 400, kindCheck.error);
+      kind = kindCheck.kind;
     } else {
       const componentCatalog = await q.componentCatalogImages(
         loaded.pool, [componentId]);
       const image = (componentCatalog.get(Number(componentId)) || [])
         .find((img) => Number(img.componentImageId) === Number(componentImageId));
       if (!image) return fail(res, 404, 'صورة الكتالوج المقترحة ليست لهذا المكوّن.');
-      kind = gallery.normalizeKind(image.kind) || gallery.KIND.Final;
+      kind = wantedKind || gallery.normalizeKind(image.kind)
+        || gallery.KIND.Final;
       const kindCheck = gallery.validateGalleryKind({ kind, componentId });
       if (kindCheck.error) return fail(res, 400, kindCheck.error);
       kind = kindCheck.kind;
@@ -3023,6 +3599,18 @@ async function approveCatalogImage(req, res) {
       note,
       dimensions,
       actor: actorName(req.auth),
+      replace: req.body?.replace === true,
+    });
+    await q.galleryMovement(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      action: 'GalleryCatalogApproved',
+      actor: actorName(req.auth),
+      data: {
+        text: `اعتمد المهندس اقتراح كتالوج ${gallery.kindLabel(kind)}`
+          + ` لمنتج ${target.detail.productName}`
+          + `${target.component ? ` — ${target.component.componentName}` : ''}.`,
+        productId, componentId, kind, galleryImageId,
+      },
     });
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
     return ok(res, `اعتمد المهندس اقتراح الكتالوج ${gallery.kindLabel(kind)} على هذا الجوب أوردر.`, {
@@ -3042,15 +3630,242 @@ async function deleteGalleryImage(req, res) {
     if (!loaded) return undefined;
     const galleryImageId = intParam(req.params.galleryImageId);
     if (!galleryImageId) return fail(res, 400, 'اختر صورة المعرض أولًا.');
+    const before = (await q.galleryRows(loaded.pool, loaded.invoice.invoiceId))
+      .find((row) => Number(row.galleryImageId) === galleryImageId);
     const removed = await q.deleteGalleryImage(
       loaded.pool, loaded.invoice.invoiceId, galleryImageId);
     if (!removed) return fail(res, 404, 'صورة المعرض غير موجودة على هذا الجوب أوردر.');
+    await q.galleryMovement(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      action: 'GalleryImageDeleted',
+      actor: actorName(req.auth),
+      data: {
+        text: `حُذفت ${gallery.kindLabel(before?.kind)} من معرض الجوب أوردر.`,
+        productId: before?.productId ?? null,
+        componentId: before?.componentId ?? null,
+        kind: before?.kind ?? null, galleryImageId,
+      },
+    });
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
     return ok(res, 'حُذفت صورة المعرض، وصور الكتالوج الأصلية كما هي.', {
       gallery: data,
     });
   } catch (err) {
     return fail(res, err.statusCode || 500, err.message || 'تعذر حذف صورة المعرض.');
+  }
+}
+
+// اعتماد كل مقترحات الكتالوج للأمر كله أو لمنتج واحد:
+// 3D المنتج من أول اقتراح (الرئيسية أولًا) إن لم توجد معتمدة،
+// و2D/تصنيع كل مكوّن من اقتراحات نوعه إن لم يوجد معتمد،
+// والنهائية المقترحة تُضاف للمعرض. الموجود المعتمد لا يُستبدل.
+async function approveAllCatalog(req, res) {
+  try {
+    const loaded = await loadGalleryInvoice(req, res, { edit: true });
+    if (!loaded) return undefined;
+    const onlyProductId = req.body?.productId
+      ? intParam(req.body.productId) : null;
+    if (req.body?.productId && !onlyProductId) {
+      return fail(res, 400, 'اختر المنتج أولًا.');
+    }
+    const invoiceId = loaded.invoice.invoiceId;
+    const details = await q.invoiceDetails(loaded.pool, invoiceId);
+    const productIds = [...new Set(details.map((d) => Number(d.productId)))]
+      .filter((id) => !onlyProductId || id === onlyProductId);
+    if (onlyProductId && productIds.length === 0) {
+      return fail(res, 404, 'المنتج ليس من منتجات هذا الـ Job Order.');
+    }
+    const components = await q.componentsOfProducts(loaded.pool, productIds);
+    const [catalog, componentCatalog, rows] = await Promise.all([
+      q.catalogImages(loaded.pool, productIds),
+      q.componentCatalogImages(
+        loaded.pool, components.map((c) => c.componentId)),
+      q.galleryRows(loaded.pool, invoiceId),
+    ]);
+    const hasApproved = (productId, componentId, kind) => rows.some(
+      (row) => Number(row.productId) === Number(productId)
+        && (componentId == null
+          ? row.componentId == null
+          : Number(row.componentId) === Number(componentId))
+        && row.kind === kind && row.approvedBy);
+    const alreadyCatalog = (catalogImageId, componentImageId) => rows.some(
+      (row) => (catalogImageId != null
+        && Number(row.catalogImageId) === Number(catalogImageId))
+        || (componentImageId != null
+          && Number(row.componentImageId) === Number(componentImageId)));
+    let approvedCount = 0;
+    for (const productId of productIds) {
+      const suggestions = catalog.get(productId) || [];
+      if (suggestions.length > 0
+        && !hasApproved(productId, null, gallery.KIND.ThreeD)) {
+        await q.insertGalleryImage(loaded.pool, {
+          invoiceId, productId, componentId: null,
+          kind: gallery.KIND.ThreeD,
+          catalogImageId: suggestions[0].catalogImageId,
+          actor: actorName(req.auth),
+        });
+        approvedCount += 1;
+      }
+      for (const component of components
+        .filter((c) => Number(c.productId) === productId)) {
+        const compSuggestions = componentCatalog
+          .get(Number(component.componentId)) || [];
+        for (const kind of [gallery.KIND.Drawing,
+          gallery.KIND.Manufacturing, gallery.KIND.Final]) {
+          if (kind !== gallery.KIND.Final
+            && hasApproved(productId, component.componentId, kind)) continue;
+          const suggestion = compSuggestions.find(
+            (img) => (gallery.normalizeKind(img.kind)
+              || gallery.KIND.Final) === kind
+              && !alreadyCatalog(null, img.componentImageId));
+          if (!suggestion) continue;
+          await q.insertGalleryImage(loaded.pool, {
+            invoiceId, productId,
+            componentId: component.componentId,
+            kind,
+            componentImageId: suggestion.componentImageId,
+            actor: actorName(req.auth),
+          });
+          approvedCount += 1;
+          if (kind === gallery.KIND.Final) break;
+        }
+      }
+    }
+    await q.galleryMovement(loaded.pool, {
+      invoiceId,
+      action: 'GalleryCatalogApproveAll',
+      actor: actorName(req.auth),
+      data: {
+        text: onlyProductId
+          ? `اعتمد المهندس كل مقترحات كتالوج منتج (${approvedCount} صورة).`
+          : `اعتمد المهندس كل مقترحات كتالوج الأمر (${approvedCount} صورة).`,
+        productId: onlyProductId, approvedCount,
+      },
+    });
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res, approvedCount > 0
+      ? `اعتُمدت ${approvedCount} من مقترحات الكتالوج.`
+      : 'لا مقترحات كتالوج جديدة لاعتمادها؛ المعتمد موجود أصلًا.', {
+      approvedCount, gallery: data,
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500,
+      err.message || 'تعذر اعتماد مقترحات الكتالوج.');
+  }
+}
+
+// «اعتماد الصورة» المرفوعة المنتظرة — للمهندسين والأدمن.
+async function approveGalleryImage(req, res) {
+  try {
+    const loaded = await loadGalleryInvoice(req, res, { edit: true });
+    if (!loaded) return undefined;
+    const galleryImageId = intParam(req.params.galleryImageId);
+    if (!galleryImageId) return fail(res, 400, 'اختر الصورة أولًا.');
+    const row = (await q.galleryRows(loaded.pool, loaded.invoice.invoiceId))
+      .find((r) => Number(r.galleryImageId) === galleryImageId);
+    if (!row) return fail(res, 404, 'صورة المعرض غير موجودة على هذا الجوب أوردر.');
+    if (row.approvedBy) return fail(res, 409, 'الصورة معتمدة أصلًا.');
+    const done = await q.approveGalleryImage(
+      loaded.pool, loaded.invoice.invoiceId, galleryImageId,
+      actorName(req.auth));
+    if (!done) return fail(res, 409, 'تغيّرت الصورة للتو. حدّث المعرض.');
+    await q.galleryMovement(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      action: 'GalleryImageApproved',
+      actor: actorName(req.auth),
+      data: {
+        text: `اعتُمدت ${gallery.kindLabel(row.kind)} في معرض الجوب أوردر.`,
+        productId: row.productId, componentId: row.componentId,
+        kind: row.kind, galleryImageId,
+      },
+    });
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res, `اعتُمدت ${gallery.kindLabel(row.kind)}.`, { gallery: data });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر اعتماد الصورة.');
+  }
+}
+
+// «لا ينطبق»/«إعفاء المدير» لخانة مطلوبة بسبب إلزامي.
+async function setGallerySlotState(req, res) {
+  try {
+    const state = String(req.body?.state || '');
+    const loaded = await loadGalleryInvoice(req, res, {
+      add: state !== gallery.SLOT_STATE.ManagerExempt,
+      exempt: state === gallery.SLOT_STATE.ManagerExempt,
+    });
+    if (!loaded) return undefined;
+    const productId = intParam(req.body?.productId);
+    const componentId = req.body?.componentId
+      ? intParam(req.body.componentId) : null;
+    if (!productId || (req.body?.componentId && !componentId)) {
+      return fail(res, 400, 'اختر المنتج أو المكوّن أولًا.');
+    }
+    const kindCheck = gallery.validateGalleryKind({
+      kind: req.body?.kind, componentId,
+    });
+    if (kindCheck.error) return fail(res, 400, kindCheck.error);
+    if (!gallery.isRequiredKind({ kind: kindCheck.kind, componentId })) {
+      return fail(res, 400, '«لا ينطبق» و«إعفاء المدير» للخانات المطلوبة فقط.');
+    }
+    const verdict = gallery.validateSlotState({
+      state, reason: req.body?.reason, canExempt: loaded.canExempt,
+    });
+    if (verdict.error) return fail(res, verdict.status || 400, verdict.error);
+    const target = await galleryTarget(
+      loaded.pool, loaded.invoice.invoiceId, productId, componentId);
+    if (target.error) return fail(res, 400, target.error);
+    const slotStateId = await q.upsertGallerySlotState(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      productId, componentId, kind: kindCheck.kind,
+      state: verdict.state, reason: verdict.reason,
+      actor: actorName(req.auth),
+    });
+    await q.galleryMovement(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      action: verdict.state === gallery.SLOT_STATE.ManagerExempt
+        ? 'GallerySlotManagerExempt' : 'GallerySlotNotApplicable',
+      actor: actorName(req.auth),
+      data: {
+        text: `${gallery.slotStateLabel(verdict.state)}: `
+          + `${gallery.kindLabel(kindCheck.kind)} لمنتج `
+          + `${target.detail.productName}`
+          + `${target.component ? ` — ${target.component.componentName}` : ''}. `
+          + `السبب: ${verdict.reason}`,
+        productId, componentId, kind: kindCheck.kind, slotStateId,
+      },
+    });
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res,
+      `سُجّل «${gallery.slotStateLabel(verdict.state)}» لخانة `
+      + `${gallery.kindLabel(kindCheck.kind)} ولن تُحتسب ناقصة.`,
+      { slotStateId, gallery: data });
+  } catch (err) {
+    return fail(res, err.statusCode || 500,
+      err.message || 'تعذر تسجيل حالة خانة الصورة.');
+  }
+}
+
+async function clearGallerySlotState(req, res) {
+  try {
+    const loaded = await loadGalleryInvoice(req, res, { add: true });
+    if (!loaded) return undefined;
+    const slotStateId = intParam(req.params.slotStateId);
+    if (!slotStateId) return fail(res, 400, 'اختر حالة الخانة أولًا.');
+    const removed = await q.deleteGallerySlotState(
+      loaded.pool, loaded.invoice.invoiceId, slotStateId);
+    if (!removed) return fail(res, 404, 'حالة الخانة غير موجودة.');
+    await q.galleryMovement(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      action: 'GallerySlotStateCleared',
+      actor: actorName(req.auth),
+      data: { text: 'أُلغيت حالة خانة صورة وعادت مطلوبة.', slotStateId },
+    });
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res, 'أُلغيت حالة الخانة وعادت مطلوبة.', { gallery: data });
+  } catch (err) {
+    return fail(res, err.statusCode || 500,
+      err.message || 'تعذر إلغاء حالة خانة الصورة.');
   }
 }
 
@@ -3082,6 +3897,13 @@ async function gallerySummaryOfInvoice(pool, invoiceId, details) {
   const productIds = [...new Set(details.map((d) => Number(d.productId)))];
   const components = await q.componentsOfProducts(pool, productIds);
   const rows = await q.galleryRows(pool, invoiceId);
+  const slotStates = await q.gallerySlotStates(pool, [invoiceId]);
+  const exempt = (productId, componentId, kind) => slotStates.some(
+    (s) => Number(s.productId) === Number(productId)
+      && (componentId == null
+        ? s.componentId == null
+        : Number(s.componentId) === Number(componentId))
+      && s.kind === kind);
   const byProduct = new Map();
   for (const detail of details) {
     if (!byProduct.has(Number(detail.productId))) {
@@ -3092,7 +3914,9 @@ async function gallerySummaryOfInvoice(pool, invoiceId, details) {
     productId: detail.productId,
     productName: detail.productName,
     hasThreeD: rows.some((row) => Number(row.productId) === Number(detail.productId)
-      && row.componentId == null && row.kind === gallery.KIND.ThreeD),
+      && row.componentId == null && row.kind === gallery.KIND.ThreeD
+      && row.approvedBy),
+    threeDExempt: exempt(detail.productId, null, gallery.KIND.ThreeD),
     components: components
       .filter((c) => Number(c.productId) === Number(detail.productId))
       .map((component) => ({
@@ -3100,10 +3924,15 @@ async function gallerySummaryOfInvoice(pool, invoiceId, details) {
         componentName: component.componentName,
         hasDrawing: rows.some(
           (row) => Number(row.componentId) === Number(component.componentId)
-            && row.kind === gallery.KIND.Drawing),
+            && row.kind === gallery.KIND.Drawing && row.approvedBy),
+        drawingExempt: exempt(
+          detail.productId, component.componentId, gallery.KIND.Drawing),
         hasManufacturing: rows.some(
           (row) => Number(row.componentId) === Number(component.componentId)
-            && row.kind === gallery.KIND.Manufacturing),
+            && row.kind === gallery.KIND.Manufacturing && row.approvedBy),
+        manufacturingExempt: exempt(
+          detail.productId, component.componentId,
+          gallery.KIND.Manufacturing),
       })),
   })));
 }
@@ -3117,6 +3946,9 @@ module.exports = {
   getReview,
   addReviewEntry,
   reopenReview,
+  getFileContext,
+  requestOpinion,
+  transferDesign,
   getReviewCenter,
   getSheet,
   searchSheetProducts,
@@ -3129,6 +3961,10 @@ module.exports = {
   getGallery,
   addGalleryImage,
   approveCatalogImage,
+  approveAllCatalog,
+  approveGalleryImage,
+  setGallerySlotState,
+  clearGallerySlotState,
   deleteGalleryImage,
   galleryImageContent,
   // للاختبارات النقية

@@ -26,6 +26,7 @@ const KIND = {
   Change: 'Change',
   ClientApproved: 'ClientApproved',
   ClientChange: 'ClientChange',
+  Reopen: 'Reopen',
 };
 const SEAT = { Factory: 'Factory', Production: 'Production' };
 const TARGET = { Design: 'Design', Sales: 'Sales' };
@@ -73,6 +74,7 @@ function kindText(kind, targetSeat) {
     case KIND.Change: return 'طلب تعديل';
     case KIND.ClientApproved: return 'وافق العميل';
     case KIND.ClientChange: return 'طلب العميل تعديلًا';
+    case KIND.Reopen: return 'إعادة المراجعة لمهندس التنفيذ';
     default: return kind || '';
   }
 }
@@ -109,6 +111,9 @@ function reviewActor(auth, seats = {}) {
     canComment: admin || factoryManager || productionManager,
     canCloseFactory: admin || factoryManager,
     canCloseProduction: admin || productionManager,
+    canReopenClosed: policy.jobOrder.canReopenClosedReview(auth),
+    isAssignedExecution,
+    isAssignedDesign,
   };
 }
 
@@ -118,6 +123,12 @@ function reviewActions(actor, state, closed) {
   return {
     canFinish: open && actor.canFinish && state.phase === PHASE.Reviewing,
     canReopen: open && actor.canFinish && state.phase === PHASE.FollowUp,
+    canReopenClosed: closed && actor.canReopenClosed === true,
+    canMarkCost: open
+      && ((actor.canCloseFactory && state.phase === PHASE.WaitingManagers
+        && !state.factoryCloseKind)
+        || (actor.canCloseProduction && state.phase === PHASE.WaitingManagers
+          && !state.productionCloseKind)),
     canInquire: open && actor.canFinish,
     canNote: open && actor.canNote,
     canComment: open && actor.canComment,
@@ -200,6 +211,135 @@ function validateReviewEntry({ kind, body, target, seat, actor, state, closed })
       return fail('نوع المراجعة غير معروف.');
   }
   return { ok: true, text };
+}
+
+// الإغلاق: اعتماد فعلي أو موافقة عميل في الجولة الحالية،
+// وإعادة المراجعة بعد الإغلاق (حركة Reopen في الجولة الحالية
+// بلا موافقة عميل بعدها) تفتح جولة جديدة لمهندس التنفيذ.
+function reviewClosed({ approvedOrder, entries = [], roundNo }) {
+  const round = (entries || []).filter(
+    (e) => Number(e.roundNo) === Number(roundNo));
+  const lastReopen = [...round].reverse()
+    .find((e) => e.kind === KIND.Reopen);
+  const clientApproved = round.some((e) => e.kind === KIND.ClientApproved
+    && (!lastReopen || Number(e.reviewId) > Number(lastReopen.reviewId)));
+  if (clientApproved) return true;
+  if (lastReopen) return false;
+  return Boolean(approvedOrder);
+}
+
+// «دورك» والمطلوب الآن والمسؤول من المرحلة وأعلام الفاعل.
+function reviewResponsibility({ actor, state, closed, people = {} }) {
+  const name = (v, fallback) => String(v || '').trim() || fallback;
+  if (closed) {
+    return {
+      yourTurn: false,
+      requiredNow: 'المراجعة معتمدة ومنتهية. لا إجراء مطلوبًا.',
+      responsible: '—',
+    };
+  }
+  if (state.phase === PHASE.WaitingManagers) {
+    const waiting = [];
+    if (!state.factoryCloseKind) waiting.push('مدير المصنع');
+    if (!state.productionCloseKind) waiting.push('مدير الإنتاج');
+    return {
+      yourTurn: Boolean(
+        (actor.canCloseFactory && !state.factoryCloseKind)
+        || (actor.canCloseProduction && !state.productionCloseKind)),
+      requiredNow: 'اعتماد مبدئي أو طلب تعديل من كل مدير، وطلب التعديل يغلب.',
+      responsible: waiting.join(' و') || 'مديرا المصنع والإنتاج',
+    };
+  }
+  if (state.phase === PHASE.FollowUp) {
+    return {
+      yourTurn: Boolean(actor.canFollowUp),
+      requiredNow: 'متابعة العميل: تسجيل موافقته أو طلب تعديله.',
+      responsible: `${name(people.salesName, 'موظف المبيعات')} و`
+        + `${name(people.designName, 'مهندس التصميم')}`,
+    };
+  }
+  return {
+    yourTurn: Boolean(actor.canFinish),
+    requiredNow: 'مراجعة مهندس التنفيذ وإنهاؤها بعد اكتمال الصور المطلوبة.',
+    responsible: name(people.executionName, 'مهندس التنفيذ'),
+  };
+}
+
+// طلب رأي: المستقبلون المسموحون مهندسو التنفيذ ومديرا المصنع
+// والإنتاج فقط؛ أي اسم خارج القائمة المؤهلة يُرفض خادميًا.
+function opinionVerdict({ text, usernames, eligible }) {
+  const body = String(text ?? '').trim();
+  if (!body) return { ok: false, status: 400, message: 'اكتب نص طلب الرأي.' };
+  const wanted = [...new Set((usernames || [])
+    .map((u) => String(u || '').trim()).filter(Boolean))];
+  if (wanted.length === 0) {
+    return { ok: false, status: 400, message: 'اختر من يُرسل إليهم طلب الرأي.' };
+  }
+  const allowed = new Map((eligible || [])
+    .map((u) => [String(u).toLowerCase(), u]));
+  const recipients = [];
+  for (const username of wanted) {
+    const hit = allowed.get(username.toLowerCase());
+    if (!hit) {
+      return {
+        ok: false, status: 403,
+        message: 'طلب الرأي يُرسل لمهندسي التنفيذ ومديري المصنع والإنتاج فقط.',
+      };
+    }
+    recipients.push(hit);
+  }
+  return { ok: true, text: body.slice(0, 1000), recipients };
+}
+
+function opinionNotice({ partyId, invoiceId, partyName, invoiceNumber, text, recipients }) {
+  const preview = text.length > 300 ? `${text.slice(0, 300)}…` : text;
+  const invoicePart = invoiceNumber ? `، فاتورة ${invoiceNumber}` : '';
+  return [{
+    title: 'طلب رأي — جوب أوردر',
+    message: truncate900(
+      `جوب أوردر العميل ${partyName}${invoicePart}: طلب رأي. ${preview}`),
+    formName: invoiceId
+      ? reviewForm(partyId, invoiceId)
+      : `customers/${partyId}/job-spec`,
+    relatedTable: 'Parties',
+    relatedId: null,
+    recipients,
+  }];
+}
+
+// تحويل مهندس التصميم: للأدمن أو صاحب مقعد التصميم الحالي،
+// وإن خلا المقعد فمهندس تصميم بالدور أو الأدمن. سبب إلزامي.
+function transferDesignVerdict({ auth, seats = {}, employeeId, reason }) {
+  const fail = (message, status = 400) => ({ ok: false, status, message });
+  const text = String(reason ?? '').trim();
+  const current = seats.designEmployeeId ?? null;
+  if (!(Number(employeeId) > 0)) return fail('اختر مهندس التصميم.');
+  if (!text) return fail('اكتب سبب تحويل مهندس التصميم.');
+  if (current != null && Number(employeeId) === Number(current)) {
+    return fail('مهندس التصميم المختار هو صاحب المقعد أصلًا.');
+  }
+  const allowed = policy.roles.admin(auth) || isDesignSeat(auth, seats)
+    || (current == null && policy.roles.designEngineer(auth));
+  if (!allowed) {
+    return fail('تحويل مهندس التصميم لصاحب مقعد التصميم أو الأدمن فقط.', 403);
+  }
+  return { ok: true, isChange: current != null, reason: text.slice(0, 1000) };
+}
+
+function transferDesignNotice({
+  partyId, partyName, oldName, newName, reason, recipients,
+}) {
+  const from = oldName ? ` من ${oldName}` : '';
+  return [{
+    title: 'تحويل مهندس التصميم',
+    message: truncate900(
+      `جوب أوردر العميل ${partyName}: تم تحويل مهندس التصميم${from} `
+      + `إلى ${newName}. السبب: ${reason}`),
+    formName: `customers/${partyId}/job-spec`,
+    relatedTable: 'Parties',
+    relatedId: null,
+    recipients,
+  }];
 }
 
 // ─── إشعارات المراجعة والاعتماد (نصوص بلازور حرفيًا) ────────
@@ -890,6 +1030,12 @@ module.exports = {
   reviewActor,
   reviewActions,
   validateReviewEntry,
+  reviewClosed,
+  reviewResponsibility,
+  opinionVerdict,
+  opinionNotice,
+  transferDesignVerdict,
+  transferDesignNotice,
   reviewForm,
   notifyManagers,
   notifyInquiry,
@@ -898,6 +1044,7 @@ module.exports = {
   COST_CHANGE_REASON,
   clientApprovedNotice,
   clientChangeNotice,
+  concernedNotice,
   isDesignSeat,
   canAssignExecution,
   assignExecutionVerdict,

@@ -52,6 +52,8 @@ function permissionsFor(auth) {
     canSeeCost: policy.canSeeCost(auth),
     canSeeInvoices: policy.canSeeInvoices(auth),
     canOpenExecution: policy.canOpenExecution(auth),
+    // تكاليف الأوردر: أدمن/مدير حسابات/محاسب/مصنع فقط.
+    canSeeOrderCosts: policy.canSeeCost(auth),
   };
 }
 
@@ -151,6 +153,20 @@ function hasOpenChangeRequest(notes) {
 }
 
 // CanKeepJobCost: تكلفة محفوظة + حالة طلب تعديل (4/8) أو طلب مفتوح
+// رد المصنع (تسعير/بديل/لا يمكن التسعير) فقط عند انتظار رد
+// المصنع أو طلب تعديل مفتوح، و«لا يمكن التسعير» تبقى عند
+// الامتناع لإعادة التسعير — الفرض في الخادم.
+function canFactoryReply({ pricingStatusId, hasOpenChangeRequest: open }) {
+  return needsReply(pricingStatusId) || open === true
+    || cannotPrice(pricingStatusId);
+}
+
+function factoryReplyError(state) {
+  return canFactoryReply(state)
+    ? null
+    : 'التسعير والبديل ولا يمكن التسعير عند انتظار رد المصنع أو طلب تعديل مفتوح فقط.';
+}
+
 function canKeepCost(card) {
   const hasCost = TIERS.some((tier) => Number(card?.costs?.[tier]) > 0);
   return hasCost && ([4, 8].includes(card?.pricingStatusId) || card?.hasOpenChangeRequest === true);
@@ -300,6 +316,8 @@ module.exports = {
   parseInquiry,
   hasOpenChangeRequest,
   canKeepCost,
+  canFactoryReply,
+  factoryReplyError,
   stripPrices,
   specLines,
   splitSpecLines,

@@ -308,11 +308,30 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         const chunk = invoiceIds.slice(i, i + 500);
         galleryRows.push(...await q(`
           SELECT TransactionId AS invoiceId, ProductId AS productId,
-            ComponentId AS componentId, ImageKind AS kind
+            ComponentId AS componentId, ImageKind AS kind,
+            ApprovedBy AS approvedBy
           FROM dbo.JobOrderGalleryImages
           WHERE TransactionId IN (${inList(chunk)})`));
       }
     }
+    const slotRows = [];
+    if (await tableReady(pool, sql, 'JobOrderGallerySlotStates')) {
+      for (let i = 0; i < invoiceIds.length; i += 500) {
+        const chunk = invoiceIds.slice(i, i + 500);
+        slotRows.push(...await q(`
+          SELECT TransactionId AS invoiceId, ProductId AS productId,
+            ComponentId AS componentId, ImageKind AS kind
+          FROM dbo.JobOrderGallerySlotStates
+          WHERE TransactionId IN (${inList(chunk)})`));
+      }
+    }
+    const slotExempt = (invoiceId, productId, componentId, kind) =>
+      slotRows.some((row) => Number(row.invoiceId) === invoiceId
+        && Number(row.productId) === Number(productId)
+        && (componentId == null
+          ? row.componentId == null
+          : Number(row.componentId) === Number(componentId))
+        && row.kind === kind);
     const out = [];
     for (const order of orders) {
       const invoiceId = Number(order.invoiceId);
@@ -328,7 +347,10 @@ async function loadSourceItems(pool, sql, auth, ctx) {
           productName: detail.productName,
           hasThreeD: galleryRows.some((row) => Number(row.invoiceId) === invoiceId
             && Number(row.productId) === productId
-            && row.componentId == null && row.kind === gallery.KIND.ThreeD),
+            && row.componentId == null && row.kind === gallery.KIND.ThreeD
+            && row.approvedBy),
+          threeDExempt: slotExempt(
+            invoiceId, productId, null, gallery.KIND.ThreeD),
           components: componentRows
             .filter((c) => Number(c.productId) === productId)
             .map((component) => ({
@@ -337,11 +359,15 @@ async function loadSourceItems(pool, sql, auth, ctx) {
               hasDrawing: galleryRows.some(
                 (row) => Number(row.invoiceId) === invoiceId
                   && Number(row.componentId) === Number(component.componentId)
-                  && row.kind === gallery.KIND.Drawing),
+                  && row.kind === gallery.KIND.Drawing && row.approvedBy),
+              drawingExempt: slotExempt(invoiceId, productId,
+                component.componentId, gallery.KIND.Drawing),
               hasManufacturing: galleryRows.some(
                 (row) => Number(row.invoiceId) === invoiceId
                   && Number(row.componentId) === Number(component.componentId)
-                  && row.kind === gallery.KIND.Manufacturing),
+                  && row.kind === gallery.KIND.Manufacturing && row.approvedBy),
+              manufacturingExempt: slotExempt(invoiceId, productId,
+                component.componentId, gallery.KIND.Manufacturing),
             })),
         });
       }
