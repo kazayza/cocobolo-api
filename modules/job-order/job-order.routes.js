@@ -43,6 +43,11 @@ router.post('/execution-orders/invoice/:invoiceId/request-change',
 router.post('/execution-orders/invoice/:invoiceId/assign-execution',
   controller.assignExecution);
 
+// مركز مراجعة أوامر التشغيل (بند بيومى 6): تجميع التبويبات
+// الأربع بمراحل المراجعة الحقيقية وعدّ الصور الناقصة، للعرض
+// فقط؛ الإجراءات على مسارات المراجعة التالية ببواباتها.
+router.get('/review-center', controller.getReviewCenter);
+
 // مراجعة الجوب أوردر لكل فاتورة
 router.get('/review/invoice/:invoiceId', controller.getReview);
 router.post('/review/invoice/:invoiceId/entries', controller.addReviewEntry);

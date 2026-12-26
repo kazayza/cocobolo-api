@@ -520,3 +520,21 @@ test('معرض الصور: بوابات السياسة عرضًا وتحريرً
     assert.equal(policy.jobOrder.canEditGalleryByRole(auth(role)), false, role);
   }
 });
+
+test('مركز المراجعة: أربع تبويبات هي المراحل الحقيقية وإغلاقها', () => {
+  assert.deepEqual(logic.REVIEW_TABS.map((tab) => tab.key),
+    ['Reviewing', 'WaitingManagers', 'FollowUp', 'Closed']);
+  assert.deepEqual(logic.REVIEW_TABS.map((tab) => tab.label), [
+    'مراجعة مهندس التنفيذ', 'إغلاق المديرين',
+    'متابعة العميل', 'معتمد ومنتهى',
+  ]);
+  assert.equal(logic.reviewTabOf('Reviewing', false), 'Reviewing');
+  assert.equal(logic.reviewTabOf('WaitingManagers', false), 'WaitingManagers');
+  assert.equal(logic.reviewTabOf('FollowUp', false), 'FollowUp');
+  // الإغلاق يغلب المرحلة المخزنة، والمجهول يعود لمراجعة التنفيذ
+  // كما في phaseText الحالية، بلا حالة مخترعة.
+  assert.equal(logic.reviewTabOf('FollowUp', true), 'Closed');
+  assert.equal(logic.reviewTabOf('Reviewing', true), 'Closed');
+  assert.equal(logic.reviewTabOf(null, false), 'Reviewing');
+  assert.equal(logic.reviewTabOf('SomethingElse', false), 'Reviewing');
+});

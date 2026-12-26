@@ -1494,6 +1494,420 @@ async function reopenReview(req, res) {
   }
 }
 
+// ─── مركز مراجعة أوامر التشغيل (بند بيومى 6) ─────────────────
+// تجميع واحد لشاشة أصلية بأربع تبويبات هي مراحل المراجعة
+// الحقيقية وإغلاقها (logic.REVIEW_TABS): كل أمر تشغيل دخل
+// سير المراجعة (حالة مراجعة مسجلة لفاتورته) أو له أمر تنفيذ،
+// بمرحلته وجولته وإغلاقي المديرين ومقعدي المهندسين وأفعال
+// المستخدم الحالي عليه (نفس reviewActor/reviewActions)،
+// ومنتجاته بمكوناتها وعدّ صورها الناقصة من نموذج معرض بند 5
+// الثابت لكل منتج ومكوّن. الإجراءات نفسها تبقى على مسارات
+// المراجعة الحالية ببواباتها الخادمية؛ هذا التجميع للعرض فقط.
+// لا أسعار ولا تكاليف، وتاريخ التسليم بقناعه الحالي.
+async function getReviewCenter(req, res) {
+  try {
+    const auth = req.auth;
+    const pool = await q.connectDB();
+    if (!(await canViewReview(auth, pool))) {
+      return fail(res, 403, 'مراجعة الجوب أوردر لأصحاب صلاحيتها وطاقم المصنع والإنتاج والمهندسين فقط.');
+    }
+    const reviewReady = await reviewTablesReady(pool);
+    const hasOrders = await q.tableReady(pool, 'ExecutionOrders');
+    const hasSeats = await q.tableReady(pool, 'JobOrderEngineers');
+    const hasGallery = await q.tableReady(pool, 'JobOrderGalleryImages');
+    const emptyTabs = logic.REVIEW_TABS.map((tab) => ({
+      key: tab.key, label: tab.label, count: 0, missingCount: 0,
+    }));
+    if (!reviewReady && !hasOrders) {
+      return ok(res, '', {
+        ready: false,
+        message: 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.',
+        tabs: emptyTabs,
+        totals: { orders: 0, missingCount: 0, requiredCount: 0, actionCount: 0 },
+        rows: [],
+        capped: false,
+      });
+    }
+
+    // كون المركز: فواتير لها حالة مراجعة أو أمر تنفيذ، بيع
+    // غير ملغى فقط كما في بقية الوحدة.
+    const universe = [];
+    if (reviewReady) {
+      universe.push(`SELECT TransactionId AS invoiceId
+                     FROM dbo.JobOrderReviewStates
+                     WHERE TransactionId IS NOT NULL`);
+    }
+    if (hasOrders) {
+      universe.push(`SELECT TransactionId AS invoiceId
+                     FROM ExecutionOrders`);
+    }
+    const headsResult = await pool.request().query(`
+      SELECT TOP 1000 t.TransactionID AS invoiceId,
+             t.ReferenceNumber AS referenceNumber,
+             t.TransactionDate AS transactionDate,
+             t.DueDate AS dueDate, t.PartyID AS partyId,
+             t.CreatedBy AS createdBy, t.EmpId AS empId,
+             p.PartyName AS partyName, p.Phone AS partyPhone,
+             db.BranchNameAr AS branchName
+      FROM Transactions t
+      INNER JOIN Parties p ON p.PartyID = t.PartyID
+      LEFT JOIN Branches db ON db.BranchID = t.BranchID
+      WHERE t.TransactionType = 'Sale'
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+        AND t.TransactionID IN (${universe.join(' UNION ')})
+      ORDER BY t.TransactionDate DESC, t.TransactionID DESC`);
+    const heads = headsResult.recordset;
+    const invoiceIds = heads.map((h) => Number(h.invoiceId));
+    const partyIds = [...new Set(heads.map((h) => Number(h.partyId)))];
+
+    const chunked = async (ids, run) => {
+      const out = [];
+      for (let i = 0; i < ids.length; i += 500) {
+        out.push(...await run(ids.slice(i, i + 500)));
+      }
+      return out;
+    };
+    const queryIn = async (ids, prefix, text) => chunked(ids, async (chunk) => {
+      const request = pool.request();
+      const list = q.inParams(request, prefix, chunk);
+      const result = await request.query(text(list));
+      return result.recordset;
+    });
+
+    const states = reviewReady ? await queryIn(invoiceIds, 's', (list) => `
+      SELECT PartyId AS partyId, TransactionId AS invoiceId,
+             RoundNo AS roundNo, Phase AS phase,
+             FactoryCloseKind AS factoryCloseKind,
+             ProductionCloseKind AS productionCloseKind
+      FROM dbo.JobOrderReviewStates
+      WHERE TransactionId IN (${list})`) : [];
+    const stateByInvoice = new Map(
+      states.map((row) => [Number(row.invoiceId), row]));
+
+    const orders = hasOrders ? await queryIn(invoiceIds, 'o', (list) => `
+      SELECT ExecutionOrderId AS executionOrderId,
+             TransactionId AS invoiceId, Status AS status,
+             CreatedAt AS createdAt, DueDate AS dueDate,
+             PeriodDays AS periodDays
+      FROM ExecutionOrders
+      WHERE TransactionId IN (${list})
+      ORDER BY ExecutionOrderId DESC`) : [];
+    const orderByInvoice = new Map();
+    const approvedByInvoice = new Map();
+    for (const order of orders) {
+      const key = Number(order.invoiceId);
+      if (!orderByInvoice.has(key)) orderByInvoice.set(key, order);
+      if (order.status === 'Approved' && !approvedByInvoice.has(key)) {
+        approvedByInvoice.set(key, order);
+      }
+    }
+
+    const seatRows = hasSeats ? await queryIn(partyIds, 'j', (list) => `
+      SELECT PartyId AS partyId,
+             DesignEmployeeId AS designEmployeeId,
+             ExecutionEmployeeId AS executionEmployeeId
+      FROM dbo.JobOrderEngineers
+      WHERE PartyId IN (${list})`) : [];
+    const seatsByParty = new Map(seatRows.map((row) => [Number(row.partyId), {
+      designEmployeeId: row.designEmployeeId ?? null,
+      executionEmployeeId: row.executionEmployeeId ?? null,
+    }]));
+
+    const employeeIds = [...new Set([
+      ...seatRows.flatMap((row) => [row.designEmployeeId, row.executionEmployeeId]),
+      ...heads.map((h) => h.empId),
+    ].filter((id) => id != null).map(Number))];
+    const employeeRows = await queryIn(employeeIds, 'e', (list) => `
+      SELECT EmployeeID AS employeeId, FullName AS name
+      FROM Employees WHERE EmployeeID IN (${list})`);
+    const employeeName = new Map(
+      employeeRows.map((row) => [Number(row.employeeId), row.name]));
+
+    const detailRows = await queryIn(invoiceIds, 'd', (list) => `
+      SELECT d.TransactionID AS invoiceId, d.DetailID AS detailId,
+             d.ProductID AS productId, d.Quantity AS quantity,
+             pr.ProductName AS productName,
+             a.AlternativeName AS alternativeName
+      FROM TransactionDetails d
+      INNER JOIN Products pr ON pr.ProductID = d.ProductID
+      LEFT JOIN ProductFactoryAlternatives a
+        ON a.AlternativeID = d.SelectedAlternativeID
+      WHERE d.TransactionID IN (${list})
+      ORDER BY d.DetailID`);
+    const productIds = [...new Set(detailRows.map((d) => Number(d.productId)))];
+    const components = [];
+    for (let i = 0; i < productIds.length; i += 500) {
+      components.push(...await q.componentsOfProducts(
+        pool, productIds.slice(i, i + 500)));
+    }
+
+    const galleryRows = hasGallery
+      ? await queryIn(invoiceIds, 'g', (list) => `
+        SELECT GalleryImageId AS galleryImageId,
+               TransactionId AS invoiceId, ProductId AS productId,
+               ComponentId AS componentId, ImageKind AS kind,
+               CatalogImageId AS catalogImageId,
+               CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END
+                 AS hasContent
+        FROM dbo.JobOrderGalleryImages
+        WHERE TransactionId IN (${list})`) : [];
+
+    const lastEntries = reviewReady
+      ? await queryIn(invoiceIds, 'l', (list) => `
+        SELECT t.TransactionID AS invoiceId, e.ReviewId AS reviewId,
+               e.RoundNo AS roundNo, e.Kind AS kind, e.Body AS body,
+               e.TargetSeat AS targetSeat,
+               e.AffectsCost AS affectsCost,
+               e.CreatedBy AS createdBy, e.CreatedAt AS createdAt
+        FROM Transactions t
+        OUTER APPLY (
+          SELECT TOP 1 ReviewId, RoundNo, Kind, Body, TargetSeat,
+                 AffectsCost, CreatedBy, CreatedAt
+          FROM dbo.JobOrderReviews r
+          WHERE r.TransactionId = t.TransactionID
+          ORDER BY r.ReviewId DESC
+        ) e
+        WHERE t.TransactionID IN (${list})`) : [];
+    const lastEntryByInvoice = new Map();
+    for (const entry of lastEntries) {
+      if (entry.reviewId != null) {
+        lastEntryByInvoice.set(Number(entry.invoiceId), entry);
+      }
+    }
+
+    const clientApprovals = reviewReady
+      ? await queryIn(invoiceIds, 'a', (list) => `
+        SELECT TransactionId AS invoiceId, RoundNo AS roundNo,
+               CreatedAt AS createdAt
+        FROM dbo.JobOrderReviews
+        WHERE TransactionId IN (${list}) AND Kind = N'ClientApproved'
+        ORDER BY ReviewId DESC`) : [];
+    const clientApprovedByInvoice = new Map();
+    for (const entry of clientApprovals) {
+      const key = Number(entry.invoiceId);
+      if (!clientApprovedByInvoice.has(key)) {
+        clientApprovedByInvoice.set(key, entry);
+      }
+    }
+
+    const hidden = await protectedCreators(pool, auth);
+    const rows = heads.map((head) => {
+      const invoiceId = Number(head.invoiceId);
+      const partyId = Number(head.partyId);
+      const stateRow = stateByInvoice.get(invoiceId) || null;
+      const state = {
+        roundNo: stateRow?.roundNo ?? 1,
+        phase: stateRow?.phase || logic.PHASE.Reviewing,
+        factoryCloseKind: stateRow?.factoryCloseKind || null,
+        productionCloseKind: stateRow?.productionCloseKind || null,
+      };
+      const order = orderByInvoice.get(invoiceId) || null;
+      const approvedOrder = approvedByInvoice.get(invoiceId) || null;
+      let approvedAt = null;
+      if (approvedOrder) {
+        approvedAt = Number(approvedOrder.periodDays) > 0
+          && approvedOrder.dueDate
+          ? new Date(logic.dateOnlyMs(approvedOrder.dueDate)
+            - Number(approvedOrder.periodDays) * 86400000)
+          : approvedOrder.createdAt
+            ? new Date(approvedOrder.createdAt) : null;
+      } else {
+        const entry = clientApprovedByInvoice.get(invoiceId);
+        if (entry && Number(entry.roundNo) === Number(state.roundNo)) {
+          approvedAt = entry.createdAt ? new Date(entry.createdAt) : null;
+        }
+      }
+      const closed = Boolean(approvedAt);
+      const seats = seatsByParty.get(partyId)
+        || { designEmployeeId: null, executionEmployeeId: null };
+      const actor = logic.reviewActor(auth, seats);
+      const actions = reviewReady
+        ? logic.reviewActions(actor, state, closed)
+        : Object.fromEntries(Object.keys(
+          logic.reviewActions(actor, state, closed)).map((k) => [k, false]));
+
+      // منتجات الأمر مدمجة التكرار كما في المعرض، وعدّ الناقص
+      // من النموذج الثابت: 3D معتمدة للمنتج و2D وتصميم تصنيع
+      // معتمدان لكل مكوّن؛ اقتراح الكتالوج لا يُحتسب اكتمالًا.
+      const productLines = [];
+      const seenProducts = new Set();
+      for (const detail of detailRows
+        .filter((d) => Number(d.invoiceId) === invoiceId)) {
+        const productId = Number(detail.productId);
+        if (seenProducts.has(productId)) {
+          const existing = productLines
+            .find((d) => Number(d.productId) === productId);
+          existing.quantity = Number(existing.quantity)
+            + Number(detail.quantity);
+          continue;
+        }
+        seenProducts.add(productId);
+        productLines.push({ ...detail });
+      }
+      const invoiceGallery = galleryRows
+        .filter((row) => Number(row.invoiceId) === invoiceId);
+      const summary = gallery.missingSummary(productLines.map((detail) => {
+        const productId = Number(detail.productId);
+        return {
+          productId,
+          productName: detail.productName,
+          hasThreeD: invoiceGallery.some((row) =>
+            Number(row.productId) === productId
+            && row.componentId == null
+            && row.kind === gallery.KIND.ThreeD),
+          components: components
+            .filter((c) => Number(c.productId) === productId)
+            .map((component) => ({
+              componentId: component.componentId,
+              componentName: component.componentName,
+              hasDrawing: invoiceGallery.some((row) =>
+                Number(row.componentId) === Number(component.componentId)
+                && row.kind === gallery.KIND.Drawing),
+              hasManufacturing: invoiceGallery.some((row) =>
+                Number(row.componentId) === Number(component.componentId)
+                && row.kind === gallery.KIND.Manufacturing),
+            })),
+        };
+      }));
+      const summaryByProduct = new Map(
+        summary.products.map((p) => [Number(p.productId), p]));
+      const products = productLines.map((detail) => {
+        const productId = Number(detail.productId);
+        const productSummary = summaryByProduct.get(productId);
+        const componentSummaryById = new Map(
+          (productSummary?.components || [])
+            .map((c) => [Number(c.componentId), c]));
+        const threeD = invoiceGallery.find((row) =>
+          Number(row.productId) === productId
+          && row.componentId == null
+          && row.kind === gallery.KIND.ThreeD) || null;
+        return {
+          productId,
+          name: detail.productName,
+          quantity: Number(detail.quantity),
+          quantityText: logic.formatQty(detail.quantity),
+          alternativeName: detail.alternativeName || null,
+          approvedThreeD: threeD ? {
+            galleryImageId: threeD.galleryImageId,
+            catalogImageId: threeD.catalogImageId ?? null,
+            hasContent: threeD.hasContent === 1 || threeD.hasContent === true,
+          } : null,
+          missing: productSummary?.missing || [],
+          missingLabels: productSummary?.missingLabels || [],
+          missingCount: productSummary?.missingCount ?? 0,
+          requiredCount: productSummary?.requiredCount ?? 0,
+          components: components
+            .filter((c) => Number(c.productId) === productId)
+            .map((component) => {
+              const componentSummary = componentSummaryById
+                .get(Number(component.componentId));
+              return {
+                componentId: component.componentId,
+                name: component.componentName,
+                quantity: Number(component.quantity),
+                quantityText: logic.formatQty(component.quantity),
+                missing: componentSummary?.missing || [],
+                missingLabels: componentSummary?.missingLabels || [],
+                missingCount: componentSummary?.missingCount ?? 0,
+                requiredCount: componentSummary?.requiredCount ?? 0,
+              };
+            }),
+        };
+      });
+
+      const lastEntry = lastEntryByInvoice.get(invoiceId) || null;
+      const salesName = head.createdBy
+        && hidden.has(String(head.createdBy).toLowerCase())
+        ? 'غير ظاهر'
+        : (head.empId != null
+          ? employeeName.get(Number(head.empId)) || null : null)
+          || head.createdBy || null;
+      return {
+        invoiceId,
+        partyId,
+        partyName: head.partyName,
+        partyPhone: head.partyPhone || null,
+        invoiceNumber: String(head.referenceNumber || '').trim()
+          || String(invoiceId),
+        invoiceDate: logic.isoDate(head.transactionDate),
+        deliveryDate: shownDate(auth, head.dueDate, head.transactionDate),
+        branchName: head.branchName || null,
+        tab: logic.reviewTabOf(state.phase, closed),
+        phase: state.phase,
+        phaseText: logic.phaseText(state.phase, closed),
+        roundNo: state.roundNo,
+        factoryCloseKind: state.factoryCloseKind,
+        factoryCloseText: logic.closeText(state.factoryCloseKind),
+        productionCloseKind: state.productionCloseKind,
+        productionCloseText: logic.closeText(state.productionCloseKind),
+        closed,
+        approvedAt: approvedAt ? logic.isoDate(approvedAt) : null,
+        executionOrderId: order?.executionOrderId ?? null,
+        orderStatus: order?.status ?? null,
+        orderDueDate: order
+          ? shownDate(auth, order.dueDate, head.transactionDate) : null,
+        people: {
+          designName: seats.designEmployeeId != null
+            ? employeeName.get(Number(seats.designEmployeeId)) || null : null,
+          executionName: seats.executionEmployeeId != null
+            ? employeeName.get(Number(seats.executionEmployeeId)) || null
+            : null,
+          salesName,
+          designEmployeeId: seats.designEmployeeId,
+          executionEmployeeId: seats.executionEmployeeId,
+        },
+        actions,
+        hasAction: Object.values(actions).some(Boolean),
+        lastEntry: lastEntry ? {
+          reviewId: lastEntry.reviewId,
+          roundNo: lastEntry.roundNo,
+          kind: lastEntry.kind,
+          kindText: logic.kindText(lastEntry.kind, lastEntry.targetSeat),
+          body: lastEntry.body,
+          affectsCost: lastEntry.affectsCost === true
+            || lastEntry.affectsCost === 1,
+          createdBy: lastEntry.createdBy,
+          createdAt: logic.isoDateTime(lastEntry.createdAt),
+        } : null,
+        products,
+        productCount: products.length,
+        componentCount: products
+          .reduce((sum, p) => sum + p.components.length, 0),
+        missingCount: summary.missingCount,
+        requiredCount: summary.requiredCount,
+        missingText: gallery.missingDescription(summary),
+      };
+    });
+
+    const tabs = logic.REVIEW_TABS.map((tab) => {
+      const tabRows = rows.filter((row) => row.tab === tab.key);
+      return {
+        key: tab.key,
+        label: tab.label,
+        count: tabRows.length,
+        missingCount: tabRows
+          .reduce((sum, row) => sum + row.missingCount, 0),
+      };
+    });
+    return ok(res, '', {
+      ready: reviewReady,
+      message: reviewReady ? null
+        : 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.',
+      tabs,
+      totals: {
+        orders: rows.length,
+        missingCount: rows.reduce((sum, row) => sum + row.missingCount, 0),
+        requiredCount: rows.reduce((sum, row) => sum + row.requiredCount, 0),
+        actionCount: rows.filter((row) => row.hasAction).length,
+      },
+      rows,
+      capped: heads.length >= 1000,
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل مركز مراجعة أوامر التشغيل.');
+  }
+}
+
 // بناء منتجات الورقة من بنودها (فاتورة أو اختيار حر): نفس
 // المواصفات والمكونات والبدائل والاستفسارات والصور في الحالتين،
 // وكود المنتج هو رقم المنتج نفسه. سياق العميل والفاتورة على
@@ -2703,6 +3117,7 @@ module.exports = {
   getReview,
   addReviewEntry,
   reopenReview,
+  getReviewCenter,
   getSheet,
   searchSheetProducts,
   getSheetSelection,

@@ -37,6 +37,24 @@ function phaseText(phase, closed) {
   return 'بانتظار مراجعة مهندس التنفيذ';
 }
 
+// تبويبات مركز مراجعة أوامر التشغيل (بند بيومى 6): هي مراحل
+// المراجعة الحقيقية الثلاث كما في PHASE، ورابعها الإغلاق
+// «معتمد ومنتهى» — نفس خطوات شاشة مراجعة الجوب أوردر الحالية
+// حرفيًا، بلا مرحلة أو حالة مخترعة. المغلق يغلب المرحلة
+// المخزنة (اعتماد فعلي أو موافقة عميل في الجولة الحالية).
+const REVIEW_TABS = [
+  { key: PHASE.Reviewing, label: 'مراجعة مهندس التنفيذ' },
+  { key: PHASE.WaitingManagers, label: 'إغلاق المديرين' },
+  { key: PHASE.FollowUp, label: 'متابعة العميل' },
+  { key: 'Closed', label: 'معتمد ومنتهى' },
+];
+
+function reviewTabOf(phase, closed) {
+  if (closed) return 'Closed';
+  return REVIEW_TABS.some((tab) => tab.key === phase)
+    ? phase : PHASE.Reviewing;
+}
+
 function closeText(kind) {
   if (kind === KIND.Change) return 'طلب تعديل';
   if (kind === KIND.Preliminary) return 'اعتماد مبدئي';
@@ -865,6 +883,8 @@ module.exports = {
   SEAT,
   TARGET,
   phaseText,
+  REVIEW_TABS,
+  reviewTabOf,
   closeText,
   kindText,
   reviewActor,
