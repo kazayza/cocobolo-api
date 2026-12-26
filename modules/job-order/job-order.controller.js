@@ -24,6 +24,15 @@ function fail(res, status, message) {
 function ok(res, message, data = {}) {
   return res.json({ success: true, message, ...data });
 }
+
+// رسالة الخطأ المعروضة للمستخدم (بند بيومى 6): لا اسم سكربت
+// أو جدول أو رسالة قاعدة بيانات خام أبدًا. الرسائل المقصودة
+// للمستخدم تحمل statusCode صريحًا (رسائل «غير مفعّل بعد»
+// العامة من الاستعلامات)، وما عداها يرجع برسالة عامة.
+function publicMessage(err, fallback) {
+  if (err && err.statusCode && err.message) return err.message;
+  return fallback;
+}
 function actorName(auth) {
   return String(auth?.username || '').trim() || 'System';
 }
@@ -265,7 +274,7 @@ async function listExecutionOrders(req, res) {
     });
     return ok(res, '', { rows: filtered, counts, permissions: { canApprove } });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل أوامر التنفيذ.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل أوامر التنفيذ.'));
   }
 }
 
@@ -506,7 +515,7 @@ async function getExecutionOrder(req, res) {
       },
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل أمر التنفيذ.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل أمر التنفيذ.'));
   }
 }
 
@@ -551,7 +560,7 @@ async function validateExecutionTarget(pool, seats, employeeId) {
   if (!role || String(role).replace(/\s+/g, '').toLowerCase() !== 'executionengineer') {
     return {
       ok: false, status: 400,
-      message: 'المهندس المختار ليس له دور ExecutionEngineer أو غير مربوط بموظف.',
+      message: 'المهندس المختار ليس له دور مهندس التنفيذ أو غير مربوط بموظف.',
     };
   }
   if (seats.designEmployeeId != null
@@ -570,7 +579,7 @@ async function assignExecutionSeat(pool, {
   const partyId = invoice.partyId;
   const actor = actorName(auth);
   if (!(await q.tableReady(pool, 'JobOrderEngineers'))) {
-    return { ok: false, status: 409, message: 'شغّل سكربت مهندسي الجوب أوردر مرة واحدة.' };
+    return { ok: false, status: 409, message: 'تعيين مهندسي الجوب أوردر غير مفعّل بعد. تواصل مع الإدارة لتفعيله.' };
   }
   const seats = await q.engineerSeats(pool, partyId);
   const verdict = logic.assignExecutionVerdict({
@@ -692,7 +701,7 @@ async function assignExecution(req, res) {
     if (!result.ok) return fail(res, result.status, result.message);
     return ok(res, result.message, { isChange: result.isChange });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تعيين مهندس التنفيذ.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تعيين مهندس التنفيذ.'));
   }
 }
 
@@ -783,7 +792,7 @@ async function approveExecution(req, res) {
         const fileError = validateUpload(file, 'صورة العينة');
         if (fileError) return fail(res, 400, fileError);
         if (!(await q.columnReady(pool, 'ExecutionOrders', 'SampleImagePath'))) {
-          return fail(res, 409, 'شغّل سكربت صورة العينة مرة واحدة.');
+          return fail(res, 409, 'صورة العينة غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.');
         }
         const responsible = seats.executionEmployeeId ?? selectedExec;
         if (!responsible) {
@@ -944,7 +953,7 @@ async function approveExecution(req, res) {
     } catch (err) {
       try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
       return fail(res, 500,
-        'تعذر حفظ الاعتماد. يرجى تشغيل سكربت ExecutionOrder.sql مرة واحدة ثم إعادة المحاولة.');
+        'تعذر حفظ الاعتماد. تواصل مع الإدارة ثم أعد المحاولة.');
     }
 
     const invoiceNumber = String(invoice.referenceNumber || '').trim()
@@ -1013,7 +1022,7 @@ async function approveExecution(req, res) {
       periodDays: days,
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر اعتماد أمر التنفيذ.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر اعتماد أمر التنفيذ.'));
   }
 }
 
@@ -1050,7 +1059,7 @@ async function requestChange(req, res) {
               WHERE ExecutionOrderId = @orderId AND Status <> 'ChangeRequested'`);
     return ok(res, 'سُجّل طلب التعديل. عدّل الفاتورة والمواصفات ثم أعد الاعتماد.', {});
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل طلب التعديل.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تسجيل طلب التعديل.'));
   }
 }
 
@@ -1247,17 +1256,25 @@ async function getReview(req, res) {
         quantity: Number(d.quantity),
         heroImageId: hero.get(Number(d.productId)) ?? null,
       })),
+      // حركات الصور لتبويب «السجل» في مركز المراجعة (بند 6):
+      // من مصدر المعرض الحالي نفسه كما تُسجَّل فعلًا (رفع/
+      // اعتماد/حذف/استبدال/لا ينطبق/إعفاء وإلغاء الحالة)،
+      // آخر 50 حركة. لا توحيد مع مصدر الويب قبل مخططه (بند 5).
+      // فشل قراءة السجل لا يُسقط المراجعة نفسها.
+      photoMovements: await q.galleryMovements(pool, invoiceId)
+        .catch(() => []),
+      photoMovementsLimit: 50,
     };
     if (!(await reviewTablesReady(pool))) {
       return ok(res, '', {
         ...base, ready: false,
-        message: 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.',
+        message: 'مراجعة الجوب أوردر غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.',
       });
     }
     if (!(await ensureReviewState(pool, invoice.partyId, invoiceId))) {
       return ok(res, '', {
         ...base, ready: false,
-        message: 'شغّل سكربت Database/JobOrderReviewMultiInvoiceFix.sql مرة واحدة حتى تعمل مراجعة كل فاتورة على حدة.',
+        message: 'مراجعة كل فاتورة على حدة غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.',
       });
     }
     const state = await readReviewState(pool, invoice.partyId, invoiceId);
@@ -1295,6 +1312,7 @@ async function getReview(req, res) {
       closed,
       approvedAt: approvedAt ? logic.isoDate(approvedAt) : null,
       entries,
+      entriesLimit: 20,
       roundEntries,
       lastEntry: entries.length ? entries[entries.length - 1] : null,
       yourTurn: responsibility.yourTurn,
@@ -1311,7 +1329,7 @@ async function getReview(req, res) {
       actions: logic.reviewActions(actor, state, closed),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل المراجعة.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل المراجعة.'));
   }
 }
 
@@ -1327,10 +1345,10 @@ async function addReviewEntry(req, res) {
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
     if (!(await reviewTablesReady(pool))) {
-      return fail(res, 409, 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.');
+      return fail(res, 409, 'مراجعة الجوب أوردر غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.');
     }
     if (!(await ensureReviewState(pool, invoice.partyId, invoiceId))) {
-      return fail(res, 409, 'شغّل سكربت Database/JobOrderReviewMultiInvoiceFix.sql مرة واحدة حتى تعمل مراجعة كل فاتورة على حدة.');
+      return fail(res, 409, 'مراجعة كل فاتورة على حدة غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.');
     }
     const partyId = invoice.partyId;
     const invoiceNumber = String(invoice.referenceNumber || '').trim()
@@ -1451,7 +1469,7 @@ async function addReviewEntry(req, res) {
 
     return ok(res, 'تم التسجيل.', {});
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل المراجعة.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تسجيل المراجعة.'));
   }
 }
 
@@ -1507,7 +1525,7 @@ async function reopenReview(req, res) {
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
     if (!(await reviewTablesReady(pool))) {
-      return fail(res, 409, 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.');
+      return fail(res, 409, 'مراجعة الجوب أوردر غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.');
     }
     const seats = await q.engineerSeats(pool, invoice.partyId);
     const actor = logic.reviewActor(auth, seats);
@@ -1563,7 +1581,7 @@ async function reopenReview(req, res) {
     }), actorName(auth));
     return ok(res, 'عادت المراجعة إلى مهندس التنفيذ.', {});
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر إعادة فتح المراجعة.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر إعادة فتح المراجعة.'));
   }
 }
 
@@ -1724,7 +1742,7 @@ async function getFileContext(req, res) {
     });
   } catch (err) {
     return fail(res, err.statusCode || 500,
-      err.message || 'تعذر تحميل سياق ملف الجوب أوردر.');
+      publicMessage(err, 'تعذر تحميل سياق ملف الجوب أوردر.'));
   }
 }
 
@@ -1773,7 +1791,7 @@ async function requestOpinion(req, res) {
       });
   } catch (err) {
     return fail(res, err.statusCode || 500,
-      err.message || 'تعذر إرسال طلب الرأي.');
+      publicMessage(err, 'تعذر إرسال طلب الرأي.'));
   }
 }
 
@@ -1789,7 +1807,7 @@ async function transferDesign(req, res) {
     const party = await partyRow(pool, partyId);
     if (!party) return fail(res, 404, 'العميل غير موجود.');
     if (!(await q.tableReady(pool, 'JobOrderEngineers'))) {
-      return fail(res, 409, 'شغّل سكربت مهندسي الجوب أوردر مرة واحدة.');
+      return fail(res, 409, 'تعيين مهندسي الجوب أوردر غير مفعّل بعد. تواصل مع الإدارة لتفعيله.');
     }
     const seats = await q.engineerSeats(pool, partyId);
     const verdict = logic.transferDesignVerdict({
@@ -1883,7 +1901,7 @@ async function transferDesign(req, res) {
       { isChange: verdict.isChange });
   } catch (err) {
     return fail(res, err.statusCode || 500,
-      err.message || 'تعذر تحويل مهندس التصميم.');
+      publicMessage(err, 'تعذر تحويل مهندس التصميم.'));
   }
 }
 
@@ -2331,7 +2349,7 @@ async function getReviewCenter(req, res) {
       capped: heads.length >= 1000,
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل مركز مراجعة أوامر التشغيل.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل مركز مراجعة أوامر التشغيل.'));
   }
 }
 
@@ -2721,7 +2739,7 @@ async function getSheet(req, res) {
       ...(await sheetExtras(pool, auth, invoiceId, invoice.partyId)),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل ورقة الجوب أوردر.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل ورقة الجوب أوردر.'));
   }
 }
 
@@ -2773,7 +2791,7 @@ async function searchSheetProducts(req, res) {
       })),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر بحث منتجات ورقة الجوب أوردر.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر بحث منتجات ورقة الجوب أوردر.'));
   }
 }
 
@@ -2856,7 +2874,7 @@ async function getSheetSelection(req, res) {
         party ? party.partyId : null)),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل ورقة المنتجات المختارة.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل ورقة المنتجات المختارة.'));
   }
 }
 
@@ -2897,7 +2915,7 @@ async function getSample(req, res) {
       sample: await sampleView(pool, req.auth, orderId),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل العينة.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل العينة.'));
   }
 }
 
@@ -2914,7 +2932,7 @@ async function deliverSample(req, res) {
       return fail(res, 403, 'تسليم العينة لمسئولها أو لمدير الإنتاج أو مدير المصنع أو الأدمن.');
     }
     if (!(await q.columnReady(pool, 'ExecutionOrders', 'SampleDeliveredAt'))) {
-      return fail(res, 409, 'شغّل سكربت ExecutionSample.sql مرة واحدة.');
+      return fail(res, 409, 'تسجيل تسليم العينة غير مفعّل بعد. تواصل مع الإدارة لتفعيله.');
     }
     const updated = await pool.request()
       .input('orderId', sql.Int, orderId)
@@ -2928,7 +2946,7 @@ async function deliverSample(req, res) {
       sample: await sampleView(pool, req.auth, orderId),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل تسليم العينة.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تسجيل تسليم العينة.'));
   }
 }
 
@@ -2954,7 +2972,7 @@ async function sendSample(req, res) {
       return fail(res, 409, 'تعذر إرسال العينة.');
     }
     if (!(await q.columnReady(pool, 'ProductionPlanSampleBatches', 'VeneerImagePath'))) {
-      return fail(res, 409, 'شغّل سكربت صور عينتي القشرة والدهان مرة واحدة.');
+      return fail(res, 409, 'صور عينتي القشرة والدهان غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.');
     }
     let veneerPath;
     let paintPath;
@@ -2983,7 +3001,7 @@ async function sendSample(req, res) {
       sample: await sampleView(pool, req.auth, orderId),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر إرسال العينتين.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر إرسال العينتين.'));
   }
 }
 
@@ -3024,7 +3042,7 @@ async function decideSample(req, res) {
       sample: await sampleView(pool, req.auth, orderId),
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تسجيل قرار العينتين.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تسجيل قرار العينتين.'));
   }
 }
 
@@ -3474,7 +3492,7 @@ async function getGallery(req, res) {
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
     return ok(res, '', { gallery: data });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل معرض صور الجوب أوردر.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل معرض صور الجوب أوردر.'));
   }
 }
 
@@ -3544,7 +3562,7 @@ async function addGalleryImage(req, res) {
     if (err.number === 2601 || err.number === 2627) {
       return fail(res, 409, 'تغيّرت صورة 3D المعتمدة للتو. حدّث المعرض وحاول مرة أخرى.');
     }
-    return fail(res, err.statusCode || 500, err.message || 'تعذر إضافة صورة المعرض.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر إضافة صورة المعرض.'));
   }
 }
 
@@ -3633,7 +3651,7 @@ async function approveCatalogImage(req, res) {
     if (err.number === 2601 || err.number === 2627) {
       return fail(res, 409, 'تغيّرت صورة 3D المعتمدة للتو. حدّث المعرض وحاول مرة أخرى.');
     }
-    return fail(res, err.statusCode || 500, err.message || 'تعذر اعتماد اقتراح الكتالوج.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر اعتماد اقتراح الكتالوج.'));
   }
 }
 
@@ -3664,7 +3682,7 @@ async function deleteGalleryImage(req, res) {
       gallery: data,
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر حذف صورة المعرض.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر حذف صورة المعرض.'));
   }
 }
 
@@ -3763,7 +3781,7 @@ async function approveAllCatalog(req, res) {
     });
   } catch (err) {
     return fail(res, err.statusCode || 500,
-      err.message || 'تعذر اعتماد مقترحات الكتالوج.');
+      publicMessage(err, 'تعذر اعتماد مقترحات الكتالوج.'));
   }
 }
 
@@ -3795,7 +3813,7 @@ async function approveGalleryImage(req, res) {
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
     return ok(res, `اعتُمدت ${gallery.kindLabel(row.kind)}.`, { gallery: data });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر اعتماد الصورة.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر اعتماد الصورة.'));
   }
 }
 
@@ -3855,7 +3873,7 @@ async function setGallerySlotState(req, res) {
       { slotStateId, gallery: data });
   } catch (err) {
     return fail(res, err.statusCode || 500,
-      err.message || 'تعذر تسجيل حالة خانة الصورة.');
+      publicMessage(err, 'تعذر تسجيل حالة خانة الصورة.'));
   }
 }
 
@@ -3878,7 +3896,7 @@ async function clearGallerySlotState(req, res) {
     return ok(res, 'أُلغيت حالة الخانة وعادت مطلوبة.', { gallery: data });
   } catch (err) {
     return fail(res, err.statusCode || 500,
-      err.message || 'تعذر إلغاء حالة خانة الصورة.');
+      publicMessage(err, 'تعذر إلغاء حالة خانة الصورة.'));
   }
 }
 
@@ -3900,7 +3918,7 @@ async function galleryImageContent(req, res) {
     res.set('Cache-Control', 'private, max-age=86400');
     return res.send(Buffer.from(row.content));
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل صورة المعرض.');
+    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل صورة المعرض.'));
   }
 }
 

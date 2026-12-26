@@ -761,3 +761,55 @@ test('بند 5: لا إنشاء جداول معرض وقت الطلب ورسائ
   assert.doesNotMatch(reviewCenter, /\.sql|سكربت/);
   assert.match(reviewCenter, /مركز مراجعة أوامر التشغيل غير مفعّل بعد/);
 });
+
+test('بند 6: لا رسالة سكربت/جدول للمستخدم في متحكم الجوب أوردر', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const controller = fs.readFileSync(
+    path.join(__dirname, 'job-order.controller.js'), 'utf8');
+  // لا أمر تشغيل سكربت ولا اسم ملف .sql في أي رسالة معروضة
+  assert.doesNotMatch(controller, /شغّل سكربت/);
+  assert.doesNotMatch(controller, /\.sql/);
+  assert.doesNotMatch(controller, /Database\//);
+  // الرسائل العامة البديلة موجودة لكل موضع قديم
+  for (const message of [
+    'تعيين مهندسي الجوب أوردر غير مفعّل بعد',
+    'صورة العينة غير مفعّلة بعد',
+    'مراجعة الجوب أوردر غير مفعّلة بعد',
+    'مراجعة كل فاتورة على حدة غير مفعّلة بعد',
+    'تسجيل تسليم العينة غير مفعّل بعد',
+    'صور عينتي القشرة والدهان غير مفعّلة بعد',
+    'تعذر حفظ الاعتماد. تواصل مع الإدارة ثم أعد المحاولة.',
+  ]) {
+    assert.ok(controller.includes(message), message);
+  }
+  // رسائل قاعدة البيانات الخام لا تصل للمستخدم: كل رد خطأ
+  // يمر بـ publicMessage، والباقي الوحيد err.message في سجل
+  // الخادم (console.error) وداخل المساعد نفسه.
+  assert.match(controller, /function publicMessage\(err, fallback\)/);
+  assert.doesNotMatch(controller, /fail\(res, err\.statusCode \|\| 500,\s*\n?\s*err\.message/);
+  for (const line of controller.split('\n')) {
+    if (line.includes('err.message')
+      && !line.includes('console.error')
+      && !line.includes('err.statusCode && err.message')
+      && !line.includes('return err.message')) {
+      assert.fail(`تسريب رسالة خام: ${line.trim()}`);
+    }
+  }
+});
+
+test('بند 6: حركات الصور في رد المراجعة من مصدر المعرض الحالي', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const controller = fs.readFileSync(
+    path.join(__dirname, 'job-order.controller.js'), 'utf8');
+  const getReview = controller.slice(
+    controller.indexOf('async function getReview(req, res)'),
+    controller.indexOf('async function addReviewEntry'));
+  // نفس قارئ حركات المعرض القائم وحدّه المعلن، بلا مصدر جديد
+  assert.match(getReview, /q\.galleryMovements\(pool, invoiceId\)/);
+  assert.match(getReview, /photoMovementsLimit: 50/);
+  assert.match(getReview, /entriesLimit: 20/);
+  // بوابة دخول المراجعة كما هي قبل أي بيانات
+  assert.match(getReview, /canViewReview\(auth, pool\)/);
+});
