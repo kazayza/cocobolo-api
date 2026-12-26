@@ -48,8 +48,12 @@ router.get('/review/invoice/:invoiceId', controller.getReview);
 router.post('/review/invoice/:invoiceId/entries', controller.addReviewEntry);
 router.post('/review/invoice/:invoiceId/reopen', controller.reopenReview);
 
-// ورقة أمر التشغيل
+// ورقة أمر التشغيل — واختيار منتجاتها وطباعتها لمدير
+// الحسابات والأدمن بلا ربط إلزامي بفاتورة (بند بيومى 3)،
+// والبوابة داخل المتحكم قبل أي استعلام.
 router.get('/sheet/invoice/:invoiceId', controller.getSheet);
+router.get('/sheet/products/search', controller.searchSheetProducts);
+router.post('/sheet/selection', controller.getSheetSelection);
 
 // العينة الواحدة
 router.get('/samples/order/:orderId', controller.getSample);

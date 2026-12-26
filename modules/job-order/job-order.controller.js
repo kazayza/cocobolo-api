@@ -1480,6 +1480,206 @@ async function reopenReview(req, res) {
   }
 }
 
+// بناء منتجات الورقة من بنودها (فاتورة أو اختيار حر): نفس
+// المواصفات والمكونات والبدائل والاستفسارات والصور في الحالتين،
+// وكود المنتج هو رقم المنتج نفسه. سياق العميل والفاتورة على
+// كل منتج إن وُجد، وفارغ صريح لمنتج الكتالوج بلا فاتورة.
+async function buildSheetProducts(pool, productLines) {
+  const productIds = productLines.map((d) => d.productId);
+  const questions = await q.standardQuestions(pool);
+  const components = await q.componentsOfProducts(pool, productIds);
+  const componentIds = components.map((c) => c.componentId);
+  const [productAnswers, componentAnswers, productVarImages,
+    componentVarImages, compImages, hero] = await Promise.all([
+    q.specAnswers(pool, 'Product', productIds),
+    q.specAnswers(pool, 'Component', componentIds),
+    q.specVariableImages(pool, 'Product', productIds),
+    q.specVariableImages(pool, 'Component', componentIds),
+    q.componentImages(pool, componentIds),
+    q.heroImages(pool, productIds),
+  ]);
+  const linkedIds = [...new Set(components
+    .map((c) => c.linkedProductId).filter((id) => id != null).map(Number))];
+  const linkedNames = new Map();
+  if (linkedIds.length > 0) {
+    const request = pool.request();
+    const list = q.inParams(request, 'lp', linkedIds);
+    const result = await request.query(
+      `SELECT ProductID AS productId, ProductName AS productName
+       FROM Products WHERE ProductID IN (${list})`);
+    for (const row of result.recordset) {
+      linkedNames.set(Number(row.productId), row.productName);
+    }
+  }
+  // بدائل المصنع غير المرفوضة وصورها وإجاباتها.
+  const alternativesByProduct = new Map();
+  if (productIds.length > 0
+    && (await q.tableReady(pool, 'ProductFactoryAlternatives'))) {
+    const hasPrimary = await q.columnReady(
+      pool, 'ProductFactoryAlternatives', 'IsPrimary');
+    const request = pool.request();
+    const list = q.inParams(request, 'ap', productIds.map(Number));
+    const result = await request.query(`
+      SELECT AlternativeID AS alternativeId, ProductID AS productId,
+             AlternativeName AS name, SpecificationSummary AS summary,
+             ManufacturingDescription AS manufacturing,
+             Period AS periodDays, Status AS status
+             ${hasPrimary ? ', IsPrimary AS isPrimary' : ''}
+      FROM ProductFactoryAlternatives
+      WHERE ProductID IN (${list})
+        AND (Status IS NULL OR Status <> 'Rejected')
+      ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}AlternativeID`);
+    for (const row of result.recordset) {
+      const key = Number(row.productId);
+      const listForProduct = alternativesByProduct.get(key) || [];
+      listForProduct.push(row);
+      alternativesByProduct.set(key, listForProduct);
+    }
+  }
+  const alternativeIds = [...alternativesByProduct.values()]
+    .flat().map((a) => a.alternativeId);
+  const alternativeAnswers = await q.specAnswers(
+    pool, 'Alternative', alternativeIds);
+  const alternativeImages = new Map();
+  if (alternativeIds.length > 0
+    && (await q.tableReady(pool, 'ProductFactoryAlternativeImages'))) {
+    const hasPrimary = await q.columnReady(
+      pool, 'ProductFactoryAlternativeImages', 'IsPrimary');
+    const request = pool.request();
+    const list = q.inParams(request, 'ai', alternativeIds.map(Number));
+    const result = await request.query(`
+      SELECT AlternativeID AS alternativeId, ImagePath AS path,
+             Caption AS caption
+      FROM ProductFactoryAlternativeImages
+      WHERE AlternativeID IN (${list}) AND ImagePath <> ''
+      ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}AlternativeImageID`);
+    for (const row of result.recordset) {
+      const key = Number(row.alternativeId);
+      const images = alternativeImages.get(key) || [];
+      images.push({ path: row.path, caption: row.caption || null });
+      alternativeImages.set(key, images);
+    }
+  }
+  // استفسارات المصنع (PriceHistories بنوع FactoryInquiry) بلا مبالغ.
+  const inquiriesByProduct = new Map();
+  if (productIds.length > 0 && (await q.tableReady(pool, 'PriceHistories'))) {
+    const request = pool.request();
+    const list = q.inParams(request, 'iq', productIds.map(Number));
+    const result = await request.query(`
+      SELECT ProductID AS productId, ChangeReason AS reason,
+             ChangedBy AS changedBy, ChangedAt AS changedAt
+      FROM PriceHistories
+      WHERE ProductID IN (${list}) AND PriceType = 'FactoryInquiry'
+      ORDER BY ChangedAt`);
+    const usernames = [...new Set(result.recordset
+      .map((r) => r.changedBy).filter(Boolean))];
+    const fullNames = new Map();
+    if (usernames.length > 0) {
+      const users = await pool.request().query(
+        `SELECT Username, FullName FROM Users WHERE Username IS NOT NULL`);
+      for (const user of users.recordset) {
+        fullNames.set(String(user.Username).toLowerCase(), user.FullName);
+      }
+    }
+    for (const row of result.recordset) {
+      const parsed = logic.parseInquiry(row.reason);
+      const key = Number(row.productId);
+      const listForProduct = inquiriesByProduct.get(key) || [];
+      listForProduct.push({
+        target: parsed.target,
+        side: parsed.side,
+        text: parsed.text,
+        by: fullNames.get(String(row.changedBy || '').toLowerCase())
+          || row.changedBy || '',
+        at: logic.isoDateTime(row.changedAt),
+      });
+      inquiriesByProduct.set(key, listForProduct);
+    }
+  }
+
+  const variableRows = (answers, images) => logic.specItems(questions, answers || [])
+    .filter((item) => !logic.isSizeLabel(item.label)
+      && !logic.isNoneValue(item.value) && !logic.isExclusion(item.value))
+    .map((item) => ({
+      label: item.label,
+      value: item.value,
+      imagePath: (images || []).find(
+        (img) => Number(img.questionId) === Number(item.questionId))?.path || null,
+    }));
+
+  const products = productLines.map((detail, index) => {
+    const productId = Number(detail.productId);
+    const pieces = components
+      .filter((c) => Number(c.productId) === productId)
+      .map((component) => {
+        const answers = componentAnswers.get(Number(component.componentId)) || [];
+        const facts = logic.pieceFacts(questions, answers);
+        const images = compImages.get(Number(component.componentId)) || [];
+        const byKind = (kind) => images
+          .filter((img) => String(img.kind || '').toLowerCase() === kind)
+          .map((img) => img.path);
+        return {
+          componentId: component.componentId,
+          name: component.componentName,
+          quantity: Number(component.quantity),
+          quantityText: logic.formatQty(component.quantity),
+          linkedProductName: component.linkedProductId != null
+            ? (linkedNames.get(Number(component.linkedProductId)) || null) : null,
+          specNote: component.specNote || null,
+          size: facts.size,
+          variables: facts.variables,
+          exclusions: facts.exclusions,
+          variableRows: variableRows(
+            answers, componentVarImages.get(Number(component.componentId))),
+          finalImages: byKind('final'),
+          drawingImages: byKind('drawing'),
+          manufacturingImages: byKind('manufacturing'),
+        };
+      });
+    const productFacts = logic.pieceFacts(
+      questions, productAnswers.get(productId) || []);
+    return {
+      index: index + 1,
+      productId,
+      code: String(productId),
+        detailId: detail.detailId ?? null,
+        customerName: detail.partyName || null,
+        customerPhone: detail.partyPhone || null,
+        invoiceId: detail.invoiceId ?? null,
+        invoiceNumber: detail.invoiceNumber || null,
+      name: detail.productName,
+      description: detail.productDescription || null,
+      manufacturingDescription: detail.manufacturingDescription || null,
+      quantity: Number(detail.quantity),
+      quantityText: logic.formatQty(detail.quantity),
+      periodDays: detail.productPeriod ?? null,
+      heroImageId: hero.get(productId) ?? null,
+      size: productFacts.size,
+      variables: productFacts.variables,
+      exclusions: productFacts.exclusions,
+      variableRows: variableRows(
+        productAnswers.get(productId), productVarImages.get(productId)),
+      componentsText: logic.componentsText(pieces.length),
+      pieces,
+      alternatives: (alternativesByProduct.get(productId) || []).map((alt) => ({
+        alternativeId: alt.alternativeId,
+        name: alt.name,
+        summary: alt.summary || null,
+        manufacturing: alt.manufacturing || null,
+        periodDays: alt.periodDays ?? null,
+        status: alt.status || null,
+        statusText: logic.alternativeStatusText(alt.status),
+        variables: logic.pieceFacts(
+          questions, alternativeAnswers.get(Number(alt.alternativeId)) || []).variables,
+        images: alternativeImages.get(Number(alt.alternativeId)) || [],
+      })),
+      inquiries: inquiriesByProduct.get(productId) || [],
+      missingSize: pieces.some((piece) => !piece.size),
+    };
+  });
+  return products;
+}
+
 // ─── ورقة أمر التشغيل ────────────────────────────────────────
 async function getSheet(req, res) {
   try {
@@ -1496,7 +1696,7 @@ async function getSheet(req, res) {
           === String(auth.username).toLowerCase());
     if (!policy.jobOrder.canViewSheetByRole(auth)
       && !(policy.roles.sales(auth) && ownSales)) {
-      return fail(res, 403, 'ورقة الجوب أوردر لأصحاب صلاحيتها وطاقم الإنتاج والمصنع ومهندسي التصميم والتنفيذ وموظف مبيعات العميل فقط.');
+      return fail(res, 403, 'ورقة الجوب أوردر لمدير الحسابات والأدمن وأصحاب صلاحيتها وطاقم الإنتاج والمصنع ومهندسي التصميم والتنفيذ وموظف مبيعات العميل فقط.');
     }
     const details = await q.invoiceDetails(pool, invoiceId);
     const seen = new Set();
@@ -1505,196 +1705,16 @@ async function getSheet(req, res) {
       const key = Number(detail.productId);
       if (seen.has(key)) continue;
       seen.add(key);
-      productLines.push(detail);
+      productLines.push({
+        ...detail,
+        partyName: invoice.partyName,
+        partyPhone: invoice.partyPhone,
+        invoiceId,
+        invoiceNumber: String(invoice.referenceNumber || '').trim()
+          || String(invoiceId),
+      });
     }
-    const productIds = productLines.map((d) => d.productId);
-    const questions = await q.standardQuestions(pool);
-    const components = await q.componentsOfProducts(pool, productIds);
-    const componentIds = components.map((c) => c.componentId);
-    const [productAnswers, componentAnswers, productVarImages,
-      componentVarImages, compImages, hero] = await Promise.all([
-      q.specAnswers(pool, 'Product', productIds),
-      q.specAnswers(pool, 'Component', componentIds),
-      q.specVariableImages(pool, 'Product', productIds),
-      q.specVariableImages(pool, 'Component', componentIds),
-      q.componentImages(pool, componentIds),
-      q.heroImages(pool, productIds),
-    ]);
-    const linkedIds = [...new Set(components
-      .map((c) => c.linkedProductId).filter((id) => id != null).map(Number))];
-    const linkedNames = new Map();
-    if (linkedIds.length > 0) {
-      const request = pool.request();
-      const list = q.inParams(request, 'lp', linkedIds);
-      const result = await request.query(
-        `SELECT ProductID AS productId, ProductName AS productName
-         FROM Products WHERE ProductID IN (${list})`);
-      for (const row of result.recordset) {
-        linkedNames.set(Number(row.productId), row.productName);
-      }
-    }
-    // بدائل المصنع غير المرفوضة وصورها وإجاباتها.
-    const alternativesByProduct = new Map();
-    if (productIds.length > 0
-      && (await q.tableReady(pool, 'ProductFactoryAlternatives'))) {
-      const hasPrimary = await q.columnReady(
-        pool, 'ProductFactoryAlternatives', 'IsPrimary');
-      const request = pool.request();
-      const list = q.inParams(request, 'ap', productIds.map(Number));
-      const result = await request.query(`
-        SELECT AlternativeID AS alternativeId, ProductID AS productId,
-               AlternativeName AS name, SpecificationSummary AS summary,
-               ManufacturingDescription AS manufacturing,
-               Period AS periodDays, Status AS status
-               ${hasPrimary ? ', IsPrimary AS isPrimary' : ''}
-        FROM ProductFactoryAlternatives
-        WHERE ProductID IN (${list})
-          AND (Status IS NULL OR Status <> 'Rejected')
-        ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}AlternativeID`);
-      for (const row of result.recordset) {
-        const key = Number(row.productId);
-        const listForProduct = alternativesByProduct.get(key) || [];
-        listForProduct.push(row);
-        alternativesByProduct.set(key, listForProduct);
-      }
-    }
-    const alternativeIds = [...alternativesByProduct.values()]
-      .flat().map((a) => a.alternativeId);
-    const alternativeAnswers = await q.specAnswers(
-      pool, 'Alternative', alternativeIds);
-    const alternativeImages = new Map();
-    if (alternativeIds.length > 0
-      && (await q.tableReady(pool, 'ProductFactoryAlternativeImages'))) {
-      const hasPrimary = await q.columnReady(
-        pool, 'ProductFactoryAlternativeImages', 'IsPrimary');
-      const request = pool.request();
-      const list = q.inParams(request, 'ai', alternativeIds.map(Number));
-      const result = await request.query(`
-        SELECT AlternativeID AS alternativeId, ImagePath AS path,
-               Caption AS caption
-        FROM ProductFactoryAlternativeImages
-        WHERE AlternativeID IN (${list}) AND ImagePath <> ''
-        ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}AlternativeImageID`);
-      for (const row of result.recordset) {
-        const key = Number(row.alternativeId);
-        const images = alternativeImages.get(key) || [];
-        images.push({ path: row.path, caption: row.caption || null });
-        alternativeImages.set(key, images);
-      }
-    }
-    // استفسارات المصنع (PriceHistories بنوع FactoryInquiry) بلا مبالغ.
-    const inquiriesByProduct = new Map();
-    if (productIds.length > 0 && (await q.tableReady(pool, 'PriceHistories'))) {
-      const request = pool.request();
-      const list = q.inParams(request, 'iq', productIds.map(Number));
-      const result = await request.query(`
-        SELECT ProductID AS productId, ChangeReason AS reason,
-               ChangedBy AS changedBy, ChangedAt AS changedAt
-        FROM PriceHistories
-        WHERE ProductID IN (${list}) AND PriceType = 'FactoryInquiry'
-        ORDER BY ChangedAt`);
-      const usernames = [...new Set(result.recordset
-        .map((r) => r.changedBy).filter(Boolean))];
-      const fullNames = new Map();
-      if (usernames.length > 0) {
-        const users = await pool.request().query(
-          `SELECT Username, FullName FROM Users WHERE Username IS NOT NULL`);
-        for (const user of users.recordset) {
-          fullNames.set(String(user.Username).toLowerCase(), user.FullName);
-        }
-      }
-      for (const row of result.recordset) {
-        const parsed = logic.parseInquiry(row.reason);
-        const key = Number(row.productId);
-        const listForProduct = inquiriesByProduct.get(key) || [];
-        listForProduct.push({
-          target: parsed.target,
-          side: parsed.side,
-          text: parsed.text,
-          by: fullNames.get(String(row.changedBy || '').toLowerCase())
-            || row.changedBy || '',
-          at: logic.isoDateTime(row.changedAt),
-        });
-        inquiriesByProduct.set(key, listForProduct);
-      }
-    }
-
-    const variableRows = (answers, images) => logic.specItems(questions, answers || [])
-      .filter((item) => !logic.isSizeLabel(item.label)
-        && !logic.isNoneValue(item.value) && !logic.isExclusion(item.value))
-      .map((item) => ({
-        label: item.label,
-        value: item.value,
-        imagePath: (images || []).find(
-          (img) => Number(img.questionId) === Number(item.questionId))?.path || null,
-      }));
-
-    const products = productLines.map((detail, index) => {
-      const productId = Number(detail.productId);
-      const pieces = components
-        .filter((c) => Number(c.productId) === productId)
-        .map((component) => {
-          const answers = componentAnswers.get(Number(component.componentId)) || [];
-          const facts = logic.pieceFacts(questions, answers);
-          const images = compImages.get(Number(component.componentId)) || [];
-          const byKind = (kind) => images
-            .filter((img) => String(img.kind || '').toLowerCase() === kind)
-            .map((img) => img.path);
-          return {
-            componentId: component.componentId,
-            name: component.componentName,
-            quantity: Number(component.quantity),
-            quantityText: logic.formatQty(component.quantity),
-            linkedProductName: component.linkedProductId != null
-              ? (linkedNames.get(Number(component.linkedProductId)) || null) : null,
-            specNote: component.specNote || null,
-            size: facts.size,
-            variables: facts.variables,
-            exclusions: facts.exclusions,
-            variableRows: variableRows(
-              answers, componentVarImages.get(Number(component.componentId))),
-            finalImages: byKind('final'),
-            drawingImages: byKind('drawing'),
-            manufacturingImages: byKind('manufacturing'),
-          };
-        });
-      const productFacts = logic.pieceFacts(
-        questions, productAnswers.get(productId) || []);
-      return {
-        index: index + 1,
-        productId,
-        code: `P-${productId}`,
-        name: detail.productName,
-        description: detail.productDescription || null,
-        manufacturingDescription: detail.manufacturingDescription || null,
-        quantity: Number(detail.quantity),
-        quantityText: logic.formatQty(detail.quantity),
-        periodDays: detail.productPeriod ?? null,
-        heroImageId: hero.get(productId) ?? null,
-        size: productFacts.size,
-        variables: productFacts.variables,
-        exclusions: productFacts.exclusions,
-        variableRows: variableRows(
-          productAnswers.get(productId), productVarImages.get(productId)),
-        componentsText: logic.componentsText(pieces.length),
-        pieces,
-        alternatives: (alternativesByProduct.get(productId) || []).map((alt) => ({
-          alternativeId: alt.alternativeId,
-          name: alt.name,
-          summary: alt.summary || null,
-          manufacturing: alt.manufacturing || null,
-          periodDays: alt.periodDays ?? null,
-          status: alt.status || null,
-          statusText: logic.alternativeStatusText(alt.status),
-          variables: logic.pieceFacts(
-            questions, alternativeAnswers.get(Number(alt.alternativeId)) || []).variables,
-          images: alternativeImages.get(Number(alt.alternativeId)) || [],
-        })),
-        inquiries: inquiriesByProduct.get(productId) || [],
-        missingSize: pieces.some((piece) => !piece.size),
-      };
-    });
-
+    const products = await buildSheetProducts(pool, productLines);
     const people = await q.peopleNames(
       pool, invoice.partyId, invoice.createdBy, invoice.empId);
     const customFirst = [...details].sort((a, b) => {
@@ -1710,6 +1730,7 @@ async function getSheet(req, res) {
       .map((v) => String(v || '').trim()).filter(Boolean).join(' - ')
       || address;
     return ok(res, '', {
+      isSelection: false,
       invoice: {
         invoiceId,
         partyId: invoice.partyId,
@@ -1736,6 +1757,121 @@ async function getSheet(req, res) {
     });
   } catch (err) {
     return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل ورقة الجوب أوردر.');
+  }
+}
+
+
+// بحث منتجات الورقة لمدير الحسابات والأدمن فقط (بند بيومى 3):
+// بالعميل أو الهاتف أو اسم المنتج أو كوده (رقمه نفسه) أو رقم
+// الفاتورة، والفلترة خادميًا قبل حد النتائج. كل نتيجة بكودها
+// وعميلها وهاتفها وفاتورتها إن وُجدت، وبلا أسعار ولا تكاليف.
+async function searchSheetProducts(req, res) {
+  try {
+    if (!policy.jobOrder.canSelectSheetProducts(req.auth)) {
+      return fail(res, 403, 'اختيار منتجات ورقة الجوب أوردر وطباعتها لمدير الحسابات والأدمن فقط.');
+    }
+    const limitRaw = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isInteger(limitRaw)
+      ? Math.min(100, Math.max(1, limitRaw)) : 50;
+    const pool = await q.connectDB();
+    const rows = await q.searchSheetProducts(
+      pool, String(req.query.search || ''), limit);
+    return ok(res, '', {
+      limit,
+      rows: rows.map((row) => ({
+        productId: Number(row.productId),
+        code: String(row.productId),
+        productName: row.productName,
+        periodDays: row.productPeriod ?? null,
+        detailId: row.detailId != null ? Number(row.detailId) : null,
+        quantity: row.quantity != null ? Number(row.quantity) : null,
+        quantityText: logic.formatQty(row.quantity),
+        invoiceId: row.invoiceId != null ? Number(row.invoiceId) : null,
+        invoiceNumber: row.invoiceId != null
+          ? (String(row.referenceNumber || '').trim()
+            || String(row.invoiceId)) : null,
+        invoiceDate: logic.isoDate(row.invoiceDate),
+        dueDate: logic.isoDate(row.dueDate),
+        partyId: row.partyId != null ? Number(row.partyId) : null,
+        partyName: row.partyName || null,
+        partyPhone: row.partyPhone || null,
+      })),
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر بحث منتجات ورقة الجوب أوردر.');
+  }
+}
+
+// ورقة منتجات مختارة بلا ربط إلزامي بفاتورة: البنود من فواتير
+// بسياقها، ومنتج الكتالوج بكمية 1. نفس شكل ورقة الفاتورة
+// (isSelection=true) حتى تعرضها الشاشة وتطبعها كما هي، مع
+// سياق العميل والهاتف والفاتورة على كل منتج.
+async function getSheetSelection(req, res) {
+  try {
+    if (!policy.jobOrder.canSelectSheetProducts(req.auth)) {
+      return fail(res, 403, 'اختيار منتجات ورقة الجوب أوردر وطباعتها لمدير الحسابات والأدمن فقط.');
+    }
+    const parsed = logic.parseSheetSelections(req.body?.selections);
+    if (parsed.error) return fail(res, 400, parsed.error);
+    const pool = await q.connectDB();
+    const lines = await q.sheetSelectionLines(pool, parsed.selections);
+    if (lines.some((line) => !line)) {
+      return fail(res, 404, 'أحد المنتجات المختارة لم يعد موجودًا أو تغيّرت فاتورته. حدّث البحث واختر من جديد.');
+    }
+    const productLines = lines.map((line) => ({
+      ...line,
+      invoiceNumber: line.invoiceId != null
+        ? (String(line.referenceNumber || '').trim()
+          || String(line.invoiceId)) : null,
+    }));
+    const products = await buildSheetProducts(pool, productLines);
+    const header = logic.sheetSelectionHeader(productLines);
+    const party = header.singleParty;
+    const invoiceLine = header.singleInvoice;
+    const people = party
+      ? await q.peopleNames(
+        pool, party.partyId, invoiceLine?.createdBy, invoiceLine?.empId)
+      : { designName: null, executionName: null, salesName: null };
+    const address = party
+      ? logic.composeAddress(party.address, party.area, party.city) : '';
+    const receiveAddress = party
+      ? ([party.city, party.area].map((v) => String(v || '').trim())
+        .filter(Boolean).join(' - ') || address) : '';
+    const deliveryRaw = invoiceLine
+      ? (productLines.find(
+        (d) => d.deliveryDateIsCustom && d.deliveryDate)?.deliveryDate
+        || invoiceLine.dueDate) : null;
+    return ok(res, '', {
+      isSelection: true,
+      invoice: {
+        invoiceId: invoiceLine ? Number(invoiceLine.invoiceId) : null,
+        partyId: party ? Number(party.partyId) : null,
+        invoiceNumber: invoiceLine
+          ? (String(invoiceLine.referenceNumber || '').trim()
+            || String(invoiceLine.invoiceId)) : null,
+        approvalDate: invoiceLine
+          ? logic.isoDate(invoiceLine.invoiceDate) : null,
+        deliveryDate: logic.isoDate(deliveryRaw),
+        manufacturingDays: products.reduce(
+          (max, prod) => Math.max(max, Number(prod.periodDays) || 0), 0),
+      },
+      customer: {
+        name: party ? party.partyName
+          : (header.multipleParties ? 'عملاء متعددون' : null),
+        phone: party ? (party.partyPhone || null) : null,
+        address: address || null,
+        receiveAddress: receiveAddress || null,
+      },
+      people: {
+        designName: people.designName,
+        executionName: people.executionName,
+        salesName: people.salesName,
+      },
+      products,
+      approvalTexts: [logic.APPROVAL_TEXT_1, logic.APPROVAL_TEXT_2],
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل ورقة المنتجات المختارة.');
   }
 }
 
@@ -2018,6 +2154,8 @@ module.exports = {
   addReviewEntry,
   reopenReview,
   getSheet,
+  searchSheetProducts,
+  getSheetSelection,
   getSample,
   deliverSample,
   sendSample,

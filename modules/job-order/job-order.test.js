@@ -30,6 +30,62 @@ test('ورقة الجوب أوردر بالأدوار أو الادعاء، لا
   assert.equal(policy.jobOrder.canViewSheetByRole(auth('factory')), false);
 });
 
+test('مدير الحسابات يعرض ورقة الجوب أوردر ويطبعها، واختيار المنتجات له وللأدمن فقط', () => {
+  assert.equal(policy.jobOrder.canViewSheetByRole(auth('AccountManager')), true);
+  assert.equal(policy.jobOrder.canViewSheetByRole(auth('Admin')), true);
+  assert.equal(policy.jobOrder.canSelectSheetProducts(auth('AccountManager')), true);
+  assert.equal(policy.jobOrder.canSelectSheetProducts(auth('Admin')), true);
+  for (const role of ['Sales', 'SalesManager', 'Account', 'factory',
+    'ProductionManager', 'FactoryManager', 'GeneralManager']) {
+    assert.equal(policy.jobOrder.canSelectSheetProducts(auth(role)), false, role);
+  }
+  assert.equal(policy.jobOrder.canSelectSheetProducts(
+    auth('Sales', 1, ['frm_JobOrderSheet:View'])), false);
+});
+
+test('كود المنتج في بحث الورقة هو رقمه نفسه وتُقبل صيغة P- القديمة', () => {
+  assert.equal(logic.sheetSearchCode('123'), 123);
+  assert.equal(logic.sheetSearchCode('P-123'), 123);
+  assert.equal(logic.sheetSearchCode('كنبة'), null);
+  assert.equal(logic.sheetSearchCode('0100'), 100);
+});
+
+test('اختيارات ورقة المنتجات: كتالوج وبنود فواتير، والتكرار الحرفي يُدمج', () => {
+  const parsed = logic.parseSheetSelections([
+    { productId: 5 },
+    { productId: 5 },
+    { productId: 5, detailId: 9 },
+    { productId: 5, detailId: 10 },
+    { productId: '7', detailId: '11' },
+  ]);
+  assert.deepEqual(parsed.selections, [
+    { productId: 5, detailId: null },
+    { productId: 5, detailId: 9 },
+    { productId: 5, detailId: 10 },
+    { productId: 7, detailId: 11 },
+  ]);
+  assert.ok(logic.parseSheetSelections([]).error);
+  assert.ok(logic.parseSheetSelections([{ productId: 0 }]).error);
+  assert.ok(logic.parseSheetSelections(
+    Array.from({ length: 51 }, (_, i) => ({ productId: i + 1 }))).error);
+});
+
+test('ترويسة ورقة الاختيار لا تنسب المنتجات لعميل واحد عند التعدد', () => {
+  const single = logic.sheetSelectionHeader([
+    { partyId: 1, invoiceId: 10 }, { partyId: 1, invoiceId: 10 },
+    { partyId: null, invoiceId: null },
+  ]);
+  assert.equal(single.singleParty.partyId, 1);
+  assert.equal(single.singleInvoice.invoiceId, 10);
+  assert.equal(single.multipleParties, false);
+  const multi = logic.sheetSelectionHeader([
+    { partyId: 1, invoiceId: 10 }, { partyId: 2, invoiceId: 11 },
+  ]);
+  assert.equal(multi.singleParty, null);
+  assert.equal(multi.multipleParties, true);
+  assert.equal(multi.multipleInvoices, true);
+});
+
 test('إرسال العينتين وقرارهما لمدير الإنتاج والأدمن', () => {
   assert.equal(policy.jobOrder.canPlanSample(auth('ProductionManager')), true);
   assert.equal(policy.jobOrder.canPlanSample(auth('FactoryManager')), false);

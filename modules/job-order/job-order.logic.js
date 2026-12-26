@@ -795,6 +795,70 @@ function specSnapshotText(questions, answers) {
   return lines.length === 0 ? null : lines.join(' | ');
 }
 
+
+// ─── اختيار منتجات الورقة بلا فاتورة (بند بيومى 3) ───────────
+// كود المنتج هو رقم المنتج نفسه (ProductID)، لا عمود جديد؛
+// ويُقبل في البحث بصيغة «P-123» القديمة أيضًا فيُجرَّد البادئ.
+function sheetSearchCode(search) {
+  const text = String(search || '').trim().replace(/^p-/i, '').trim();
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number.parseInt(text, 10);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+const MAX_SHEET_SELECTIONS = 50;
+
+// تحليل اختيارات الورقة من جسم الطلب: كل اختيار منتج، ومعه
+// بند فاتورة اختياري (detailId) إن جاء من فاتورة؛ بلا بند يعني
+// منتجًا من الكتالوج مباشرة. التكرار الحرفي يُدمج، ونفس
+// المنتج من فواتير مختلفة يبقى اختيارات مستقلة بسياقها.
+function parseSheetSelections(input) {
+  if (!Array.isArray(input) || input.length === 0) {
+    return { error: 'اختر منتجًا واحدًا على الأقل لورقة الجوب أوردر.' };
+  }
+  if (input.length > MAX_SHEET_SELECTIONS) {
+    return { error: `الحد الأقصى ${MAX_SHEET_SELECTIONS} منتجًا في الورقة الواحدة.` };
+  }
+  const seen = new Set();
+  const selections = [];
+  for (const item of input) {
+    const productId = Number.parseInt(item?.productId, 10);
+    const rawDetail = item?.detailId;
+    const detailId = rawDetail == null || rawDetail === ''
+      ? null : Number.parseInt(rawDetail, 10);
+    if (!Number.isInteger(productId) || productId <= 0
+      || (detailId != null && (!Number.isInteger(detailId) || detailId <= 0))) {
+      return { error: 'اختيار منتج غير صالح في طلب الورقة.' };
+    }
+    const key = detailId != null ? `d:${detailId}` : `p:${productId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    selections.push({ productId, detailId });
+  }
+  if (selections.length === 0) {
+    return { error: 'اختر منتجًا واحدًا على الأقل لورقة الجوب أوردر.' };
+  }
+  return { selections };
+}
+
+// تجميع ترويسة ورقة المنتجات المختارة: عميل/فاتورة واحدون إن
+// اتفقت كل البنود عليهم، وإلا ترويسة عامة وسياق كل منتج على
+// بطاقته (لا يُنسب منتج لعميل غير عميله).
+function sheetSelectionHeader(lines) {
+  const partyIds = [...new Set(lines.map((l) => l.partyId)
+    .filter((id) => id != null).map(Number))];
+  const invoiceIds = [...new Set(lines.map((l) => l.invoiceId)
+    .filter((id) => id != null).map(Number))];
+  const first = lines.find((l) => l.partyId != null) || null;
+  const firstInvoice = lines.find((l) => l.invoiceId != null) || null;
+  return {
+    singleParty: partyIds.length === 1 ? first : null,
+    multipleParties: partyIds.length > 1,
+    singleInvoice: invoiceIds.length === 1 ? firstInvoice : null,
+    multipleInvoices: invoiceIds.length > 1,
+  };
+}
+
 module.exports = {
   PHASE,
   KIND,
@@ -848,6 +912,10 @@ module.exports = {
   alternativeStatusText,
   parseInquiry,
   composeAddress,
+  sheetSearchCode,
+  parseSheetSelections,
+  sheetSelectionHeader,
+  MAX_SHEET_SELECTIONS,
   IMAGE_TYPES,
   MAX_SAMPLE_IMAGE_BYTES,
   imageExtension,

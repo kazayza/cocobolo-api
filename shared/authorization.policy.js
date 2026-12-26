@@ -313,14 +313,21 @@ const jobOrder = {
     || roles.executionEngineer(a)
     || hasClaim(a, 'frm_JobOrders:View'),
   // ورقة الجوب أوردر بالأدوار (JobOrderSheetAccess) — وموظف
-  // مبيعات العميل نفسه فحص صفي في المتحكم.
+  // مبيعات العميل نفسه فحص صفي في المتحكم. مدير الحسابات أُضيف
+  // بقرار المالك (بند بيومى 3): يعرض الورقة ويطبعها كالأدمن.
   canViewSheetByRole: (a) => roles.admin(a)
+    || roles.accountManager(a)
     || roles.productionManager(a)
     || roles.factoryManager(a)
     || roles.productionOfficer(a)
     || roles.designEngineer(a)
     || roles.executionEngineer(a)
     || hasClaim(a, 'frm_JobOrderSheet:View'),
+  // اختيار منتجات لورقة الجوب أوردر بلا ربط إلزامي بفاتورة
+  // وطباعتها (بند بيومى 3): مدير الحسابات والأدمن فقط، والفرض
+  // على الخادم قبل أي استعلام بحث أو بناء ورقة.
+  canSelectSheetProducts: (a) => roles.admin(a)
+    || roles.accountManager(a),
   // تغيير مهندس التنفيذ بعد اعتماد العميل: مدير المصنع أو
   // الأدمن فقط (بند بيومى 2). قبل الاعتماد لصاحب مقعد التصميم،
   // والتعيين الأول بعد الاعتماد يبقى ممكنًا — الفحص الصفي

@@ -422,6 +422,160 @@ async function invoiceDetails(pool, invoiceId) {
   return result.recordset;
 }
 
+
+// ─── بحث منتجات الورقة واختيارها (بند بيومى 3) ───────────────
+// البحث بالعميل أو الهاتف أو اسم المنتج أو كوده (رقم المنتج
+// نفسه) أو رقم الفاتورة، والفلترة كلها في WHERE قبل TOP حتى
+// لا يبتلع حد النتائج مطابقات أقدم. كل صف منتج بسياقه: بند
+// فاتورة بيع غير ملغاة بعميله وهاتفه ورقم فاتورته، أو منتج
+// كتالوج لم يدخل فاتورة بيع بعد بسياق فارغ صريح.
+async function searchSheetProducts(pool, search, limit) {
+  const q = String(search || '').trim().slice(0, 100);
+  const escaped = q.replace(/[%_[]/g, (c) => `[${c}]`);
+  const digits = q.replace(/\D/g, '');
+  const codeId = logic.sheetSearchCode(q);
+  const request = pool.request()
+    .input('q', sql.NVarChar(100), q)
+    .input('pattern', sql.NVarChar(104), `%${escaped}%`)
+    .input('digits', sql.NVarChar(32), digits)
+    .input('digitsPattern', sql.NVarChar(36), `%${digits}%`)
+    .input('codeId', sql.Int, codeId)
+    .input('limit', sql.Int, limit);
+  const result = await request.query(`
+    SELECT TOP (@limit) productId, productName, productPeriod,
+           detailId, quantity, invoiceId, referenceNumber,
+           invoiceDate, dueDate, partyId, partyName, partyPhone
+    FROM (
+      SELECT pr.ProductID AS productId, pr.ProductName AS productName,
+             pr.Period AS productPeriod, d.DetailID AS detailId,
+             d.Quantity AS quantity, t.TransactionID AS invoiceId,
+             t.ReferenceNumber AS referenceNumber,
+             t.TransactionDate AS invoiceDate, t.DueDate AS dueDate,
+             p.PartyID AS partyId, p.PartyName AS partyName,
+             p.Phone AS partyPhone,
+             CASE WHEN @codeId IS NOT NULL AND pr.ProductID = @codeId THEN 0
+                  WHEN @codeId IS NOT NULL AND t.TransactionID = @codeId THEN 1
+                  ELSE 2 END AS rankNo,
+             t.TransactionDate AS sortDate
+      FROM TransactionDetails d
+      INNER JOIN Products pr ON pr.ProductID = d.ProductID
+      INNER JOIN Transactions t ON t.TransactionID = d.TransactionID
+      INNER JOIN Parties p ON p.PartyID = t.PartyID
+      WHERE t.TransactionType = 'Sale'
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+        AND (@q = ''
+          OR pr.ProductName LIKE @pattern
+          OR p.PartyName LIKE @pattern
+          OR p.Phone LIKE @pattern
+          OR (@digits <> ''
+            AND REPLACE(REPLACE(p.Phone, ' ', ''), '-', '') LIKE @digitsPattern)
+          OR t.ReferenceNumber LIKE @pattern
+          OR (@codeId IS NOT NULL
+            AND (pr.ProductID = @codeId OR t.TransactionID = @codeId)))
+      UNION ALL
+      SELECT pr.ProductID, pr.ProductName, pr.Period, NULL, NULL,
+             NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+             CASE WHEN @codeId IS NOT NULL AND pr.ProductID = @codeId
+                  THEN 0 ELSE 2 END,
+             NULL
+      FROM Products pr
+      WHERE NOT EXISTS (
+              SELECT 1 FROM TransactionDetails d2
+              INNER JOIN Transactions t2
+                ON t2.TransactionID = d2.TransactionID
+              WHERE d2.ProductID = pr.ProductID
+                AND t2.TransactionType = 'Sale'
+                AND (t2.InvoiceStatus IS NULL
+                  OR t2.InvoiceStatus <> 'Cancelled'))
+        AND (@q = ''
+          OR pr.ProductName LIKE @pattern
+          OR (@codeId IS NOT NULL AND pr.ProductID = @codeId))
+    ) rows
+    ORDER BY rankNo, sortDate DESC, detailId DESC, productId DESC`);
+  return result.recordset;
+}
+
+// بنود ورقة المنتجات المختارة بترتيب الاختيار نفسه: بند
+// الفاتورة بسياقه الكامل، ومنتج الكتالوج بكمية 1 وسياق فارغ.
+// الاختيار غير الموجود (أو بند لا يطابق منتجه) يرجع null في
+// مكانه ليرفضه المتحكم صراحة بدل إسقاطه بصمت.
+async function sheetSelectionLines(pool, selections) {
+  const byKey = new Map();
+  const detailIds = selections.filter((s) => s.detailId != null)
+    .map((s) => s.detailId);
+  const catalogIds = selections.filter((s) => s.detailId == null)
+    .map((s) => s.productId);
+  if (detailIds.length > 0) {
+    const request = pool.request();
+    const list = inParams(request, 'sd', detailIds);
+    const result = await request.query(`
+      SELECT d.DetailID AS detailId, d.ProductID AS productId,
+             d.Quantity AS quantity,
+             d.SelectedAlternativeID AS alternativeId,
+             d.DeliveryDate AS deliveryDate,
+             d.DeliveryDateIsCustom AS deliveryDateIsCustom,
+             pr.ProductName AS productName, pr.Period AS productPeriod,
+             pr.ProductDescription AS productDescription,
+             pr.ManufacturingDescription AS manufacturingDescription,
+             t.TransactionID AS invoiceId, t.PartyID AS partyId,
+             t.ReferenceNumber AS referenceNumber,
+             t.TransactionDate AS invoiceDate, t.DueDate AS dueDate,
+             t.EmpId AS empId, t.CreatedBy AS createdBy,
+             p.PartyName AS partyName, p.Phone AS partyPhone,
+             p.City AS city, p.Area AS area, p.Address AS address
+      FROM TransactionDetails d
+      INNER JOIN Products pr ON pr.ProductID = d.ProductID
+      INNER JOIN Transactions t ON t.TransactionID = d.TransactionID
+      INNER JOIN Parties p ON p.PartyID = t.PartyID
+      WHERE d.DetailID IN (${list})
+        AND t.TransactionType = 'Sale'
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')`);
+    for (const row of result.recordset) {
+      byKey.set(`d:${Number(row.detailId)}`, row);
+    }
+  }
+  if (catalogIds.length > 0) {
+    const request = pool.request();
+    const list = inParams(request, 'sp', catalogIds);
+    const result = await request.query(`
+      SELECT pr.ProductID AS productId, pr.ProductName AS productName,
+             pr.Period AS productPeriod,
+             pr.ProductDescription AS productDescription,
+             pr.ManufacturingDescription AS manufacturingDescription
+      FROM Products pr
+      WHERE pr.ProductID IN (${list})`);
+    for (const row of result.recordset) {
+      byKey.set(`p:${Number(row.productId)}`, {
+        ...row,
+        detailId: null,
+        quantity: 1,
+        alternativeId: null,
+        deliveryDate: null,
+        deliveryDateIsCustom: null,
+        invoiceId: null,
+        partyId: null,
+        referenceNumber: null,
+        invoiceDate: null,
+        dueDate: null,
+        empId: null,
+        createdBy: null,
+        partyName: null,
+        partyPhone: null,
+        city: null,
+        area: null,
+        address: null,
+      });
+    }
+  }
+  return selections.map((selection) => {
+    const key = selection.detailId != null
+      ? `d:${selection.detailId}` : `p:${selection.productId}`;
+    const line = byKey.get(key) || null;
+    if (!line || Number(line.productId) !== selection.productId) return null;
+    return line;
+  });
+}
+
 async function componentsOfProducts(pool, productIds) {
   const ids = [...new Set((productIds || []).map(Number).filter((id) => id > 0))];
   if (ids.length === 0) return [];
@@ -759,6 +913,8 @@ module.exports = {
   deliveryMarks,
   deliveredQtyByDetail,
   invoiceDetails,
+  searchSheetProducts,
+  sheetSelectionLines,
   componentsOfProducts,
   standardQuestions,
   specAnswers,
