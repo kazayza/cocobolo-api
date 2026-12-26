@@ -1,6 +1,7 @@
 // اختبارات التسعير التجاري (بند بيومى 4):
 // ١) الحساب: سعر المنتج = تكلفة باقته/فئته + النسبة، تقريب لأقرب
-//    100 للمنتج والإجمالي، نسب جاهزة ويدوية حتى 35%.
+//    100 للمنتج والإجمالي مع بيان فرق التقريب وثبات الخصم،
+//    نسب جاهزة حتى 35% ويدوية حتى 999.99%.
 // ٢) الصلاحية: الأدمن ومدير الحسابات فقط، والنسبة تُحذف من
 //    الاستجابة لغيرهما (مبيعات وغيرها) ومن العرض العام.
 // ٣) التطبيق: يكتب UnitPrice والإجماليات والنسبة على العرض نفسه،
@@ -33,7 +34,7 @@ function resetDB() {
   DB.details = [];
   DB.products = [];
   DB.alternatives = [];
-  DB.columnExists = false;
+  DB.columnExists = true;
   DB.alterCount = 0;
   DB.detailUpdates = [];
   DB.headerUpdate = null;
@@ -207,14 +208,43 @@ test('نسبة يدوية عشرية وإجمالي مقرب مع خصم قائ�
   assert.equal(result.grandTotal, 4100);
 });
 
-test('نسبة خارج الحد تُرفض: صفر وسالب وأكبر من 35 وغير رقمية', () => {
-  for (const bad of [0, -5, 35.01, 40, 'x', null, undefined]) {
+test('نسبة يدوية حتى 999.99%، وما فوقها أو صفر أو غير رقمية تُرفض', () => {
+  const manual = computeCommercialPricing(
+    [{ unitCost: 1000, quantity: 1 }], 250.5, 0);
+  assert.equal(manual.percent, 250.5);
+  assert.equal(manual.items[0].unitPrice, 3500);
+  assert.equal(computeCommercialPricing(
+    [{ unitCost: 100, quantity: 1 }], 999.99, 0).percent, 999.99);
+  for (const bad of [0, -5, 1000, 999.999, 'x', null, undefined]) {
     assert.throws(
       () => computeCommercialPricing([{ unitCost: 1000, quantity: 1 }], bad, 0),
-      /حتى 35%/,
+      /حتى 999.99%/,
       `قيمة ${bad}`,
     );
   }
+});
+
+test('فرق التقريب يُبيَّن صراحة والخصم المتفق عليه لا يتغير', () => {
+  // إجمالي 10000 وخصم متفق عليه 30: النهائي 9970 يُقرَّب 10000،
+  // والخصم يبقى 30 كما هو والفرق +30 معلن لا ممتص في الخصم.
+  const up = computeCommercialPricing(
+    [{ unitCost: 10000, quantity: 1 }], 0.01, 30);
+  assert.equal(up.totalAmount, 10000);
+  assert.equal(up.discountAmount, 30);
+  assert.equal(up.grandTotal, 10000);
+  assert.equal(up.roundingDifference, 30);
+  // خصم 70: النهائي 9930 يُقرَّب 9900 والفرق -30 والخصم ثابت.
+  const down = computeCommercialPricing(
+    [{ unitCost: 10000, quantity: 1 }], 0.01, 70);
+  assert.equal(down.discountAmount, 70);
+  assert.equal(down.grandTotal, 9900);
+  assert.equal(down.roundingDifference, -30);
+  // تقريب إجمالي البنود نفسه معلن: 1.5 × 1100 = 1650 → 1700.
+  const lines = computeCommercialPricing(
+    [{ unitCost: 1000, quantity: 1.5 }], 10, 0);
+  assert.equal(lines.linesTotalAmount, 1650);
+  assert.equal(lines.totalAmount, 1700);
+  assert.equal(lines.totalRoundingDifference, 50);
 });
 
 test('خصم أكبر من الإجمالي الجديد يُرفض صراحة', () => {
@@ -256,6 +286,23 @@ test('النسبة تظهر للمخوّلين وتُحذف من الاستجا�
 
 // ── التطبيق على عرض قائم ──
 
+test('غياب تجهيز التسعير يوقفه برسالة عامة وبلا أي تعديل مخطط وقت الطلب', async () => {
+  seed();
+  DB.columnExists = false;
+  await assert.rejects(
+    () => queries.applyCommercialPricing(10, 20, ADMIN),
+    (error) => {
+      assert.equal(error.statusCode, 503);
+      assert.match(error.message, /غير متاح حاليًا/);
+      assert.doesNotMatch(error.message,
+        /CommercialPricingPercent|Quotations|ALTER|سكربت|جدول|عمود/);
+      return true;
+    },
+  );
+  assert.equal(DB.alterCount, 0);
+  assert.equal(DB.detailUpdates.length, 0);
+});
+
 test('تطبيق 20%: تكلفة فئة كل منتج وبديله، وكتابة الأسعار والنسبة والإجمالي', async () => {
   seed();
   const result = await queries.applyCommercialPricing(10, 20, ADMIN);
@@ -267,13 +314,12 @@ test('تطبيق 20%: تكلفة فئة كل منتج وبديله، وكتاب�
   assert.deepEqual(DB.detailUpdates.map((u) => u.unitPrice), [1200, 1100]);
   assert.equal(DB.quotation.CommercialPricingPercent, 20);
   assert.equal(DB.quotation.GrandTotal, 3500);
-  assert.ok(DB.alterCount <= 1, 'العمود يُنشأ مرة واحدة على الأكثر');
+  assert.equal(DB.alterCount, 0, 'لا تعديل مخطط وقت الطلب أبدًا');
   assert.ok(DB.audits.some((a) => a.actionType === 'CommPrice'));
 });
 
-test('تطبيق ثانٍ لا يعيد إنشاء العمود ويستبدل النسبة من التكلفة لا من السعر', async () => {
+test('تطبيق ثانٍ يستبدل النسبة من التكلفة لا من السعر وبلا تعديل مخطط', async () => {
   seed();
-  DB.columnExists = true;
   await queries.applyCommercialPricing(10, 20, ADMIN);
   const altersBefore = DB.alterCount;
   const result = await queries.applyCommercialPricing(10, 10, ACCOUNT_MANAGER);
@@ -290,7 +336,6 @@ test('عرض مقبول يُعاد مسودة عند التسعير، والمح
   assert.equal(DB.quotation.AcceptedBy, null);
 
   seed({ Status: 'Converted', InvoiceID: 99 });
-  DB.columnExists = true;
   await assert.rejects(
     () => queries.applyCommercialPricing(10, 15, ADMIN),
     /تم تحويله لفاتورة/,
@@ -300,7 +345,6 @@ test('عرض مقبول يُعاد مسودة عند التسعير، والمح
 test('منتج بلا تكلفة للباقة المختارة يوقف التسعير كله باسمه', async () => {
   seed();
   DB.products[0].PurchasePrice = 0;
-  DB.columnExists = true;
   await assert.rejects(
     () => queries.applyCommercialPricing(10, 20, ADMIN),
     /لا توجد تكلفة مسجلة.*طاولة/,

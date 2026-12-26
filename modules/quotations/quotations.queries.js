@@ -43,9 +43,11 @@ function roundDiscountToNearest100(amount) {
 // سعر بيع المنتج = تكلفة الباقة/الفئة المختارة له (أو بديله المعتمد)
 // + النسبة، مقربًا لأقرب 100 (النصف إلى أعلى كما يحسبها الإنسان:
 // 1050 تصبح 1100)، والإجمالي النهائي مقرب لأقرب 100 أيضًا.
-// النسب الجاهزة 10/15/20/25/30/35% واليدوية حتى 35% كحد أقصى.
+// النسب الجاهزة 10/15/20/25/30/35%، واليدوية حتى ما يقبله
+// عمود النسبة DECIMAL(5,2): الحد العملي 999.99% (1000% كما في
+// الويب لا تُحفظ في العمود لأنها تحتاج أربع خانات صحيحة).
 const COMMERCIAL_PRICING_PRESETS = [10, 15, 20, 25, 30, 35];
-const COMMERCIAL_PRICING_MAX_PERCENT = 35;
+const COMMERCIAL_PRICING_MAX_PERCENT = 999.99;
 
 function roundToNearest100(amount) {
   return Math.round(Math.max(0, numberValue(amount)) / 100) * 100;
@@ -53,20 +55,23 @@ function roundToNearest100(amount) {
 
 function normalizeCommercialPercent(value) {
   const percent = Number(value);
-  if (!Number.isFinite(percent) || percent <= 0
-    || percent > COMMERCIAL_PRICING_MAX_PERCENT) {
+  const rounded = Number.isFinite(percent)
+    ? Math.round(percent * 100) / 100 : NaN;
+  if (!Number.isFinite(rounded) || rounded <= 0
+    || rounded > COMMERCIAL_PRICING_MAX_PERCENT) {
     throw Object.assign(
-      new Error(`نسبة التسعير التجاري يجب أن تكون أكبر من صفر وحتى ${COMMERCIAL_PRICING_MAX_PERCENT}%`),
+      new Error(`نسبة التسعير التجاري يجب أن تكون أكبر من صفر وحتى ${COMMERCIAL_PRICING_MAX_PERCENT}% (الجاهزة حتى 35%)`),
       { statusCode: 400 },
     );
   }
-  return Math.round(percent * 100) / 100;
+  return rounded;
 }
 
 // حساب نقي قابل للاختبار: بنود تحمل تكلفتها المحسومة سلفًا حسب
-// الفئة/الباقة المختارة لكل منتج. الخصم القائم يبقى كما هو ما لم
-// يتجاوز الإجمالي الجديد؛ وتقريب الإجمالي النهائي لأقرب 100 يُمتص
-// في الخصم حتى تبقى المعادلة: الإجمالي − الخصم = النهائي.
+// الفئة/الباقة المختارة لكل منتج. سعر المنتج والإجمالي والنهائي
+// مقربة لأقرب 100، والخصم المتفق عليه يبقى كما هو حرفيًا — لا
+// يُمتص فرق التقريب فيه بصمت؛ الفرقان (تقريب إجمالي البنود
+// وتقريب النهائي) يُرجعان صراحة ليُبيَّنا في الرسالة والسجل.
 function computeCommercialPricing(items, percent, discountAmount = 0) {
   const pct = normalizeCommercialPercent(percent);
   const pricedItems = (Array.isArray(items) ? items : []).map((item) => {
@@ -81,10 +86,12 @@ function computeCommercialPricing(items, percent, discountAmount = 0) {
       lineTotal: money(quantity * unitPrice),
     };
   });
-  const totalAmount = roundToNearest100(
+  const linesTotalAmount = money(
     pricedItems.reduce((sum, item) => sum + item.lineTotal, 0),
   );
-  let discount = money(Math.max(0, numberValue(discountAmount)));
+  const totalAmount = roundToNearest100(linesTotalAmount);
+  const totalRoundingDifference = money(totalAmount - linesTotalAmount);
+  const discount = money(Math.max(0, numberValue(discountAmount)));
   if (discount > totalAmount) {
     throw Object.assign(
       new Error('الخصم الحالي أكبر من إجمالي العرض بعد التسعير التجاري — قلّل الخصم أولًا ثم أعد التسعير'),
@@ -92,17 +99,28 @@ function computeCommercialPricing(items, percent, discountAmount = 0) {
     );
   }
   const grandTotal = roundToNearest100(totalAmount - discount);
-  discount = money(totalAmount - grandTotal);
-  return { percent: pct, items: pricedItems, totalAmount, discountAmount: discount, grandTotal };
+  const roundingDifference = money(grandTotal - (totalAmount - discount));
+  return {
+    percent: pct,
+    items: pricedItems,
+    linesTotalAmount,
+    totalAmount,
+    totalRoundingDifference,
+    discountAmount: discount,
+    grandTotal,
+    roundingDifference,
+  };
 }
 
-// عمود النسبة على عرض السعر نفسه فقط — لا مكان موجودًا له في
-// المخطط الحالي، فيُنشأ مرة واحدة بشكل idempotent عند أول تطبيق
-// (COL_LENGTH قبل ALTER كما في pricing.queries)، ولا يُلمس أي عرض
-// قديم: قيمته NULL حتى يُسعَّر تجاريًا صراحة.
-let commercialPricingColumnKnown = null;
+// عمود النسبة على عرض السعر نفسه فقط. الكود يقرأ المخطط فقط
+// ولا يعدّله وقت الطلب أبدًا (بند بيومى 4): تجهيز العمود خطوة
+// نشر تسبق تشغيل الباك إند، وغيابه يوقف التسعير التجاري وحده
+// برسالة عامة لا تذكر سكربتًا ولا جدولًا ولا عمودًا. لا يُلمس
+// أي عرض قديم: قيمته NULL حتى يُسعَّر تجاريًا صراحة. غياب
+// العمود لا يُخزَّن حتى يعمل التسعير فور تجهيزه دون إعادة تشغيل.
+let commercialPricingColumnKnown = false;
 async function hasCommercialPricingColumn(pool) {
-  if (commercialPricingColumnKnown != null) return commercialPricingColumnKnown;
+  if (commercialPricingColumnKnown) return true;
   try {
     const result = await pool.request().query(
       "SELECT COL_LENGTH('dbo.Quotations', 'CommercialPricingPercent') AS ColumnLength",
@@ -113,16 +131,6 @@ async function hasCommercialPricingColumn(pool) {
     return false;
   }
   return commercialPricingColumnKnown;
-}
-
-async function ensureCommercialPricingColumn(pool) {
-  if (await hasCommercialPricingColumn(pool)) return;
-  await pool.request().query(`
-    IF COL_LENGTH('dbo.Quotations', 'CommercialPricingPercent') IS NULL
-      ALTER TABLE dbo.Quotations
-        ADD CommercialPricingPercent DECIMAL(5, 2) NULL;
-  `);
-  commercialPricingColumnKnown = true;
 }
 
 // أسماء الحالات بالعربية — DTOS/QuotationDto.cs:242 (QuotationStatuses.All)
@@ -1272,7 +1280,12 @@ async function updateQuotationItemCosts(id, updates, username) {
 async function applyCommercialPricing(id, percent, auth) {
   const pct = normalizeCommercialPercent(percent);
   const pool = await connectDB();
-  await ensureCommercialPricingColumn(pool);
+  if (!(await hasCommercialPricingColumn(pool))) {
+    throw Object.assign(
+      new Error('التسعير التجاري غير متاح حاليًا. حاول لاحقًا أو تواصل مع الإدارة.'),
+      { statusCode: 503 },
+    );
+  }
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
@@ -1370,17 +1383,23 @@ async function applyCommercialPricing(id, percent, auth) {
       GrandTotal: quotation.GrandTotal,
     }, {
       CommercialPricingPercent: priced.percent,
+      LinesTotalAmount: priced.linesTotalAmount,
       TotalAmount: priced.totalAmount,
+      TotalRoundingDifference: priced.totalRoundingDifference,
       DiscountAmount: priced.discountAmount,
       GrandTotal: priced.grandTotal,
+      RoundingDifference: priced.roundingDifference,
     }, auth.username);
     await transaction.commit();
     return {
       quotationId: Number(id),
       percent: priced.percent,
+      linesTotalAmount: priced.linesTotalAmount,
       totalAmount: priced.totalAmount,
+      totalRoundingDifference: priced.totalRoundingDifference,
       discountAmount: priced.discountAmount,
       grandTotal: priced.grandTotal,
+      roundingDifference: priced.roundingDifference,
       acceptanceVoided,
       items: priced.items,
     };

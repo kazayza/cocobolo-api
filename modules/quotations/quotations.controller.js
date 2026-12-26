@@ -441,6 +441,20 @@ async function applyCommercialPricing(req, res) {
       req.auth,
     );
     let message = `تم تطبيق التسعير التجاري بنسبة ${result.percent}%`;
+    // فرق تقريب الإجمالي لأقرب 100 يُبيَّن صراحة، والخصم
+    // المتفق عليه ثابت لم يتغير (بند بيومى 4).
+    const roundingNotes = [];
+    if (result.totalRoundingDifference) {
+      roundingNotes.push(
+        `فرق تقريب إجمالي البنود ${result.totalRoundingDifference > 0 ? '+' : ''}${result.totalRoundingDifference} ج`);
+    }
+    if (result.roundingDifference) {
+      roundingNotes.push(
+        `فرق تقريب الإجمالي النهائي ${result.roundingDifference > 0 ? '+' : ''}${result.roundingDifference} ج`);
+    }
+    if (roundingNotes.length) {
+      message += `. ${roundingNotes.join('، ')} — والخصم المتفق عليه ثابت ${result.discountAmount} ج لم يتغير.`;
+    }
     if (result.acceptanceVoided) {
       message += '. تنبيه: كان العرض «مقبولًا» فأُعيد إلى «مسودة» وأُلغي قبول العميل السابق — أعد إرساله وانتظر قبولًا جديدًا قبل التحويل لفاتورة.';
       const creator = quotation.CreatedBy;
