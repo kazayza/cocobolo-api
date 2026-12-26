@@ -428,8 +428,12 @@ async function invoiceDetails(pool, invoiceId) {
 // نفسه) أو رقم الفاتورة، والفلترة كلها في WHERE قبل TOP حتى
 // لا يبتلع حد النتائج مطابقات أقدم. كل صف منتج بسياقه: بند
 // فاتورة بيع غير ملغاة بعميله وهاتفه ورقم فاتورته، أو منتج
-// كتالوج لم يدخل فاتورة بيع بعد بسياق فارغ صريح.
-async function searchSheetProducts(pool, search, limit) {
+// كتالوج لم يدخل فاتورة بيع بعد بسياق فارغ صريح. نطاق موظف
+// المبيعات المحصور (ownSales) يُفرض هنا في WHERE نفسه: بنود
+// فواتيره هو فقط (EmpId أو CreatedBy كما في ورقة الفاتورة)،
+// وبلا منتجات كتالوج بلا عميل — فلا يرى منتجات عملاء غيره
+// حتى بالبحث بالاسم أو الهاتف أو الكود أو رقم الفاتورة.
+async function searchSheetProducts(pool, search, limit, scope = {}) {
   const q = String(search || '').trim().slice(0, 100);
   const escaped = q.replace(/[%_[]/g, (c) => `[${c}]`);
   const digits = q.replace(/\D/g, '');
@@ -440,7 +444,12 @@ async function searchSheetProducts(pool, search, limit) {
     .input('digits', sql.NVarChar(32), digits)
     .input('digitsPattern', sql.NVarChar(36), `%${digits}%`)
     .input('codeId', sql.Int, codeId)
-    .input('limit', sql.Int, limit);
+    .input('limit', sql.Int, limit)
+    .input('ownSalesOnly', sql.Bit, scope.ownSalesOnly ? 1 : 0)
+    .input('scopeEmployeeId', sql.Int,
+      scope.employeeId != null ? Number(scope.employeeId) : null)
+    .input('scopeUsername', sql.NVarChar(200),
+      String(scope.username || ''));
   const result = await request.query(`
     SELECT TOP (@limit) productId, productName, productPeriod,
            detailId, quantity, invoiceId, referenceNumber,
@@ -463,6 +472,10 @@ async function searchSheetProducts(pool, search, limit) {
       INNER JOIN Parties p ON p.PartyID = t.PartyID
       WHERE t.TransactionType = 'Sale'
         AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+        AND (@ownSalesOnly = 0
+          OR (@scopeEmployeeId IS NOT NULL AND t.EmpId = @scopeEmployeeId)
+          OR (@scopeUsername <> ''
+            AND LOWER(t.CreatedBy) = LOWER(@scopeUsername)))
         AND (@q = ''
           OR pr.ProductName LIKE @pattern
           OR p.PartyName LIKE @pattern
@@ -479,7 +492,8 @@ async function searchSheetProducts(pool, search, limit) {
                   THEN 0 ELSE 2 END,
              NULL
       FROM Products pr
-      WHERE NOT EXISTS (
+      WHERE @ownSalesOnly = 0
+        AND NOT EXISTS (
               SELECT 1 FROM TransactionDetails d2
               INNER JOIN Transactions t2
                 ON t2.TransactionID = d2.TransactionID

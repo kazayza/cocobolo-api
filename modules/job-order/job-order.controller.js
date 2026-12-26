@@ -2657,11 +2657,7 @@ async function getSheet(req, res) {
     const pool = await q.connectDB();
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
-    const ownSales = (auth?.employeeId != null && invoice.empId != null
-      && Number(auth.employeeId) === Number(invoice.empId))
-      || (invoice.createdBy && auth?.username
-        && String(invoice.createdBy).toLowerCase()
-          === String(auth.username).toLowerCase());
+    const ownSales = logic.isOwnSalesInvoice(auth, invoice);
     if (!policy.jobOrder.canViewSheetByRole(auth)
       && !(policy.roles.sales(auth) && ownSales)) {
       return fail(res, 403, 'ورقة الجوب أوردر لمدير الحسابات والأدمن وأصحاب صلاحيتها وطاقم الإنتاج والمصنع ومهندسي التصميم والتنفيذ وموظف مبيعات العميل فقط.');
@@ -2730,21 +2726,31 @@ async function getSheet(req, res) {
 }
 
 
-// بحث منتجات الورقة لمدير الحسابات والأدمن فقط (بند بيومى 3):
-// بالعميل أو الهاتف أو اسم المنتج أو كوده (رقمه نفسه) أو رقم
-// الفاتورة، والفلترة خادميًا قبل حد النتائج. كل نتيجة بكودها
-// وعميلها وهاتفها وفاتورتها إن وُجدت، وبلا أسعار ولا تكاليف.
+// بحث منتجات الورقة ببوابة الورقة نفسها (بند بيومى 3): أصحاب
+// صلاحيتها وطاقم الإنتاج والمصنع ومهندسا التصميم والتنفيذ
+// ومدير الحسابات والأدمن بلا حصر، وموظف المبيعات محصورًا في
+// عملائه فقط داخل الاستعلام نفسه. بالعميل أو الهاتف أو اسم
+// المنتج أو كوده (رقمه نفسه) أو رقم الفاتورة، والفلترة خادميًا
+// قبل حد النتائج. كل نتيجة بكودها وعميلها وهاتفها وفاتورتها
+// إن وُجدت، وبلا أسعار ولا تكاليف.
+const SHEET_SELECTION_DENIED = 'اختيار منتجات ورقة الجوب أوردر وطباعتها لأصحاب صلاحية الورقة وطاقم الإنتاج والمصنع ومهندسي التصميم والتنفيذ ومدير الحسابات والأدمن، ولموظف المبيعات لعملائه فقط.';
+
 async function searchSheetProducts(req, res) {
   try {
-    if (!policy.jobOrder.canSelectSheetProducts(req.auth)) {
-      return fail(res, 403, 'اختيار منتجات ورقة الجوب أوردر وطباعتها لمدير الحسابات والأدمن فقط.');
+    const scope = logic.sheetSelectionScope(req.auth);
+    if (!scope) {
+      return fail(res, 403, SHEET_SELECTION_DENIED);
     }
     const limitRaw = Number.parseInt(req.query.limit, 10);
     const limit = Number.isInteger(limitRaw)
       ? Math.min(100, Math.max(1, limitRaw)) : 50;
     const pool = await q.connectDB();
     const rows = await q.searchSheetProducts(
-      pool, String(req.query.search || ''), limit);
+      pool, String(req.query.search || ''), limit, {
+        ownSalesOnly: scope === 'ownSales',
+        employeeId: req.auth?.employeeId ?? null,
+        username: req.auth?.username || '',
+      });
     return ok(res, '', {
       limit,
       rows: rows.map((row) => ({
@@ -2777,8 +2783,8 @@ async function searchSheetProducts(req, res) {
 // سياق العميل والهاتف والفاتورة على كل منتج.
 async function getSheetSelection(req, res) {
   try {
-    if (!policy.jobOrder.canSelectSheetProducts(req.auth)) {
-      return fail(res, 403, 'اختيار منتجات ورقة الجوب أوردر وطباعتها لمدير الحسابات والأدمن فقط.');
+    if (!logic.sheetSelectionScope(req.auth)) {
+      return fail(res, 403, SHEET_SELECTION_DENIED);
     }
     const parsed = logic.parseSheetSelections(req.body?.selections);
     if (parsed.error) return fail(res, 400, parsed.error);
@@ -2786,6 +2792,12 @@ async function getSheetSelection(req, res) {
     const lines = await q.sheetSelectionLines(pool, parsed.selections);
     if (lines.some((line) => !line)) {
       return fail(res, 404, 'أحد المنتجات المختارة لم يعد موجودًا أو تغيّرت فاتورته. حدّث البحث واختر من جديد.');
+    }
+    // فرض النطاق على الاختيار نفسه لا البحث فقط: موظف المبيعات
+    // لا يبني ورقة بمنتج عميل غيره ولا بمنتج كتالوج بلا عميل،
+    // ولو أرسل الاختيار مباشرة دون المرور بالبحث.
+    if (lines.some((line) => !logic.canSelectSheetLine(req.auth, line))) {
+      return fail(res, 403, 'موظف المبيعات يختار منتجات عملائه فقط لورقة الجوب أوردر.');
     }
     const productLines = lines.map((line) => ({
       ...line,

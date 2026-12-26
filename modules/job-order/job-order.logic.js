@@ -979,6 +979,35 @@ function sheetSearchCode(search) {
 
 const MAX_SHEET_SELECTIONS = 50;
 
+// نطاق اختيار منتجات الورقة (بند بيومى 3): أصحاب بوابة الورقة
+// (صلاحيتها وطاقم الإنتاج والمصنع والمهندسان ومدير الحسابات
+// والأدمن) يبحثون ويختارون ويطبعون بلا حصر؛ وموظف المبيعات
+// وحده — إن لم يكن من أصحاب البوابة — محصور في عملائه: بنود
+// فواتيره هو فقط، فلا يرى منتجات عملاء غيره حتى بالبحث، ولا
+// منتجات الكتالوج بلا عميل. «فاتورته» بنفس تعريف ورقة الفاتورة:
+// EmpId هو موظفها أو CreatedBy هو اسم مستخدمه.
+function sheetSelectionScope(auth) {
+  if (policy.jobOrder.canViewSheetByRole(auth)) return 'all';
+  if (policy.roles.sales(auth)) return 'ownSales';
+  return null;
+}
+
+function isOwnSalesInvoice(auth, invoice = {}) {
+  return (auth?.employeeId != null && invoice.empId != null
+    && Number(auth.employeeId) === Number(invoice.empId))
+    || (Boolean(invoice.createdBy) && Boolean(auth?.username)
+      && String(invoice.createdBy).toLowerCase()
+        === String(auth.username).toLowerCase());
+}
+
+function canSelectSheetLine(auth, line = {}) {
+  const scope = sheetSelectionScope(auth);
+  if (scope === 'all') return true;
+  if (scope !== 'ownSales') return false;
+  return line.invoiceId != null && isOwnSalesInvoice(auth, line);
+}
+
+
 // تحليل اختيارات الورقة من جسم الطلب: كل اختيار منتج، ومعه
 // بند فاتورة اختياري (detailId) إن جاء من فاتورة؛ بلا بند يعني
 // منتجًا من الكتالوج مباشرة. التكرار الحرفي يُدمج، ونفس
@@ -1094,6 +1123,9 @@ module.exports = {
   parseInquiry,
   composeAddress,
   sheetSearchCode,
+  sheetSelectionScope,
+  isOwnSalesInvoice,
+  canSelectSheetLine,
   parseSheetSelections,
   sheetSelectionHeader,
   MAX_SHEET_SELECTIONS,

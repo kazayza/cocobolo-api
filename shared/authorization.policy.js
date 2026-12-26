@@ -325,20 +325,25 @@ const jobOrder = {
     || hasClaim(a, 'frm_JobOrders:View'),
   // ورقة الجوب أوردر بالأدوار (JobOrderSheetAccess) — وموظف
   // مبيعات العميل نفسه فحص صفي في المتحكم. مدير الحسابات أُضيف
-  // بقرار المالك (بند بيومى 3): يعرض الورقة ويطبعها كالأدمن.
+  // بقرار المالك (بند بيومى 3): يعرض الورقة ويطبعها كالأدمن،
+  // وطاقم المصنع (factory) ضمن طاقم المصنع والإنتاج.
   canViewSheetByRole: (a) => roles.admin(a)
     || roles.accountManager(a)
     || roles.productionManager(a)
     || roles.factoryManager(a)
+    || roles.factory(a)
     || roles.productionOfficer(a)
     || roles.designEngineer(a)
     || roles.executionEngineer(a)
     || hasClaim(a, 'frm_JobOrderSheet:View'),
   // اختيار منتجات لورقة الجوب أوردر بلا ربط إلزامي بفاتورة
-  // وطباعتها (بند بيومى 3): مدير الحسابات والأدمن فقط، والفرض
-  // على الخادم قبل أي استعلام بحث أو بناء ورقة.
-  canSelectSheetProducts: (a) => roles.admin(a)
-    || roles.accountManager(a),
+  // وطباعتها (بند بيومى 3): نفس بوابة الورقة تمامًا — أصحاب
+  // صلاحيتها وطاقم الإنتاج والمصنع ومهندسا التصميم والتنفيذ
+  // ومدير الحسابات والأدمن — مضافًا إليها موظف المبيعات محصورًا
+  // في عملائه فقط (النطاق الصفي في job-order.logic والاستعلام،
+  // والفرض على الخادم قبل أي بحث أو بناء ورقة).
+  canSelectSheetProducts: (a) => jobOrder.canViewSheetByRole(a)
+    || roles.sales(a),
   // تعيين/تغيير مهندس التنفيذ بالأدوار (بند بيومى 2): الأدمن
   // ومدير المصنع دائمًا، قبل اعتماد العميل وبعده. مهندس التصميم
   // المسند ومهندس التنفيذ الحالي فحصان صفيان بحالة الاعتماد في

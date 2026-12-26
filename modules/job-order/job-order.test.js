@@ -27,20 +27,49 @@ test('ورقة الجوب أوردر بالأدوار أو الادعاء، لا
   assert.equal(policy.jobOrder.canViewSheetByRole(
     auth('Sales', 1, ['frm_JobOrderSheet:View'])), true);
   assert.equal(policy.jobOrder.canViewSheetByRole(auth('ProductionOfficer')), true);
-  assert.equal(policy.jobOrder.canViewSheetByRole(auth('factory')), false);
+  // طاقم المصنع ضمن بوابة الورقة (بند بيومى 3)
+  assert.equal(policy.jobOrder.canViewSheetByRole(auth('factory')), true);
 });
 
-test('مدير الحسابات يعرض ورقة الجوب أوردر ويطبعها، واختيار المنتجات له وللأدمن فقط', () => {
-  assert.equal(policy.jobOrder.canViewSheetByRole(auth('AccountManager')), true);
-  assert.equal(policy.jobOrder.canViewSheetByRole(auth('Admin')), true);
-  assert.equal(policy.jobOrder.canSelectSheetProducts(auth('AccountManager')), true);
-  assert.equal(policy.jobOrder.canSelectSheetProducts(auth('Admin')), true);
-  for (const role of ['Sales', 'SalesManager', 'Account', 'factory',
-    'ProductionManager', 'FactoryManager', 'GeneralManager']) {
-    assert.equal(policy.jobOrder.canSelectSheetProducts(auth(role)), false, role);
+test('اختيار منتجات الورقة ببوابة الورقة نفسها مضافًا البائع المحصور', () => {
+  for (const role of ['Admin', 'AccountManager', 'ProductionManager',
+    'FactoryManager', 'factory', 'ProductionOfficer',
+    'DesignEngineer', 'ExecutionEngineer', 'Sales']) {
+    assert.equal(policy.jobOrder.canSelectSheetProducts(auth(role)), true, role);
   }
   assert.equal(policy.jobOrder.canSelectSheetProducts(
-    auth('Sales', 1, ['frm_JobOrderSheet:View'])), false);
+    auth('Account', 1, ['frm_JobOrderSheet:View'])), true);
+  for (const role of ['SalesManager', 'Account', 'GeneralManager',
+    'CustomerService', 'HrManager', 'B2B']) {
+    assert.equal(policy.jobOrder.canSelectSheetProducts(auth(role)), false, role);
+    assert.equal(logic.sheetSelectionScope(auth(role)), null, role);
+  }
+});
+
+test('نطاق اختيار الورقة: الكل لأصحاب البوابة، والبائع لعملائه فقط', () => {
+  for (const role of ['Admin', 'AccountManager', 'factory',
+    'ProductionManager', 'DesignEngineer', 'ExecutionEngineer']) {
+    assert.equal(logic.sheetSelectionScope(auth(role)), 'all', role);
+  }
+  assert.equal(logic.sheetSelectionScope(
+    auth('Sales', 7, ['frm_JobOrderSheet:View'])), 'all');
+  const sales = { ...auth('Sales', 7), username: 'ahmed.sales' };
+  assert.equal(logic.sheetSelectionScope(sales), 'ownSales');
+  // بند فاتورته بموظفها أو بمنشئها
+  assert.equal(logic.canSelectSheetLine(sales,
+    { invoiceId: 1, empId: 7, createdBy: 'other' }), true);
+  assert.equal(logic.canSelectSheetLine(sales,
+    { invoiceId: 1, empId: 9, createdBy: 'Ahmed.Sales' }), true);
+  // منتج عميل غيره ومنتج الكتالوج بلا عميل ممنوعان
+  assert.equal(logic.canSelectSheetLine(sales,
+    { invoiceId: 2, empId: 9, createdBy: 'other' }), false);
+  assert.equal(logic.canSelectSheetLine(sales,
+    { invoiceId: null, empId: null, createdBy: null }), false);
+  // صاحب البوابة يختار الكتالوج وبنود أي عميل
+  assert.equal(logic.canSelectSheetLine(auth('factory'),
+    { invoiceId: null }), true);
+  assert.equal(logic.canSelectSheetLine(auth('AccountManager'),
+    { invoiceId: 2, empId: 9, createdBy: 'other' }), true);
 });
 
 test('كود المنتج في بحث الورقة هو رقمه نفسه وتُقبل صيغة P- القديمة', () => {
