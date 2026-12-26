@@ -1504,17 +1504,45 @@ async function buildSheetProducts(pool, productLines) {
   const components = await q.componentsOfProducts(pool, productIds);
   const componentIds = components.map((c) => c.componentId);
   const [productAnswers, componentAnswers, productVarImages,
-    componentVarImages, compImages, hero, approvedThreeD] = await Promise.all([
+    componentVarImages, compImages, componentCatalog, hero,
+    approvedThreeD] = await Promise.all([
     q.specAnswers(pool, 'Product', productIds),
     q.specAnswers(pool, 'Component', componentIds),
     q.specVariableImages(pool, 'Product', productIds),
     q.specVariableImages(pool, 'Component', componentIds),
     q.componentImages(pool, componentIds),
+    q.componentCatalogImages(pool, componentIds),
     q.heroImages(pool, productIds),
     // 3D المعتمدة على فاتورة كل منتج إن وُجدت؛ بلا فاتورة
     // تبقى صورة الكتالوج اقتراحًا معنونًا في الورقة.
     q.approvedThreeD(pool, productLines.map((d) => d.invoiceId)),
   ]);
+  // صور مكونات المعرض المعتمدة على فاتورة كل منتج تظهر في
+  // الورقة مع صور الكتالوج، مدموجة بلا تكرار لمسار واحد.
+  const componentCatalogById = new Map();
+  for (const images of componentCatalog.values()) {
+    for (const image of images) {
+      componentCatalogById.set(Number(image.componentImageId), image);
+    }
+  }
+  const galleryComponentImages = new Map();
+  const sheetInvoiceIds = [...new Set(productLines
+    .map((d) => d.invoiceId).filter((id) => id != null).map(Number))];
+  for (const sheetInvoiceId of sheetInvoiceIds) {
+    const rows = await q.galleryRows(pool, sheetInvoiceId);
+    for (const row of rows) {
+      if (row.componentId == null) continue;
+      const url = row.hasContent
+        ? `/api/job-order/gallery/images/${row.galleryImageId}/content`
+        : componentCatalogById.get(Number(row.componentImageId))?.path;
+      if (!url) continue;
+      const key = `${sheetInvoiceId}:${Number(row.componentId)}:`
+        + String(row.kind || '').toLowerCase();
+      const list = galleryComponentImages.get(key) || [];
+      if (!list.includes(url)) list.push(url);
+      galleryComponentImages.set(key, list);
+    }
+  }
   const linkedIds = [...new Set(components
     .map((c) => c.linkedProductId).filter((id) => id != null).map(Number))];
   const linkedNames = new Map();
@@ -1632,9 +1660,17 @@ async function buildSheetProducts(pool, productLines) {
         const answers = componentAnswers.get(Number(component.componentId)) || [];
         const facts = logic.pieceFacts(questions, answers);
         const images = compImages.get(Number(component.componentId)) || [];
-        const byKind = (kind) => images
-          .filter((img) => String(img.kind || '').toLowerCase() === kind)
-          .map((img) => img.path);
+        const byKind = (kind) => {
+          const paths = images
+            .filter((img) => String(img.kind || '').toLowerCase() === kind)
+            .map((img) => img.path);
+          const approved = detail.invoiceId
+            ? galleryComponentImages.get(
+              `${Number(detail.invoiceId)}:${Number(component.componentId)}:${kind}`,
+            ) || []
+            : [];
+          return [...new Set([...approved, ...paths])];
+        };
         return {
           componentId: component.componentId,
           name: component.componentName,
