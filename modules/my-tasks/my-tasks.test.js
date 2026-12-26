@@ -153,3 +153,20 @@ test('sourceTabMatch: دوري لي، وفريقي وفرعي بالنطاق ف�
   assert.equal(sourceTabMatch(branch, 'branch', ctx), true);
   assert.equal(sourceTabMatch(branch, 'all', ctx), false);
 });
+
+test('sourceTabMatch: mineOnly لصاحبه في الكل/النظام فقط لا فريق ولا فرع', () => {
+  const ctx = {
+    employeeId: 2, canTeam: true, teamIds: [2],
+    branchScope: { canBranch: true, filterBranchId: null, allowedBranchIds: [3] },
+  };
+  const own = {
+    mineOnly: true, roleMine: true,
+    assignees: [{ id: 2 }], assigneeBranchIds: [3],
+  };
+  assert.equal(sourceTabMatch(own, 'all', ctx), true);
+  assert.equal(sourceTabMatch(own, 'system', ctx), true);
+  assert.equal(sourceTabMatch(own, 'team', ctx), false);
+  assert.equal(sourceTabMatch(own, 'branch', ctx), false);
+  const other = { ...own, roleMine: false, assignees: [{ id: 9 }] };
+  assert.equal(sourceTabMatch(other, 'all', ctx), false);
+});

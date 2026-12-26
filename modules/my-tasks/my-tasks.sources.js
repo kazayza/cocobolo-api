@@ -2,7 +2,9 @@
 // القائمة وبواباته الحالية، بلا جداول/أعمدة مخترعة. مصدر جدوله أو
 // عموده الاختياري غائب يُتخطى ويُذكر في unavailable بدل إسقاط الشاشة.
 // البنود مفتوحة فقط، وكل بند يحمل مسؤوليه (قد يتعددون من المصدر)
-// وعلامة roleMine إن كانت مهمة دور لحامل الدور أو اعتمادًا للأدمن.
+// وعلامة roleMine ضيقة كالويب: مهمة دور لحامل الدور حين تكون
+// بانتظار دوره أو بلا مسؤول، واعتمادات الأدوار للأدمن فقط؛ الأدمن
+// لا يرى كل بنود المصادر، بل المسند إليه ومهام دوره واعتماداته.
 // الترشيح النهائي (أنا/فريقي/فرعي/بحث) في my-tasks.queries.js.
 const policy = require('../../shared/authorization.policy');
 const { materialVisibility } = require('./my-tasks.scope');
@@ -62,6 +64,9 @@ function item(base) {
     linkedEntityTitle: base.linkedEntityTitle ?? null,
     clientName: base.clientName ?? null,
     roleMine: Boolean(base.roleMine),
+    // بند لا يظهر إلا لصاحبه في الكل/النظام (طلب شراء خامات لغير
+    // أدوار الظهور): لا فريق ولا فرع حتى لمدير فرع/مباشر.
+    mineOnly: Boolean(base.mineOnly),
     relation: base.relation ?? null,
   };
 }
@@ -120,9 +125,10 @@ async function loadSourceItems(pool, sql, auth, ctx) {
     return rows.map((r) => {
       const phase = r.phase || 'Reviewing';
       const designId = r.designId ?? null; const execId = r.execId ?? null;
-      let roleMine = admin;
+      let roleMine = false;
       if (phase === 'WaitingManagers') {
-        roleMine = roleMine || (R.factoryManager(auth) && !r.factoryClose)
+        // اعتماد دور: المديران المعنيان، والأدمن لاعتمادات الأدوار.
+        roleMine = admin || (R.factoryManager(auth) && !r.factoryClose)
           || (R.productionManager(auth) && !r.productionClose);
       } else if (phase === 'FollowUp') {
         roleMine = roleMine || R.sales(auth) || R.salesManager(auth)
@@ -157,6 +163,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       // مسؤول مرحلة بلا دور عرض: تُصفى لاحقًا بمسؤوليته، فلا بوابة هنا.
     }
     const hasImages = await tableReady(pool, sql, 'ProductionStageImages');
+    const hasEng = await tableReady(pool, sql, 'JobOrderEngineers');
     const rows = await q(`
       SELECT TOP 2000 s.StageId AS id, s.StageName AS stageName,
         s.StageKind AS stageKind, s.Status AS status,
@@ -170,6 +177,8 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         party.PartyName AS clientName,
         wu.employeeID AS workerEmpId, qu.employeeID AS qualityEmpId,
         ${empCols('we', 'worker')}, ${empCols('qe', 'quality')}
+        ${hasEng ? `, je.ExecutionEmployeeId AS execEmpId,
+          ${empCols('ee', 'exec')}` : ', NULL AS execEmpId'}
         ${hasImages ? `, (SELECT COUNT(*) FROM ProductionStageImages i
           WHERE i.StageId = s.StageId) AS imageCount` : ', 0 AS imageCount'}
       FROM ProductionStages s
@@ -181,6 +190,8 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       LEFT JOIN Users wu ON wu.UserID = s.WorkerUserId
       LEFT JOIN Users qu ON qu.UserID = s.QualityUserId
       ${EMP('we', 'wu.employeeID')} ${EMP('qe', 'qu.employeeID')}
+      ${hasEng ? `LEFT JOIN dbo.JobOrderEngineers je ON je.PartyId = t.PartyID
+        ${EMP('ee', 'je.ExecutionEmployeeId')}` : ''}
       WHERE s.Status <> 'Done'
          OR s.QualityStatus IS NULL OR s.QualityStatus <> 'Approved'
          OR s.ProductionApprovedAt IS NULL OR s.FactoryApprovedAt IS NULL
@@ -196,11 +207,17 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       if (done && !r.prodAt) approvals.push('مدير الإنتاج');
       if (done && !r.factAt) approvals.push('مدير المصنع');
       if (done && !maint && !r.execAt) approvals.push('مهندس التنفيذ');
-      const roleMine = admin
-        || (done && r.qualityStatus !== 'Approved'
-          && (R.productionOfficer(auth) || R.factoryManager(auth)))
+      // اعتماد الجودة للمعيّن للجودة فقط، ومسؤول الإنتاج بديل
+      // للجودة فقط عند غياب المعيّن؛ لا أي مسؤول إنتاج/مدير مصنع.
+      const qualityPending = done && r.qualityStatus !== 'Approved';
+      const execPending = done && !maint && !r.execAt;
+      const roleMine = (admin && approvals.length > 0)
+        || (qualityPending && (r.qualityEmpId
+          ? r.qualityEmpId === me : R.productionOfficer(auth)))
         || (done && !r.prodAt && R.productionManager(auth))
-        || (done && !r.factAt && R.factoryManager(auth));
+        || (done && !r.factAt && R.factoryManager(auth))
+        || (execPending && (r.execEmpId
+          ? r.execEmpId === me : R.executionEngineer(auth)));
       out.push(item({
         id: r.id, sourceType: 'productionStage',
         title: `مرحلة ${r.stageName || ''} — ${r.clientName || r.planId}`,
@@ -210,6 +227,9 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         assignees: [
           { ...empPair(r, 'worker'), name: r.workerName || r.workerName },
           { ...empPair(r, 'quality'), name: r.qualityName || r.qualityName },
+          // مهندس التنفيذ المسند مسؤول عن اعتماد التنفيذ بعد انتهاء
+          // المرحلة، فيظهر في مسؤولي البند في هذه الحالة فقط.
+          ...(execPending ? [empPair(r, 'exec')] : []),
         ],
         documentBranchId: r.docBranchId, documentBranchName: r.docBranchName,
         refType: 'productionStage', refId: r.id,
@@ -229,7 +249,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
           route: 'factory/stage-follow',
           linkedEntityType: 'ProductionStage', linkedEntityId: r.id,
           linkedEntityTitle: r.stageName, clientName: r.clientName,
-          roleMine: admin || r.workerEmpId === me,
+          roleMine: false,
         }));
       }
     }
@@ -264,7 +284,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       route: `sales/invoices/${r.invoiceId}/execution`,
       linkedEntityType: 'JobOrder', linkedEntityId: r.id,
       clientName: r.clientName,
-      roleMine: admin || policy.jobOrder.canDeliverSampleByRole(auth),
+      roleMine: !r.respId && policy.jobOrder.canDeliverSampleByRole(auth),
     }));
   });
 
@@ -282,7 +302,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         p.PartyName AS clientName, ${empCols('ae', 'att')}
       FROM ProductionPlanAttendees a
       INNER JOIN ProductionPlanMeetings m ON m.MeetingId = a.MeetingId
-      LEFT JOIN Users u ON u.UserId = a.UserId
+      LEFT JOIN Users u ON u.UserID = a.UserId
       LEFT JOIN ExecutionOrders o ON o.ExecutionOrderId = m.ExecutionOrderId
       LEFT JOIN Transactions t ON t.TransactionID = o.TransactionId
       LEFT JOIN Parties p ON p.PartyID = t.PartyID
@@ -300,7 +320,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       refType: 'jobOrder', refId: r.orderId,
       route: 'factory/production-plans',
       linkedEntityType: 'JobOrder', linkedEntityId: r.orderId,
-      clientName: r.clientName, roleMine: admin,
+      clientName: r.clientName, roleMine: false,
     }));
   });
 
@@ -330,7 +350,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       refType: 'complaint', refId: r.id, route: 'frm_Complaints_Main',
       linkedEntityType: 'Complaint', linkedEntityId: r.id,
       linkedEntityTitle: r.title, clientName: r.clientName,
-      roleMine: admin || (r.status === 6 && policy.complaints.canEscalate(auth)),
+      roleMine: r.status === 6 && policy.complaints.canEscalate(auth),
     }));
   });
 
@@ -362,7 +382,8 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       refType: 'maintenance', refId: r.id, route: 'delivery-maintenance',
       linkedEntityType: 'Maintenance', linkedEntityId: r.id,
       clientName: r.clientName,
-      roleMine: admin || R.productionManager(auth) || R.factoryManager(auth),
+      roleMine: !r.handledId && !r.respId
+        && (R.productionManager(auth) || R.factoryManager(auth)),
     }));
   });
 
@@ -394,7 +415,8 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       refType: 'delivery', refId: r.id, route: 'sales-delivery-status',
       linkedEntityType: 'Delivery', linkedEntityId: r.id,
       linkedEntityTitle: r.refNo, clientName: r.clientName,
-      roleMine: admin || R.deliveryOfficer(auth),
+      // لمسؤول التسليم المسند، ولمندوب التسليم عند غياب المسؤول فقط.
+      roleMine: !r.deliveryEmpId && R.deliveryOfficer(auth),
     }));
   });
 
@@ -405,7 +427,8 @@ async function loadSourceItems(pool, sql, auth, ctx) {
     isStorekeeper: R.materialStorekeeper(auth),
   });
   await run('materialPurchase', async () => {
-    if (!mat.purchase) return [];
+    // لا بوابة خروج هنا: صاحب الطلب يرى طلباته حتى لو لم يكن من
+    // أدوار الظهور (استثناء ضيق)، وغيرهم محجوبون أدناه وبـ mineOnly.
     if (!(await tableReady(pool, sql, 'MaterialPurchaseRequests'))) {
       unavailable.push('materialPurchase'); return [];
     }
@@ -423,7 +446,11 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       WHERE r.Status IN ('PendingFactoryReview', 'PendingApproval',
         'Approved', 'PartiallyApproved')
       ORDER BY r.RequestId DESC`);
-    return rows.map((r) => item({
+    const myName = String(ctx.username || '').trim().toLowerCase();
+    return rows.filter((r) => mat.purchase
+      || r.reqEmpId === me
+      || (myName && String(r.requestedBy || '').trim().toLowerCase() === myName))
+    .map((r) => item({
       id: r.id, sourceType: 'materialPurchase',
       title: `طلب شراء خامات ${r.refNo || r.id}`,
       description: r.description, status: r.status, createdAt: r.createdAt,
@@ -433,9 +460,12 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       route: `factory/material-purchase-requests/${r.id}`,
       linkedEntityType: 'MaterialPurchaseRequest', linkedEntityId: r.id,
       linkedEntityTitle: r.refNo,
-      roleMine: admin
+      roleMine: r.reqEmpId === me
+        || (myName && String(r.requestedBy || '').trim().toLowerCase() === myName)
         || (r.status === 'PendingFactoryReview' && R.factory(auth))
-        || (r.status === 'PendingApproval' && R.accountManager(auth)),
+        || (r.status === 'PendingApproval'
+          && (R.accountManager(auth) || admin)),
+      mineOnly: !mat.purchase,
     }));
   });
   await run('materialIssue', async () => {
@@ -450,7 +480,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         mr.OwnerUserId AS ownerUserId, mr.OwnerName AS ownerName,
         ou.employeeID AS ownerEmpId, ${empCols('oe', 'owner')}
       FROM ProductionPlanMaterialRequests mr
-      LEFT JOIN Users ou ON ou.UserId = mr.OwnerUserId
+      LEFT JOIN Users ou ON ou.UserID = mr.OwnerUserId
       ${EMP('oe', 'ou.employeeID')}
       ORDER BY mr.RequestId DESC`);
     return rows.map((r) => item({
@@ -462,7 +492,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       refType: 'materialIssue', refId: r.id, route: 'factory/material-issues',
       linkedEntityType: 'ProductionStage', linkedEntityId: r.stageId,
       linkedEntityTitle: r.materialName,
-      roleMine: admin || R.materialStorekeeper(auth) || R.factory(auth),
+      roleMine: R.materialStorekeeper(auth) || R.factory(auth),
     }));
   });
 
@@ -489,7 +519,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       assignees: [empPair(r, 'actor'), empPair(r, 'assigned')],
       refType: 'lead', refId: r.leadId, route: 'crm/leads',
       linkedEntityType: 'Lead', linkedEntityId: r.leadId,
-      clientName: r.clientName, roleMine: admin,
+      clientName: r.clientName, roleMine: false,
     }));
   });
   await run('opportunity', async () => {
@@ -498,26 +528,23 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       SELECT TOP 2000 o.OpportunityID AS id, o.NextFollowUpDate AS dueDate,
         o.CreatedAt AS createdAt, o.StageID AS stageId, o.PartyID AS partyId,
         p.PartyName AS clientName, ${empCols('oe', 'owner')},
-        (SELECT TOP 1 e2.BranchID FROM Quotations qt
-           LEFT JOIN Employees e2 ON e2.EmployeeID = qt.EmpId
-           WHERE qt.PartyID = o.PartyID AND qt.Status = 'Accepted'
-           ORDER BY qt.QuotationID DESC) AS docBranchId
+        o.BranchID AS docBranchId, db.BranchNameAr AS docBranchName
       FROM SalesOpportunities o
       LEFT JOIN Parties p ON p.PartyID = o.PartyID
+      LEFT JOIN Branches db ON db.BranchID = o.BranchID
       ${EMP('oe', 'o.EmployeeID')}
       WHERE o.IsActive = 1 AND o.NextFollowUpDate IS NOT NULL AND o.StageID NOT IN (3, 4, 5)
       ORDER BY o.NextFollowUpDate, o.OpportunityID DESC`);
-    const branchNames = new Map(ctx.branches.map((b) => [b.id, b.name]));
     return rows.map((r) => item({
       id: r.id, sourceType: 'opportunity',
       title: `متابعة فرصة — ${r.clientName || r.id}`,
       status: 'Pending', dueDate: r.dueDate, createdAt: r.createdAt,
       assignees: [empPair(r, 'owner')],
       documentBranchId: r.docBranchId,
-      documentBranchName: branchNames.get(r.docBranchId) ?? null,
+      documentBranchName: r.docBranchName ?? null,
       refType: 'opportunity', refId: r.id, route: 'crm/opportunities',
       linkedEntityType: 'Opportunity', linkedEntityId: r.id,
-      clientName: r.clientName, roleMine: admin,
+      clientName: r.clientName, roleMine: false,
     }));
   });
   await run('closureApproval', async () => {

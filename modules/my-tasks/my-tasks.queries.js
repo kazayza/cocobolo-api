@@ -19,9 +19,8 @@ const {
 //   - فرع المستند عمود منفصل يُشتق من المستند المرتبط حيث توجد
 //     بيانات حقيقية: Transactions.BranchID للفاتورة/التسليمة/أمر
 //     التشغيل، وQuotations.BranchID نفسه لعرض السعر (لا فرع
-//     مخزنه)، وفرع معاملة أمر تنفيذ مرحلة الإنتاج. فرع الفرصة من
-//     مصدرها الأصلي لم يُتحقق منه بعد في كود الفرص فيعود null
-//     صراحة بدل اختراع قيمة حتى يُراجع المصدر.
+//     مخزنه)، وSalesOpportunities.BranchID نفسه للفرصة، وفرع
+//     معاملة أمر تنفيذ مرحلة الإنتاج.
 //   - الفريق = التسلسل الإداري تحت الموظف عبر Employees.
 //     DirectManagerID (مباشرون ومن تحتهم، بلا الموظف نفسه).
 //   - مدير الفرع = Branches.ManagerEmployeeID؛ لا دور BranchManager
@@ -44,12 +43,8 @@ const DOCUMENT_BRANCH_EXPR = `CASE
     THEN (SELECT tr.BranchID FROM Transactions tr
           WHERE tr.TransactionID = t.LinkedEntityId)
   WHEN t.LinkedEntityType = N'Opportunity' OR t.OpportunityID IS NOT NULL
-    THEN (SELECT TOP 1 e2.BranchID FROM SalesOpportunities so
-          INNER JOIN Quotations qt ON qt.PartyID = so.PartyID
-            AND qt.Status = 'Accepted'
-          LEFT JOIN Employees e2 ON e2.EmployeeID = qt.EmpId
-          WHERE so.OpportunityID = COALESCE(t.OpportunityID, t.LinkedEntityId)
-          ORDER BY qt.QuotationID DESC)
+    THEN (SELECT so.BranchID FROM SalesOpportunities so
+          WHERE so.OpportunityID = COALESCE(t.OpportunityID, t.LinkedEntityId))
   WHEN t.LinkedEntityType = N'Quotation'
     THEN (SELECT q.BranchID FROM Quotations q
           WHERE q.QuotationID = t.LinkedEntityId)

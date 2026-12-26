@@ -164,6 +164,9 @@ function materialVisibility({
 function sourceTabMatch(item, tab, ctx) {
   const ids = item.assignees.map((a) => a.id).filter(Boolean);
   const mine = item.roleMine || ids.includes(ctx.employeeId);
+  // بند لصاحبه فقط (طلب شراء خامات لغير أدوار الظهور): لا يظهر
+  // في فريقي/فرعي لمدير مباشر أو مدير فرع من المبيعات/المعرض.
+  if (item.mineOnly) return (tab === 'all' || tab === 'system') && mine;
   switch (tab) {
     case 'system': return mine;
     case 'general': return false;
