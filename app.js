@@ -358,6 +358,10 @@ app.use('/api/personal-accounts', require('./modules/personal-accounts/personal-
 // Tasks Module
 app.use('/api/tasks', require('./modules/tasks/tasks.routes'));
 
+// «مهامي» الموحدة (نظام + تكليفات عامة + فريق + فرع) — قراءة مجمعة
+// فوق CRM_Tasks القائم بعزل فرع/تسلسل إداري مفروض خادميًا.
+app.use('/api/my-tasks', require('./modules/my-tasks/my-tasks.routes'));
+
 // Commissions Module
 app.use('/api/commissions', require('./modules/commissions/commissions.routes'));
 
