@@ -55,6 +55,20 @@ router.get('/sheet/invoice/:invoiceId', controller.getSheet);
 router.get('/sheet/products/search', controller.searchSheetProducts);
 router.post('/sheet/selection', controller.getSheetSelection);
 
+// معرض صور الجوب أوردر (بند بيومى 5): عرض وإضافة صورة
+// معنونة واعتماد اقتراح كتالوج وحذف ومحتوى صورة مرفوعة،
+// والبوابات الدقيقة داخل المتحكم على الخادم.
+router.get('/gallery/invoice/:invoiceId', controller.getGallery);
+router.post('/gallery/invoice/:invoiceId/images',
+  uploadMiddleware([{ name: 'image', maxCount: 1 }]),
+  controller.addGalleryImage);
+router.post('/gallery/invoice/:invoiceId/approve-catalog',
+  controller.approveCatalogImage);
+router.delete('/gallery/invoice/:invoiceId/images/:galleryImageId',
+  controller.deleteGalleryImage);
+router.get('/gallery/images/:galleryImageId/content',
+  controller.galleryImageContent);
+
 // العينة الواحدة
 router.get('/samples/order/:orderId', controller.getSample);
 router.post('/samples/order/:orderId/deliver', controller.deliverSample);

@@ -345,6 +345,15 @@ const jobOrder = {
     || roles.productionManager(a)
     || roles.factory(a)
     || roles.factoryManager(a),
+  // معرض صور Job Order (بند بيومى 5): العرض كبوابة أمر
+  // التنفيذ نفسها، والإضافة واعتماد اقتراحات الكتالوج والحذف
+  // للمهندسين — الأدمن أو صاحب مقعد التصميم/التنفيذ لهذا
+  // العميل، ومهندس بالدور حين مقعده فارغ (الفحص الصفي للمقعد
+  // في job-order.gallery والمتحكم، والفرض على الخادم دائمًا).
+  canViewGallery: (a) => jobOrder.canViewExecution(a),
+  canEditGalleryByRole: (a) => roles.admin(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a),
 };
 
 // DeliveryPermissions.cs is the source of truth for this matrix.

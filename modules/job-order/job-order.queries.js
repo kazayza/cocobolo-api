@@ -889,6 +889,253 @@ async function sampleDueRows(pool) {
   }));
 }
 
+// ─── معرض صور Job Order (بند بيومى 5) ────────────────────────
+// التصنيف واعتماد اقتراح الكتالوج لكل Job Order لا يحمله أي
+// جدول قائم: ProductImages بلا نوع ولا حالة اعتماد، و
+// ComponentImages بأنواعها لكنها على المكوّن عمومًا لا على
+// أمر التشغيل، وExecutionOrders.SampleImagePath صورة عينة
+// واحدة. لذلك جدول واحد صغير جديد JobOrderGalleryImages
+// يُنشأ idempotent عند أول استعمال للمعرض (IF OBJECT_ID IS
+// NULL) بنفس أسلوب الجداول الاختيارية الدفاعي في المشروع،
+// وبقية البيانات (منتجات ومكونات ومقاسات وصور كتالوج وعينة)
+// من جداولها القائمة كما هي. محتوى الصورة المرفوعة في
+// ImageContent كما ProductionStageImages.ImageContent حتى
+// يراه الويب والموبايل معًا، واعتماد اقتراح الكتالوج صف
+// يشير لصورة الكتالوج دون نسخها. فهرس فريد مفلتر يفرض
+// صورة 3D معتمدة واحدة لكل منتج في أمر التشغيل.
+let galleryTablePromise = null;
+function ensureGalleryTable(pool) {
+  if (!galleryTablePromise) {
+    galleryTablePromise = (async () => {
+      await pool.request().query(`
+        IF OBJECT_ID(N'dbo.JobOrderGalleryImages', N'U') IS NULL
+        BEGIN
+          CREATE TABLE dbo.JobOrderGalleryImages (
+            GalleryImageId INT IDENTITY(1,1) NOT NULL
+              CONSTRAINT PK_JobOrderGalleryImages PRIMARY KEY,
+            TransactionId INT NOT NULL,
+            ProductId INT NOT NULL,
+            ComponentId INT NULL,
+            ImageKind NVARCHAR(30) NOT NULL,
+            ImageContent VARBINARY(MAX) NULL,
+            ContentType NVARCHAR(50) NULL,
+            CatalogImageId INT NULL,
+            ComponentImageId INT NULL,
+            Note NVARCHAR(1000) NULL,
+            Dimensions NVARCHAR(200) NULL,
+            CreatedBy NVARCHAR(100) NULL,
+            CreatedAt DATETIME NOT NULL
+              CONSTRAINT DF_JobOrderGalleryImages_CreatedAt DEFAULT GETDATE(),
+            ApprovedBy NVARCHAR(100) NULL,
+            ApprovedAt DATETIME NULL,
+            CONSTRAINT CK_JobOrderGalleryImages_Source CHECK (
+              (CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END
+               + CASE WHEN CatalogImageId IS NOT NULL THEN 1 ELSE 0 END
+               + CASE WHEN ComponentImageId IS NOT NULL THEN 1 ELSE 0 END) = 1)
+          );
+        END`);
+      await pool.request().query(`
+        IF NOT EXISTS (
+          SELECT 1 FROM sys.indexes
+          WHERE name = N'UX_JobOrderGalleryImages_ThreeD'
+            AND object_id = OBJECT_ID(N'dbo.JobOrderGalleryImages'))
+        BEGIN
+          CREATE UNIQUE INDEX UX_JobOrderGalleryImages_ThreeD
+            ON dbo.JobOrderGalleryImages (TransactionId, ProductId)
+            WHERE ImageKind = N'ThreeD' AND ComponentId IS NULL;
+        END`);
+      readyCache.set('t:JobOrderGalleryImages', true);
+      return true;
+    })().catch((err) => {
+      galleryTablePromise = null;
+      throw err;
+    });
+  }
+  return galleryTablePromise;
+}
+
+// صفوف معرض فاتورة واحدة بلا محتوى الصورة (المحتوى بمساره).
+async function galleryRows(pool, invoiceId) {
+  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) return [];
+  const result = await pool.request()
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`
+      SELECT GalleryImageId AS galleryImageId,
+             TransactionId AS invoiceId, ProductId AS productId,
+             ComponentId AS componentId, ImageKind AS kind,
+             CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END AS hasContent,
+             ContentType AS contentType,
+             CatalogImageId AS catalogImageId,
+             ComponentImageId AS componentImageId,
+             Note AS note, Dimensions AS dimensions,
+             CreatedBy AS createdBy, CreatedAt AS createdAt,
+             ApprovedBy AS approvedBy, ApprovedAt AS approvedAt
+      FROM dbo.JobOrderGalleryImages
+      WHERE TransactionId = @invoiceId
+      ORDER BY GalleryImageId`);
+  return result.recordset;
+}
+
+// صور كتالوج المنتجات كلها كاقتراحات (لا الرئيسية فقط):
+// معرف صف الصورة وملحوظتها وعلامة الرئيسية للعرض فقط.
+async function catalogImages(pool, productIds) {
+  const map = new Map();
+  const ids = [...new Set((productIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0) return map;
+  const hasPrimary = await columnReady(pool, 'ProductImages', 'IsPrimary');
+  const request = pool.request();
+  const list = inParams(request, 'ci', ids);
+  const result = await request.query(`
+    SELECT ProductID AS productId, ProductImagesID AS catalogImageId,
+           ImageNote AS note
+           ${hasPrimary ? ', IsPrimary AS isPrimary' : ''}
+    FROM ProductImages
+    WHERE ProductID IN (${list})
+    ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}ProductImagesID`);
+  for (const row of result.recordset) {
+    const key = Number(row.productId);
+    const images = map.get(key) || [];
+    images.push({
+      catalogImageId: row.catalogImageId,
+      note: row.note || null,
+      isPrimary: row.isPrimary === true || row.isPrimary === 1,
+    });
+    map.set(key, images);
+  }
+  return map;
+}
+
+// صور كتالوج المكونات بمعرفاتها وأنواعها كاقتراحات اعتماد،
+// فوق ComponentImages القائمة (componentImages للورقة بلا معرف).
+async function componentCatalogImages(pool, componentIds) {
+  const map = new Map();
+  const ids = [...new Set((componentIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0 || !(await tableReady(pool, 'ComponentImages'))) return map;
+  const request = pool.request();
+  const list = inParams(request, 'cc', ids);
+  const result = await request.query(`
+    SELECT ComponentImageId AS componentImageId,
+           ComponentId AS componentId, ImagePath AS path,
+           ImageKind AS kind
+    FROM ComponentImages
+    WHERE ComponentId IN (${list}) AND ImagePath IS NOT NULL AND ImagePath <> ''
+    ORDER BY ComponentImageId`);
+  for (const row of result.recordset) {
+    const key = Number(row.componentId);
+    const images = map.get(key) || [];
+    images.push({
+      componentImageId: row.componentImageId,
+      path: row.path,
+      kind: row.kind || 'Final',
+    });
+    map.set(key, images);
+  }
+  return map;
+}
+
+// إدراج صورة معرض (مرفوعة أو اعتماد اقتراح كتالوج). صورة 3D
+// جديدة للمنتج تستبدل المعتمدة السابقة على نفس أمر التشغيل
+// داخل معاملة واحدة (واحدة مطلوبة فقط، لا خانة رئيسية أخرى).
+async function insertGalleryImage(pool, row) {
+  await ensureGalleryTable(pool);
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin();
+  try {
+    if (row.kind === 'ThreeD' && !row.componentId) {
+      await transaction.request()
+        .input('invoiceId', sql.Int, row.invoiceId)
+        .input('productId', sql.Int, row.productId)
+        .query(`
+          DELETE FROM dbo.JobOrderGalleryImages
+          WHERE TransactionId = @invoiceId AND ProductId = @productId
+            AND ComponentId IS NULL AND ImageKind = N'ThreeD'`);
+    }
+    const result = await transaction.request()
+      .input('invoiceId', sql.Int, row.invoiceId)
+      .input('productId', sql.Int, row.productId)
+      .input('componentId', sql.Int, row.componentId ?? null)
+      .input('kind', sql.NVarChar(30), row.kind)
+      .input('content', sql.VarBinary(sql.MAX), row.content ?? null)
+      .input('contentType', sql.NVarChar(50), row.contentType ?? null)
+      .input('catalogImageId', sql.Int, row.catalogImageId ?? null)
+      .input('componentImageId', sql.Int, row.componentImageId ?? null)
+      .input('note', sql.NVarChar(1000), row.note ?? null)
+      .input('dimensions', sql.NVarChar(200), row.dimensions ?? null)
+      .input('actor', sql.NVarChar(100), row.actor ?? null)
+      .query(`
+        INSERT INTO dbo.JobOrderGalleryImages
+          (TransactionId, ProductId, ComponentId, ImageKind,
+           ImageContent, ContentType, CatalogImageId, ComponentImageId,
+           Note, Dimensions, CreatedBy, ApprovedBy, ApprovedAt)
+        OUTPUT INSERTED.GalleryImageId AS galleryImageId
+        VALUES (@invoiceId, @productId, @componentId, @kind,
+                @content, @contentType, @catalogImageId, @componentImageId,
+                @note, @dimensions, @actor, @actor, GETDATE())`);
+    await transaction.commit();
+    return result.recordset[0].galleryImageId;
+  } catch (err) {
+    try { await transaction.rollback(); } catch (_) { /* ignore */ }
+    throw err;
+  }
+}
+
+async function deleteGalleryImage(pool, invoiceId, galleryImageId) {
+  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) return false;
+  const result = await pool.request()
+    .input('invoiceId', sql.Int, invoiceId)
+    .input('galleryImageId', sql.Int, galleryImageId)
+    .query(`
+      DELETE FROM dbo.JobOrderGalleryImages
+      WHERE TransactionId = @invoiceId
+        AND GalleryImageId = @galleryImageId`);
+  return result.rowsAffected[0] > 0;
+}
+
+// محتوى صورة مرفوعة بمعرفها مع سياق فاتورتها لفحص العرض.
+async function galleryImageContent(pool, galleryImageId) {
+  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) return null;
+  const result = await pool.request()
+    .input('galleryImageId', sql.Int, galleryImageId)
+    .query(`
+      SELECT GalleryImageId AS galleryImageId,
+             TransactionId AS invoiceId,
+             ImageContent AS content, ContentType AS contentType
+      FROM dbo.JobOrderGalleryImages
+      WHERE GalleryImageId = @galleryImageId`);
+  return result.recordset[0] || null;
+}
+
+// صورة 3D المعتمدة لكل (فاتورة، منتج) من مجموعة فواتير:
+// معرف صف المعرض ومصدره (محتوى مرفوع أو صورة كتالوج معتمدة).
+async function approvedThreeD(pool, invoiceIds) {
+  const map = new Map();
+  const ids = [...new Set((invoiceIds || []).map(Number).filter((id) => id > 0))];
+  if (ids.length === 0 || !(await tableReady(pool, 'JobOrderGalleryImages'))) {
+    return map;
+  }
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const request = pool.request();
+    const list = inParams(request, 'g', chunk);
+    const result = await request.query(`
+      SELECT GalleryImageId AS galleryImageId,
+             TransactionId AS invoiceId, ProductId AS productId,
+             CatalogImageId AS catalogImageId,
+             CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END AS hasContent
+      FROM dbo.JobOrderGalleryImages
+      WHERE TransactionId IN (${list})
+        AND ComponentId IS NULL AND ImageKind = N'ThreeD'`);
+    for (const row of result.recordset) {
+      map.set(`${Number(row.invoiceId)}:${Number(row.productId)}`, {
+        galleryImageId: row.galleryImageId,
+        catalogImageId: row.catalogImageId ?? null,
+        hasContent: row.hasContent === 1 || row.hasContent === true,
+      });
+    }
+  }
+  return map;
+}
+
 module.exports = {
   connectDB,
   sql,
@@ -928,4 +1175,12 @@ module.exports = {
   sampleSnapshot,
   sampleBatch,
   sampleDueRows,
+  ensureGalleryTable,
+  galleryRows,
+  catalogImages,
+  componentCatalogImages,
+  insertGalleryImage,
+  deleteGalleryImage,
+  galleryImageContent,
+  approvedThreeD,
 };

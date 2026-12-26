@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const policy = require('../../shared/authorization.policy');
 const deliveryDates = require('../../shared/delivery-dates');
 const logic = require('./job-order.logic');
+const gallery = require('./job-order.gallery');
 const q = require('./job-order.queries');
 const { createNotification } = require('../notifications/notifications.queries');
 const penalties = require('../employee-penalties/employee-penalties.queries');
@@ -389,6 +390,11 @@ async function getExecutionOrder(req, res) {
     const delivered = await q.deliveredQtyByDetail(pool, invoiceId);
     const frozenLines = order ? await q.executionLines(pool, order.executionOrderId) : [];
     const hero = await q.heroImages(pool, details.map((d) => d.productId));
+    // معرض الصور: 3D المعتمدة لكل منتج وعدّ الناقص الثابت،
+    // وصورة الكتالوج (hero) اقتراح فقط حتى اعتماد المهندس.
+    const approvedThreeD = await q.approvedThreeD(pool, [invoiceId]);
+    const gallerySummary = await gallerySummaryOfInvoice(
+      pool, invoiceId, details);
     const longestPeriod = details.reduce((max, d) => Math.max(
       max, Number(d.alternativePeriod ?? d.productPeriod) || 0), 0);
     const canApprove = policy.jobOrder.canApproveExecution(auth);
@@ -415,6 +421,8 @@ async function getExecutionOrder(req, res) {
         specSnapshot: frozen?.specSnapshot || null,
         componentSnapshot: frozen?.componentSnapshot || null,
         heroImageId: hero.get(Number(detail.productId)) ?? null,
+        approvedThreeD: approvedThreeD.get(
+          `${invoiceId}:${Number(detail.productId)}`) || null,
         deliveryDate: shownDate(auth, effective, invoice.transactionDate),
         deliveryDateIsCustom: Boolean(detail.deliveryDateIsCustom),
         frozenText: lineFinished ? 'مثبتة بالتسليم'
@@ -468,6 +476,12 @@ async function getExecutionOrder(req, res) {
       finishedOn: finished ? mark.finishedOn : null,
       changePending,
       sample,
+      gallerySummary: {
+        missingCount: gallerySummary.missingCount,
+        requiredCount: gallerySummary.requiredCount,
+        complete: gallerySummary.missingCount === 0,
+        missingText: gallery.missingDescription(gallerySummary),
+      },
       lines,
       engineerOptions,
       clientApproved,
@@ -1490,13 +1504,16 @@ async function buildSheetProducts(pool, productLines) {
   const components = await q.componentsOfProducts(pool, productIds);
   const componentIds = components.map((c) => c.componentId);
   const [productAnswers, componentAnswers, productVarImages,
-    componentVarImages, compImages, hero] = await Promise.all([
+    componentVarImages, compImages, hero, approvedThreeD] = await Promise.all([
     q.specAnswers(pool, 'Product', productIds),
     q.specAnswers(pool, 'Component', componentIds),
     q.specVariableImages(pool, 'Product', productIds),
     q.specVariableImages(pool, 'Component', componentIds),
     q.componentImages(pool, componentIds),
     q.heroImages(pool, productIds),
+    // 3D المعتمدة على فاتورة كل منتج إن وُجدت؛ بلا فاتورة
+    // تبقى صورة الكتالوج اقتراحًا معنونًا في الورقة.
+    q.approvedThreeD(pool, productLines.map((d) => d.invoiceId)),
   ]);
   const linkedIds = [...new Set(components
     .map((c) => c.linkedProductId).filter((id) => id != null).map(Number))];
@@ -1654,6 +1671,9 @@ async function buildSheetProducts(pool, productLines) {
       quantityText: logic.formatQty(detail.quantity),
       periodDays: detail.productPeriod ?? null,
       heroImageId: hero.get(productId) ?? null,
+      approvedThreeD: detail.invoiceId
+        ? approvedThreeD.get(`${Number(detail.invoiceId)}:${productId}`) || null
+        : null,
       size: productFacts.size,
       variables: productFacts.variables,
       exclusions: productFacts.exclusions,
@@ -2144,6 +2164,500 @@ async function runSampleClock(now = new Date()) {
   return acted;
 }
 
+// ─── معرض صور Job Order (بند بيومى 5) ────────────────────────
+// صور معنونة (عينة/رسم 2D/صورة 3D/تصميم تصنيع/صورة نهائية)
+// بمقاساتها وملاحظاتها لكل منتج ومكوّن في أمر التشغيل.
+// النموذج الثابت في job-order.gallery: 3D واحدة مطلوبة لكل
+// منتج والمعرض الإضافي اختياري، و2D وتصميم تصنيع مطلوبان
+// لكل مكوّن والنهائية اختيارية، بلا خانة مرجع إضافي ولا
+// صورة رئيسية مطلوبة منفصلة. صور الكتالوج اقتراحات فقط حتى
+// يعتمدها المهندس على هذا الـ Job Order؛ الاعتماد والإضافة
+// والحذف للمهندسين (مقعدا التصميم والتنفيذ أو الدور عند فراغ
+// المقعد، والأدمن) ويُفرض على الخادم قبل أي كتابة. العرض
+// ببوابة أمر التنفيذ نفسها. لا أسعار ولا تكاليف.
+async function galleryPermissions(pool, auth, invoice) {
+  const people = await q.peopleNames(
+    pool, invoice.partyId, invoice.createdBy, invoice.empId);
+  const canView = policy.jobOrder.canViewGallery(auth)
+    || await q.isEngineerAccount(pool, auth);
+  const canEdit = gallery.canEditGallery({
+    isAdmin: policy.roles.admin(auth),
+    employeeId: auth?.employeeId,
+    seats: people.seats,
+    isDesignRole: policy.roles.designEngineer(auth),
+    isExecutionRole: policy.roles.executionEngineer(auth),
+  });
+  return { people, canView, canEdit };
+}
+
+function galleryImageShape(row, componentCatalogById) {
+  const componentImage = row.componentImageId != null
+    ? componentCatalogById.get(Number(row.componentImageId)) : null;
+  return {
+    galleryImageId: row.galleryImageId,
+    productId: row.productId,
+    componentId: row.componentId ?? null,
+    kind: row.kind,
+    kindLabel: gallery.kindLabel(row.kind),
+    required: gallery.isRequiredKind(row),
+    source: row.hasContent ? 'upload'
+      : row.catalogImageId != null ? 'catalog' : 'componentCatalog',
+    url: row.hasContent
+      ? `/api/job-order/gallery/images/${row.galleryImageId}/content`
+      : row.catalogImageId != null
+        ? `/api/product-image-by-id/${row.catalogImageId}`
+        : componentImage?.path || null,
+    catalogImageId: row.catalogImageId ?? null,
+    componentImageId: row.componentImageId ?? null,
+    note: row.note || null,
+    dimensions: row.dimensions || null,
+    createdBy: row.createdBy || null,
+    createdAt: logic.isoDateTime(row.createdAt),
+    approvedBy: row.approvedBy || null,
+    approvedAt: logic.isoDateTime(row.approvedAt),
+  };
+}
+
+async function buildGallery(pool, auth, invoice) {
+  const { people, canView, canEdit } = await galleryPermissions(
+    pool, auth, invoice);
+  const details = await q.invoiceDetails(pool, invoice.invoiceId);
+  const productLines = [];
+  const seen = new Set();
+  for (const detail of details) {
+    const key = Number(detail.productId);
+    if (seen.has(key)) {
+      const existing = productLines.find((d) => Number(d.productId) === key);
+      existing.quantity = Number(existing.quantity) + Number(detail.quantity);
+      continue;
+    }
+    seen.add(key);
+    productLines.push({ ...detail });
+  }
+  const productIds = productLines.map((d) => d.productId);
+  const components = await q.componentsOfProducts(pool, productIds);
+  const componentIds = components.map((c) => c.componentId);
+  const [questions, productAnswers, componentAnswers, catalog,
+    componentCatalog, rows, order] = await Promise.all([
+    q.standardQuestions(pool),
+    q.specAnswers(pool, 'Product', productIds),
+    q.specAnswers(pool, 'Component', componentIds),
+    q.catalogImages(pool, productIds),
+    q.componentCatalogImages(pool, componentIds),
+    q.galleryRows(pool, invoice.invoiceId),
+    q.executionOrderOfInvoice(pool, invoice.invoiceId),
+  ]);
+  const linkedIds = [...new Set(components
+    .map((c) => c.linkedProductId).filter((id) => id != null).map(Number))];
+  const linkedNames = new Map();
+  if (linkedIds.length > 0) {
+    const request = pool.request();
+    const list = q.inParams(request, 'gl', linkedIds);
+    const result = await request.query(
+      `SELECT ProductID AS productId, ProductName AS productName
+       FROM Products WHERE ProductID IN (${list})`);
+    for (const row of result.recordset) {
+      linkedNames.set(Number(row.productId), row.productName);
+    }
+  }
+  const componentCatalogById = new Map();
+  for (const images of componentCatalog.values()) {
+    for (const image of images) {
+      componentCatalogById.set(Number(image.componentImageId), image);
+    }
+  }
+  const shaped = rows.map((row) => galleryImageShape(row, componentCatalogById));
+  const summaryInput = productLines.map((detail) => {
+    const productId = Number(detail.productId);
+    const productComponents = components
+      .filter((c) => Number(c.productId) === productId);
+    return {
+      productId,
+      productName: detail.productName,
+      hasThreeD: shaped.some((img) => Number(img.productId) === productId
+        && img.componentId == null && img.kind === gallery.KIND.ThreeD),
+      components: productComponents.map((component) => ({
+        componentId: component.componentId,
+        componentName: component.componentName,
+        hasDrawing: shaped.some(
+          (img) => Number(img.componentId) === Number(component.componentId)
+            && img.kind === gallery.KIND.Drawing),
+        hasManufacturing: shaped.some(
+          (img) => Number(img.componentId) === Number(component.componentId)
+            && img.kind === gallery.KIND.Manufacturing),
+      })),
+    };
+  });
+  const summary = gallery.missingSummary(summaryInput);
+  const summaryByProduct = new Map(
+    summary.products.map((p) => [Number(p.productId), p]));
+  const products = productLines.map((detail) => {
+    const productId = Number(detail.productId);
+    const facts = logic.pieceFacts(
+      questions, productAnswers.get(productId) || []);
+    const productImages = shaped.filter(
+      (img) => Number(img.productId) === productId && img.componentId == null);
+    const threeD = productImages.find(
+      (img) => img.kind === gallery.KIND.ThreeD) || null;
+    const productSummary = summaryByProduct.get(productId);
+    const componentSummaryById = new Map(
+      (productSummary?.components || [])
+        .map((c) => [Number(c.componentId), c]));
+    return {
+      productId,
+      code: String(productId),
+      name: detail.productName,
+      quantity: Number(detail.quantity),
+      quantityText: logic.formatQty(detail.quantity),
+      description: detail.productDescription || null,
+      manufacturingDescription: detail.manufacturingDescription || null,
+      size: facts.size,
+      variables: facts.variables,
+      exclusions: facts.exclusions,
+      threeD,
+      images: productImages,
+      // اقتراحات الكتالوج: لا تُحتسب 3D مكتملة إلا باعتمادها.
+      suggestions: (catalog.get(productId) || []).map((image) => ({
+        catalogImageId: image.catalogImageId,
+        url: `/api/product-image-by-id/${image.catalogImageId}`,
+        note: image.note,
+        isPrimary: image.isPrimary,
+        approved: threeD?.catalogImageId != null
+          && Number(threeD.catalogImageId) === Number(image.catalogImageId),
+      })),
+      missing: productSummary?.missing || [],
+      missingLabels: productSummary?.missingLabels || [],
+      missingCount: productSummary?.missingCount ?? 0,
+      requiredCount: productSummary?.requiredCount ?? 0,
+      components: components
+        .filter((c) => Number(c.productId) === productId)
+        .map((component) => {
+          const componentId = Number(component.componentId);
+          const componentFacts = logic.pieceFacts(
+            questions, componentAnswers.get(componentId) || []);
+          const componentImages = shaped.filter(
+            (img) => Number(img.componentId) === componentId);
+          const componentSummary = componentSummaryById.get(componentId);
+          return {
+            componentId,
+            name: component.componentName,
+            quantity: Number(component.quantity),
+            quantityText: logic.formatQty(component.quantity),
+            linkedProductName: component.linkedProductId != null
+              ? (linkedNames.get(Number(component.linkedProductId)) || null)
+              : null,
+            specNote: component.specNote || null,
+            size: componentFacts.size,
+            variables: componentFacts.variables,
+            exclusions: componentFacts.exclusions,
+            images: componentImages,
+            suggestions: (componentCatalog.get(componentId) || [])
+              .map((image) => ({
+                componentImageId: image.componentImageId,
+                kind: gallery.normalizeKind(image.kind) || gallery.KIND.Final,
+                kindLabel: gallery.kindLabel(
+                  gallery.normalizeKind(image.kind) || gallery.KIND.Final),
+                url: image.path,
+                approved: componentImages.some(
+                  (img) => img.componentImageId != null
+                    && Number(img.componentImageId)
+                      === Number(image.componentImageId)),
+              })),
+            missing: componentSummary?.missing || [],
+            missingLabels: componentSummary?.missingLabels || [],
+            missingCount: componentSummary?.missingCount ?? 0,
+            requiredCount: componentSummary?.requiredCount ?? 0,
+          };
+        }),
+    };
+  });
+  const sample = order
+    ? await sampleView(pool, auth, order.executionOrderId) : null;
+  return {
+    invoice: {
+      invoiceId: invoice.invoiceId,
+      partyId: invoice.partyId,
+      partyName: invoice.partyName,
+      partyPhone: invoice.partyPhone || null,
+      invoiceNumber: String(invoice.referenceNumber || '').trim()
+        || String(invoice.invoiceId),
+    },
+    people: {
+      designName: people.designName,
+      executionName: people.executionName,
+      designEmployeeId: people.seats.designEmployeeId,
+      executionEmployeeId: people.seats.executionEmployeeId,
+    },
+    sample: sample ? {
+      required: sample.required,
+      stateText: sample.stateText,
+      note: sample.note,
+      imagePath: sample.imagePath,
+      dueAt: sample.dueAt,
+      deliveredAt: sample.deliveredAt,
+      responsibleName: sample.responsibleName,
+    } : null,
+    products,
+    summary: {
+      missingCount: summary.missingCount,
+      requiredCount: summary.requiredCount,
+      complete: summary.missingCount === 0,
+      missingText: gallery.missingDescription(summary),
+    },
+    permissions: { canView, canEdit },
+    help: [
+      'لكل منتج صورة 3D واحدة مطلوبة ومعتمدة، وأي صور إضافية معنونة (عينة أو صورة نهائية) اختيارية.',
+      'لكل مكوّن رسم 2D وتصميم تصنيع مطلوبان، والصورة النهائية اختيارية.',
+      'صور الكتالوج اقتراحات فقط ولا تُحتسب مكتملة حتى يعتمدها المهندس على هذا الـ Job Order.',
+      'زر «إضافة صور» يرفع صورة جديدة بنوعها ومقاساتها وملاحظاتها، واعتماد اقتراح الكتالوج من زر «اعتماد» على الصورة المقترحة.',
+      'لا توجد خانة مرجع إضافي ولا صورة رئيسية مطلوبة منفصلة؛ كل صورة بعنوان نوعها.',
+    ],
+  };
+}
+
+// هدف الصورة داخل فاتورة هذا الـ Job Order حصرًا: منتج من
+// بنودها، ومكوّن من مكونات ذلك المنتج إن ذُكر.
+async function galleryTarget(pool, invoiceId, productId, componentId) {
+  const details = await q.invoiceDetails(pool, invoiceId);
+  const detail = details.find(
+    (d) => Number(d.productId) === Number(productId));
+  if (!detail) return { error: 'المنتج ليس من منتجات هذا الـ Job Order.' };
+  if (componentId) {
+    const components = await q.componentsOfProducts(pool, [productId]);
+    const component = components.find(
+      (c) => Number(c.componentId) === Number(componentId));
+    if (!component) return { error: 'المكوّن ليس من مكونات هذا المنتج.' };
+    return { detail, component };
+  }
+  return { detail, component: null };
+}
+
+async function loadGalleryInvoice(req, res, { edit = false } = {}) {
+  const invoiceId = intParam(req.params.invoiceId);
+  if (!invoiceId) {
+    fail(res, 400, 'اختر الفاتورة أولًا.');
+    return null;
+  }
+  const pool = await q.connectDB();
+  const invoice = await q.getInvoice(pool, invoiceId);
+  if (!invoice) {
+    fail(res, 404, 'الفاتورة غير موجودة.');
+    return null;
+  }
+  const { canView, canEdit } = await galleryPermissions(pool, req.auth, invoice);
+  if (!canView) {
+    fail(res, 403, 'معرض صور الجوب أوردر لأصحاب صلاحية أمر التنفيذ وطاقم المصنع والإنتاج والمهندسين فقط.');
+    return null;
+  }
+  if (edit && !canEdit) {
+    fail(res, 403, 'إضافة صور المعرض واعتماد اقتراحات الكتالوج لمهندس التصميم أو التنفيذ المسند أو بالدور عند فراغ المقعد، أو الأدمن فقط.');
+    return null;
+  }
+  return { pool, invoice, canView, canEdit };
+}
+
+async function getGallery(req, res) {
+  try {
+    const loaded = await loadGalleryInvoice(req, res);
+    if (!loaded) return undefined;
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res, '', { gallery: data });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل معرض صور الجوب أوردر.');
+  }
+}
+
+function galleryNoteFields(body) {
+  const note = String(body?.note || '').trim().slice(0, 1000) || null;
+  const dimensions = String(body?.dimensions || '').trim().slice(0, 200) || null;
+  return { note, dimensions };
+}
+
+async function addGalleryImage(req, res) {
+  try {
+    const loaded = await loadGalleryInvoice(req, res, { edit: true });
+    if (!loaded) return undefined;
+    const productId = intParam(req.body?.productId);
+    const componentId = req.body?.componentId
+      ? intParam(req.body.componentId) : null;
+    if (!productId || (req.body?.componentId && !componentId)) {
+      return fail(res, 400, 'اختر المنتج أو المكوّن أولًا.');
+    }
+    const kindCheck = gallery.validateGalleryKind({
+      kind: req.body?.kind, componentId,
+    });
+    if (kindCheck.error) return fail(res, 400, kindCheck.error);
+    const target = await galleryTarget(
+      loaded.pool, loaded.invoice.invoiceId, productId, componentId);
+    if (target.error) return fail(res, 400, target.error);
+    const fileError = validateUpload(
+      req.file, gallery.kindLabel(kindCheck.kind));
+    if (fileError) return fail(res, 400, fileError);
+    const { note, dimensions } = galleryNoteFields(req.body);
+    const galleryImageId = await q.insertGalleryImage(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      productId,
+      componentId,
+      kind: kindCheck.kind,
+      content: req.file.buffer,
+      contentType: logic.IMAGE_TYPES[logic.imageExtension(req.file.originalname)],
+      note,
+      dimensions,
+      actor: actorName(req.auth),
+    });
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res, `تمت إضافة ${gallery.kindLabel(kindCheck.kind)} إلى معرض الجوب أوردر.`, {
+      galleryImageId, gallery: data,
+    });
+  } catch (err) {
+    if (err.number === 2601 || err.number === 2627) {
+      return fail(res, 409, 'تغيّرت صورة 3D المعتمدة للتو. حدّث المعرض وحاول مرة أخرى.');
+    }
+    return fail(res, err.statusCode || 500, err.message || 'تعذر إضافة صورة المعرض.');
+  }
+}
+
+// اعتماد اقتراح كتالوج: صورة منتج تصبح 3D المعتمدة، وصورة
+// مكوّن تصبح نوعها المسجل في الكتالوج (2D/تصنيع/نهائية).
+// النوع يُشتق خادميًا من صورة الكتالوج نفسها لا من العميل.
+async function approveCatalogImage(req, res) {
+  try {
+    const loaded = await loadGalleryInvoice(req, res, { edit: true });
+    if (!loaded) return undefined;
+    const productId = intParam(req.body?.productId);
+    const componentId = req.body?.componentId
+      ? intParam(req.body.componentId) : null;
+    const catalogImageId = req.body?.catalogImageId
+      ? intParam(req.body.catalogImageId) : null;
+    const componentImageId = req.body?.componentImageId
+      ? intParam(req.body.componentImageId) : null;
+    if (!productId || (req.body?.componentId && !componentId)
+      || Boolean(catalogImageId) === Boolean(componentImageId)) {
+      return fail(res, 400, 'اختر صورة كتالوج مقترحة واحدة لاعتمادها.');
+    }
+    if (componentId && !componentImageId) {
+      return fail(res, 400, 'اقتراح المكوّن يُعتمد من صور كتالوج المكوّن نفسه.');
+    }
+    if (!componentId && !catalogImageId) {
+      return fail(res, 400, 'اقتراح المنتج يُعتمد من صور كتالوج المنتج نفسه.');
+    }
+    const target = await galleryTarget(
+      loaded.pool, loaded.invoice.invoiceId, productId, componentId);
+    if (target.error) return fail(res, 400, target.error);
+    let kind;
+    if (catalogImageId) {
+      const catalog = await q.catalogImages(loaded.pool, [productId]);
+      const image = (catalog.get(Number(productId)) || [])
+        .find((img) => Number(img.catalogImageId) === Number(catalogImageId));
+      if (!image) return fail(res, 404, 'صورة الكتالوج المقترحة ليست لهذا المنتج.');
+      kind = gallery.KIND.ThreeD;
+    } else {
+      const componentCatalog = await q.componentCatalogImages(
+        loaded.pool, [componentId]);
+      const image = (componentCatalog.get(Number(componentId)) || [])
+        .find((img) => Number(img.componentImageId) === Number(componentImageId));
+      if (!image) return fail(res, 404, 'صورة الكتالوج المقترحة ليست لهذا المكوّن.');
+      kind = gallery.normalizeKind(image.kind) || gallery.KIND.Final;
+      const kindCheck = gallery.validateGalleryKind({ kind, componentId });
+      if (kindCheck.error) return fail(res, 400, kindCheck.error);
+      kind = kindCheck.kind;
+    }
+    const { note, dimensions } = galleryNoteFields(req.body);
+    const galleryImageId = await q.insertGalleryImage(loaded.pool, {
+      invoiceId: loaded.invoice.invoiceId,
+      productId,
+      componentId,
+      kind,
+      catalogImageId,
+      componentImageId,
+      note,
+      dimensions,
+      actor: actorName(req.auth),
+    });
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res, `اعتمد المهندس اقتراح الكتالوج ${gallery.kindLabel(kind)} على هذا الجوب أوردر.`, {
+      galleryImageId, gallery: data,
+    });
+  } catch (err) {
+    if (err.number === 2601 || err.number === 2627) {
+      return fail(res, 409, 'تغيّرت صورة 3D المعتمدة للتو. حدّث المعرض وحاول مرة أخرى.');
+    }
+    return fail(res, err.statusCode || 500, err.message || 'تعذر اعتماد اقتراح الكتالوج.');
+  }
+}
+
+async function deleteGalleryImage(req, res) {
+  try {
+    const loaded = await loadGalleryInvoice(req, res, { edit: true });
+    if (!loaded) return undefined;
+    const galleryImageId = intParam(req.params.galleryImageId);
+    if (!galleryImageId) return fail(res, 400, 'اختر صورة المعرض أولًا.');
+    const removed = await q.deleteGalleryImage(
+      loaded.pool, loaded.invoice.invoiceId, galleryImageId);
+    if (!removed) return fail(res, 404, 'صورة المعرض غير موجودة على هذا الجوب أوردر.');
+    const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
+    return ok(res, 'حُذفت صورة المعرض، وصور الكتالوج الأصلية كما هي.', {
+      gallery: data,
+    });
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر حذف صورة المعرض.');
+  }
+}
+
+// محتوى صورة مرفوعة: ببوابة عرض المعرض على فاتورتها نفسها.
+async function galleryImageContent(req, res) {
+  try {
+    const galleryImageId = intParam(req.params.galleryImageId);
+    if (!galleryImageId) return fail(res, 400, 'اختر صورة المعرض أولًا.');
+    const pool = await q.connectDB();
+    const row = await q.galleryImageContent(pool, galleryImageId);
+    if (!row || !row.content) return fail(res, 404, 'صورة المعرض غير موجودة.');
+    const invoice = await q.getInvoice(pool, row.invoiceId);
+    if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    const { canView } = await galleryPermissions(pool, req.auth, invoice);
+    if (!canView) {
+      return fail(res, 403, 'معرض صور الجوب أوردر لأصحاب صلاحية أمر التنفيذ وطاقم المصنع والإنتاج والمهندسين فقط.');
+    }
+    res.set('Content-Type', row.contentType || 'image/jpeg');
+    res.set('Cache-Control', 'private, max-age=86400');
+    return res.send(Buffer.from(row.content));
+  } catch (err) {
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تحميل صورة المعرض.');
+  }
+}
+
+// عدّ ناقص المعرض لفاتورة بلا بناء العرض الكامل (تفاصيل أمر
+// التنفيذ): منتجات مميزة ومكوناتها وصفوف المعرض المعتمدة.
+async function gallerySummaryOfInvoice(pool, invoiceId, details) {
+  const productIds = [...new Set(details.map((d) => Number(d.productId)))];
+  const components = await q.componentsOfProducts(pool, productIds);
+  const rows = await q.galleryRows(pool, invoiceId);
+  const byProduct = new Map();
+  for (const detail of details) {
+    if (!byProduct.has(Number(detail.productId))) {
+      byProduct.set(Number(detail.productId), detail);
+    }
+  }
+  return gallery.missingSummary([...byProduct.values()].map((detail) => ({
+    productId: detail.productId,
+    productName: detail.productName,
+    hasThreeD: rows.some((row) => Number(row.productId) === Number(detail.productId)
+      && row.componentId == null && row.kind === gallery.KIND.ThreeD),
+    components: components
+      .filter((c) => Number(c.productId) === Number(detail.productId))
+      .map((component) => ({
+        componentId: component.componentId,
+        componentName: component.componentName,
+        hasDrawing: rows.some(
+          (row) => Number(row.componentId) === Number(component.componentId)
+            && row.kind === gallery.KIND.Drawing),
+        hasManufacturing: rows.some(
+          (row) => Number(row.componentId) === Number(component.componentId)
+            && row.kind === gallery.KIND.Manufacturing),
+      })),
+  })));
+}
+
 module.exports = {
   listExecutionOrders,
   getExecutionOrder,
@@ -2161,6 +2675,11 @@ module.exports = {
   sendSample,
   decideSample,
   runSampleClock,
+  getGallery,
+  addGalleryImage,
+  approveCatalogImage,
+  deleteGalleryImage,
+  galleryImageContent,
   // للاختبارات النقية
   cairoToday,
   sampleView,

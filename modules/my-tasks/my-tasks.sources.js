@@ -8,6 +8,7 @@
 // الترشيح النهائي (أنا/فريقي/فرعي/بحث) في my-tasks.queries.js.
 const policy = require('../../shared/authorization.policy');
 const { materialVisibility } = require('./my-tasks.scope');
+const gallery = require('../job-order/job-order.gallery');
 
 const readyCache = new Map();
 async function tableReady(pool, sql, table) {
@@ -156,13 +157,12 @@ async function loadSourceItems(pool, sql, auth, ctx) {
     });
   });
 
-  // 2) المراحل + الصور الناقصة + اعتمادات المراحل
+  // 2) المراحل واعتماداتها (صور Job Order الناقصة بندها 2ب)
   await run('productionStage', async () => {
     if (!policy.manufacturing.canViewAllStages(auth)
       && !R.productionOfficer(auth)) {
       // مسؤول مرحلة بلا دور عرض: تُصفى لاحقًا بمسؤوليته، فلا بوابة هنا.
     }
-    const hasImages = await tableReady(pool, sql, 'ProductionStageImages');
     const hasEng = await tableReady(pool, sql, 'JobOrderEngineers');
     const rows = await q(`
       SELECT TOP 2000 s.StageId AS id, s.StageName AS stageName,
@@ -179,8 +179,6 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         ${empCols('we', 'worker')}, ${empCols('qe', 'quality')}
         ${hasEng ? `, je.ExecutionEmployeeId AS execEmpId,
           ${empCols('ee', 'exec')}` : ', NULL AS execEmpId'}
-        ${hasImages ? `, (SELECT COUNT(*) FROM ProductionStageImages i
-          WHERE i.StageId = s.StageId) AS imageCount` : ', 0 AS imageCount'}
       FROM ProductionStages s
       INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId AND p.Status = 'Saved'
       LEFT JOIN ExecutionOrders o ON o.ExecutionOrderId = p.ExecutionOrderId
@@ -237,21 +235,144 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         linkedEntityType: 'ProductionStage', linkedEntityId: r.id,
         linkedEntityTitle: r.stageName, clientName: r.clientName, roleMine,
       }));
-      if (hasImages && done && Number(r.imageCount) === 0) {
-        out.push(item({
-          id: r.id, sourceType: 'stageImages',
-          title: `صور ناقصة — مرحلة ${r.stageName || ''} — ${r.clientName || r.planId}`,
-          description: 'مرحلة منتهية بلا صور مرحلة مرفوعة',
-          status: r.status, dueDate: r.dueDate,
-          assignees: [empPair(r, 'worker'), empPair(r, 'quality')],
-          documentBranchId: r.docBranchId, documentBranchName: r.docBranchName,
-          refType: 'productionStage', refId: r.id,
-          route: 'factory/stage-follow',
-          linkedEntityType: 'ProductionStage', linkedEntityId: r.id,
-          linkedEntityTitle: r.stageName, clientName: r.clientName,
-          roleMine: false,
-        }));
+    }
+    return out;
+  });
+
+  // 2ب) صور Job Order الناقصة (بند بيومى 5) بدل بند
+  // «مرحلة منتهية بلا أي صورة» السابق: عدّ الناقص من النموذج
+  // الثابت لكل منتج ومكوّن في أوامر تشغيل قائمة غير مسلّمة —
+  // صورة 3D معتمدة لكل منتج، ورسم 2D وتصميم تصنيع معتمدان
+  // لكل مكوّن. اقتراحات الكتالوج غير المعتمدة لا تُحتسب
+  // اكتمالًا، وغياب جدول المعرض يعني لا اعتماد مسجلًا بعد
+  // فالناقص هو المطلوب كله. المسؤولان مقعدا التصميم والتنفيذ،
+  // ودوري لي لصاحب المقعد أو مهندس بالدور عند فراغ مقعده.
+  await run('jobOrderGallery', async () => {
+    if (!(await tableReady(pool, sql, 'ExecutionOrders'))) {
+      unavailable.push('jobOrderGallery'); return [];
+    }
+    const hasEng = await tableReady(pool, sql, 'JobOrderEngineers');
+    const hasGallery = await tableReady(
+      pool, sql, 'JobOrderGalleryImages');
+    const orders = await q(`
+      SELECT TOP 2000 o.ExecutionOrderId AS id,
+        o.TransactionId AS invoiceId, o.Status AS status,
+        o.DueDate AS dueDate, o.CreatedAt AS createdAt,
+        t.PartyID AS partyId, t.ReferenceNumber AS refNo,
+        t.BranchID AS docBranchId, db.BranchNameAr AS docBranchName,
+        p.PartyName AS clientName
+        ${hasEng ? `, je.DesignEmployeeId AS designEmpId,
+          je.ExecutionEmployeeId AS execEmpId,
+          ${empCols('de', 'design')}, ${empCols('ee', 'exec')}`
+          : ', NULL AS designEmpId, NULL AS execEmpId'}
+      FROM ExecutionOrders o
+      INNER JOIN Transactions t ON t.TransactionID = o.TransactionId
+        AND (t.InvoiceStatus IS NULL OR t.InvoiceStatus <> 'Cancelled')
+        AND ISNULL(t.IsDelivered, 0) = 0
+      LEFT JOIN Parties p ON p.PartyID = t.PartyID
+      LEFT JOIN Branches db ON db.BranchID = t.BranchID
+      ${hasEng ? `LEFT JOIN dbo.JobOrderEngineers je
+        ON je.PartyId = t.PartyID
+        ${EMP('de', 'je.DesignEmployeeId')}
+        ${EMP('ee', 'je.ExecutionEmployeeId')}` : ''}
+      ORDER BY o.DueDate, o.ExecutionOrderId DESC`);
+    if (orders.length === 0) return [];
+    const invoiceIds = [...new Set(orders.map((o) => Number(o.invoiceId)))];
+    const inList = (ids) => ids.map((id) => Number(id)).join(',');
+    const detailRows = [];
+    for (let i = 0; i < invoiceIds.length; i += 500) {
+      const chunk = invoiceIds.slice(i, i + 500);
+      detailRows.push(...await q(`
+        SELECT d.TransactionID AS invoiceId, d.ProductID AS productId,
+          pr.ProductName AS productName
+        FROM TransactionDetails d
+        INNER JOIN Products pr ON pr.ProductID = d.ProductID
+        WHERE d.TransactionID IN (${inList(chunk)})
+        ORDER BY d.DetailID`));
+    }
+    const productIds = [...new Set(detailRows.map((d) => Number(d.productId)))];
+    const componentRows = [];
+    for (let i = 0; i < productIds.length; i += 500) {
+      const chunk = productIds.slice(i, i + 500);
+      if (chunk.length === 0) break;
+      componentRows.push(...await q(`
+        SELECT ComponentID AS componentId, ProductID AS productId,
+          ComponentName AS componentName
+        FROM ProductComponents
+        WHERE ProductID IN (${inList(chunk)})
+        ORDER BY ComponentID`));
+    }
+    const galleryRows = [];
+    if (hasGallery) {
+      for (let i = 0; i < invoiceIds.length; i += 500) {
+        const chunk = invoiceIds.slice(i, i + 500);
+        galleryRows.push(...await q(`
+          SELECT TransactionId AS invoiceId, ProductId AS productId,
+            ComponentId AS componentId, ImageKind AS kind
+          FROM dbo.JobOrderGalleryImages
+          WHERE TransactionId IN (${inList(chunk)})`));
       }
+    }
+    const out = [];
+    for (const order of orders) {
+      const invoiceId = Number(order.invoiceId);
+      const seen = new Set();
+      const products = [];
+      for (const detail of detailRows
+        .filter((d) => Number(d.invoiceId) === invoiceId)) {
+        const productId = Number(detail.productId);
+        if (seen.has(productId)) continue;
+        seen.add(productId);
+        products.push({
+          productId,
+          productName: detail.productName,
+          hasThreeD: galleryRows.some((row) => Number(row.invoiceId) === invoiceId
+            && Number(row.productId) === productId
+            && row.componentId == null && row.kind === gallery.KIND.ThreeD),
+          components: componentRows
+            .filter((c) => Number(c.productId) === productId)
+            .map((component) => ({
+              componentId: component.componentId,
+              componentName: component.componentName,
+              hasDrawing: galleryRows.some(
+                (row) => Number(row.invoiceId) === invoiceId
+                  && Number(row.componentId) === Number(component.componentId)
+                  && row.kind === gallery.KIND.Drawing),
+              hasManufacturing: galleryRows.some(
+                (row) => Number(row.invoiceId) === invoiceId
+                  && Number(row.componentId) === Number(component.componentId)
+                  && row.kind === gallery.KIND.Manufacturing),
+            })),
+        });
+      }
+      const summary = gallery.missingSummary(products);
+      if (summary.missingCount === 0) continue;
+      const roleMine = gallery.canEditGallery({
+        isAdmin: false,
+        employeeId: me,
+        seats: {
+          designEmployeeId: order.designEmpId,
+          executionEmployeeId: order.execEmpId,
+        },
+        isDesignRole: R.designEngineer(auth),
+        isExecutionRole: R.executionEngineer(auth),
+      });
+      out.push(item({
+        id: order.id, sourceType: 'jobOrderGallery',
+        title: `صور ناقصة (${summary.missingCount} من ${summary.requiredCount})`
+          + ` — Job Order ${order.clientName || order.refNo || invoiceId}`,
+        description: gallery.missingDescription(summary),
+        status: order.status, dueDate: order.dueDate,
+        createdAt: order.createdAt,
+        assignees: [empPair(order, 'design'), empPair(order, 'exec')],
+        documentBranchId: order.docBranchId,
+        documentBranchName: order.docBranchName,
+        refType: 'jobOrder', refId: invoiceId,
+        route: `sales/invoices/${invoiceId}/execution`,
+        linkedEntityType: 'JobOrder', linkedEntityId: order.id,
+        linkedEntityTitle: order.refNo, clientName: order.clientName,
+        roleMine,
+      }));
     }
     return out;
   });

@@ -408,3 +408,115 @@ test('إشعار التعيين باسم العميل والفاتورة وال�
   assert.doesNotMatch(notice.message, /جنيه|EGP/);
   assert.equal(notice.formName, 'sales/invoices/2/execution');
 });
+
+// ─── معرض صور Job Order (بند بيومى 5) ────────────────────────
+const gallery = require('./job-order.gallery');
+
+test('معرض الصور: الأنواع المعنونة فقط، بلا مرجع إضافي ولا رئيسية', () => {
+  assert.equal(gallery.validateGalleryKind({ kind: 'ThreeD' }).kind, 'ThreeD');
+  assert.equal(gallery.validateGalleryKind({ kind: 'sample' }).kind, 'Sample');
+  assert.equal(gallery.validateGalleryKind({ kind: 'Final' }).kind, 'Final');
+  assert.ok(gallery.validateGalleryKind({ kind: 'Drawing' }).error);
+  assert.ok(gallery.validateGalleryKind({ kind: 'Manufacturing' }).error);
+  assert.equal(
+    gallery.validateGalleryKind({ kind: 'Drawing', componentId: 9 }).kind,
+    'Drawing');
+  assert.equal(
+    gallery.validateGalleryKind({ kind: 'Manufacturing', componentId: 9 }).kind,
+    'Manufacturing');
+  assert.ok(gallery.validateGalleryKind({ kind: 'ThreeD', componentId: 9 }).error);
+  assert.ok(gallery.validateGalleryKind({ kind: 'Sample', componentId: 9 }).error);
+  for (const kind of ['Reference', 'Main', 'Gallery', 'Primary', '']) {
+    assert.ok(gallery.validateGalleryKind({ kind }).error, kind);
+    assert.ok(
+      gallery.validateGalleryKind({ kind, componentId: 9 }).error, kind);
+  }
+});
+
+test('معرض الصور: عدّ الناقص لكل منتج ومكوّن من النموذج الثابت', () => {
+  const summary = gallery.missingSummary([
+    {
+      productId: 1, productName: 'كنبة', hasThreeD: false,
+      components: [
+        { componentId: 11, componentName: 'ذراع', hasDrawing: true, hasManufacturing: false },
+        { componentId: 12, componentName: 'قاعدة', hasDrawing: false, hasManufacturing: false },
+      ],
+    },
+    {
+      productId: 2, productName: 'كرسي', hasThreeD: true,
+      components: [
+        { componentId: 21, componentName: 'ظهر', hasDrawing: true, hasManufacturing: true },
+      ],
+    },
+    { productId: 3, productName: 'طاولة', hasThreeD: true, components: [] },
+  ]);
+  assert.equal(summary.requiredCount, 1 + 4 + 1 + 2 + 1);
+  assert.equal(summary.missingCount, 1 + 1 + 2);
+  assert.deepEqual(summary.products[0].missingLabels, ['صورة 3D']);
+  assert.deepEqual(
+    summary.products[0].components[0].missingLabels, ['تصميم تصنيع']);
+  assert.deepEqual(
+    summary.products[0].components[1].missingLabels,
+    ['رسم 2D', 'تصميم تصنيع']);
+  assert.equal(summary.products[0].missingCount, 4);
+  assert.equal(summary.products[1].missingCount, 0);
+  assert.equal(summary.products[2].missingCount, 0);
+  assert.equal(
+    gallery.missingDescription(summary),
+    'كنبة: صورة 3D؛ كنبة — ذراع: تصميم تصنيع؛ '
+    + 'كنبة — قاعدة: رسم 2D، تصميم تصنيع');
+});
+
+test('معرض الصور: مكتمل فقط باعتماد المطلوب، والاختياري لا ينقص', () => {
+  const complete = gallery.missingSummary([{
+    productId: 1, productName: 'كنبة', hasThreeD: true,
+    components: [{
+      componentId: 11, componentName: 'ذراع',
+      hasDrawing: true, hasManufacturing: true,
+    }],
+  }]);
+  assert.equal(complete.missingCount, 0);
+  assert.equal(gallery.missingDescription(complete), '');
+  assert.equal(gallery.isRequiredKind({ kind: 'ThreeD' }), true);
+  assert.equal(gallery.isRequiredKind({ kind: 'Sample' }), false);
+  assert.equal(gallery.isRequiredKind({ kind: 'Final' }), false);
+  assert.equal(
+    gallery.isRequiredKind({ kind: 'Drawing', componentId: 11 }), true);
+  assert.equal(
+    gallery.isRequiredKind({ kind: 'Final', componentId: 11 }), false);
+});
+
+test('معرض الصور: التحرير للمهندس صاحب المقعد أو بالدور عند فراغه', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  assert.equal(gallery.canEditGallery({ isAdmin: true, seats }), true);
+  assert.equal(gallery.canEditGallery({ employeeId: 10, seats }), true);
+  assert.equal(gallery.canEditGallery({ employeeId: 20, seats }), true);
+  // مقعد مسند لغيره: الدور وحده لا يفتح التحرير.
+  assert.equal(gallery.canEditGallery({
+    employeeId: 30, seats, isDesignRole: true, isExecutionRole: true,
+  }), false);
+  assert.equal(gallery.canEditGallery({ employeeId: 30, seats }), false);
+  // مقعد فارغ: مهندس بالدور يحرر، وغير المهندس لا.
+  assert.equal(gallery.canEditGallery({
+    employeeId: 30, seats: {}, isDesignRole: true,
+  }), true);
+  assert.equal(gallery.canEditGallery({
+    employeeId: 30, seats: { designEmployeeId: 10 }, isExecutionRole: true,
+  }), true);
+  assert.equal(gallery.canEditGallery({ employeeId: 30, seats: {} }), false);
+});
+
+test('معرض الصور: بوابات السياسة عرضًا وتحريرًا بالأدوار', () => {
+  assert.equal(policy.jobOrder.canViewGallery(auth('DesignEngineer')), true);
+  assert.equal(policy.jobOrder.canViewGallery(auth('ExecutionEngineer')), true);
+  assert.equal(policy.jobOrder.canViewGallery(auth('Sales')), true);
+  assert.equal(policy.jobOrder.canEditGalleryByRole(auth('Admin')), true);
+  assert.equal(
+    policy.jobOrder.canEditGalleryByRole(auth('DesignEngineer')), true);
+  assert.equal(
+    policy.jobOrder.canEditGalleryByRole(auth('ExecutionEngineer')), true);
+  for (const role of ['Sales', 'SalesManager', 'AccountManager', 'factory',
+    'ProductionManager', 'FactoryManager', 'Account']) {
+    assert.equal(policy.jobOrder.canEditGalleryByRole(auth(role)), false, role);
+  }
+});
