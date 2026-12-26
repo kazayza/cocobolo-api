@@ -1914,7 +1914,7 @@ async function getReviewCenter(req, res) {
     if (!reviewReady && !hasOrders) {
       return ok(res, '', {
         ready: false,
-        message: 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.',
+        message: 'مركز مراجعة أوامر التشغيل غير مفعّل بعد. تواصل مع الإدارة لتفعيله.',
         tabs: emptyTabs,
         totals: { orders: 0, missingCount: 0, requiredCount: 0, actionCount: 0 },
         rows: [],
@@ -2319,7 +2319,7 @@ async function getReviewCenter(req, res) {
     return ok(res, '', {
       ready: reviewReady,
       message: reviewReady ? null
-        : 'شغّل سكربت Database/JobOrderReviewInvoiceScope.sql مرة واحدة.',
+        : 'مركز مراجعة أوامر التشغيل غير مفعّل بعد. تواصل مع الإدارة لتفعيله.',
       tabs,
       totals: {
         orders: rows.length,

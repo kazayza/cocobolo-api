@@ -904,68 +904,35 @@ async function sampleDueRows(pool) {
 }
 
 // ─── معرض صور Job Order (بند بيومى 5) ────────────────────────
-// التصنيف واعتماد اقتراح الكتالوج لكل Job Order لا يحمله أي
-// جدول قائم: ProductImages بلا نوع ولا حالة اعتماد، و
-// ComponentImages بأنواعها لكنها على المكوّن عمومًا لا على
-// أمر التشغيل، وExecutionOrders.SampleImagePath صورة عينة
-// واحدة. لذلك جدول واحد صغير جديد JobOrderGalleryImages
-// يُنشأ idempotent عند أول استعمال للمعرض (IF OBJECT_ID IS
-// NULL) بنفس أسلوب الجداول الاختيارية الدفاعي في المشروع،
-// وبقية البيانات (منتجات ومكونات ومقاسات وصور كتالوج وعينة)
-// من جداولها القائمة كما هي. محتوى الصورة المرفوعة في
-// ImageContent كما ProductionStageImages.ImageContent حتى
-// يراه الويب والموبايل معًا، واعتماد اقتراح الكتالوج صف
-// يشير لصورة الكتالوج دون نسخها. فهرس فريد مفلتر يفرض
-// صورة 3D معتمدة واحدة لكل منتج في أمر التشغيل.
-let galleryTablePromise = null;
-function ensureGalleryTable(pool) {
-  if (!galleryTablePromise) {
-    galleryTablePromise = (async () => {
-      await pool.request().query(`
-        IF OBJECT_ID(N'dbo.JobOrderGalleryImages', N'U') IS NULL
-        BEGIN
-          CREATE TABLE dbo.JobOrderGalleryImages (
-            GalleryImageId INT IDENTITY(1,1) NOT NULL
-              CONSTRAINT PK_JobOrderGalleryImages PRIMARY KEY,
-            TransactionId INT NOT NULL,
-            ProductId INT NOT NULL,
-            ComponentId INT NULL,
-            ImageKind NVARCHAR(30) NOT NULL,
-            ImageContent VARBINARY(MAX) NULL,
-            ContentType NVARCHAR(50) NULL,
-            CatalogImageId INT NULL,
-            ComponentImageId INT NULL,
-            Note NVARCHAR(1000) NULL,
-            Dimensions NVARCHAR(200) NULL,
-            CreatedBy NVARCHAR(100) NULL,
-            CreatedAt DATETIME NOT NULL
-              CONSTRAINT DF_JobOrderGalleryImages_CreatedAt DEFAULT GETDATE(),
-            ApprovedBy NVARCHAR(100) NULL,
-            ApprovedAt DATETIME NULL,
-            CONSTRAINT CK_JobOrderGalleryImages_Source CHECK (
-              (CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END
-               + CASE WHEN CatalogImageId IS NOT NULL THEN 1 ELSE 0 END
-               + CASE WHEN ComponentImageId IS NOT NULL THEN 1 ELSE 0 END) = 1)
-          );
-        END`);
-      await pool.request().query(`
-        IF NOT EXISTS (
-          SELECT 1 FROM sys.indexes
-          WHERE name = N'UX_JobOrderGalleryImages_ThreeD'
-            AND object_id = OBJECT_ID(N'dbo.JobOrderGalleryImages'))
-        BEGIN
-          CREATE UNIQUE INDEX UX_JobOrderGalleryImages_ThreeD
-            ON dbo.JobOrderGalleryImages (TransactionId, ProductId)
-            WHERE ImageKind = N'ThreeD' AND ComponentId IS NULL;
-        END`);
-      readyCache.set('t:JobOrderGalleryImages', true);
-      return true;
-    })().catch((err) => {
-      galleryTablePromise = null;
-      throw err;
-    });
+// بحث بند 5 (مصدر الصور الواحد) في كود الباك إند الحالي: جداول
+// الويب الظاهرة فعلًا هي صور الكتالوج ProductImages (بلا نوع
+// ولا اعتماد ولا ربط بأمر تشغيل) وComponentImages بأنواع
+// Drawing/Manufacturing/Final على المكوّن عمومًا وبمسار ملف
+// فقط، وصور المراحل ProductionStageImages بأنواع
+// Carpentry/Final/Stage على المرحلة، وعينة
+// ExecutionOrders.SampleImagePath الواحدة. لا يظهر في الكود أي
+// جدول/خانة ويب لصور الجوب أوردر بنوعها واعتمادها لكل أمر، ولا
+// حالات «لا ينطبق/إعفاء المدير»، فلا يُخترع مصدر ولا تُدمج
+// الكتالوج/المراحل قسرًا بما يكسر نموذج الاعتماد الثابت.
+// حتى تصل أسماء جداول وخانات الويب الدقيقة من بيومى يبقى
+// المعرض على جداوله القائمة إن وُجدت أصلًا في قاعدة البيانات،
+// لكن الكود لا ينشئ أي جدول أو فهرس وقت الطلب: غياب الجدول
+// يعني «غير مفعّل بعد» برسالة عامة بلا اسم جدول أو سكربت،
+// والتفعيل/التوحيد قرار مخطط صريح خارج وقت الطلب. محتوى
+// الصورة المرفوعة في ImageContent كما
+// ProductionStageImages.ImageContent، واعتماد اقتراح الكتالوج
+// صف يشير لصورة الكتالوج دون نسخها.
+function galleryUnavailableError() {
+  const err = new Error(
+    'معرض صور الجوب أوردر غير مفعّل بعد. تواصل مع الإدارة لتفعيله.');
+  err.statusCode = 409;
+  return err;
+}
+
+async function requireGalleryTable(pool) {
+  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) {
+    throw galleryUnavailableError();
   }
-  return galleryTablePromise;
 }
 
 // صفوف معرض فاتورة واحدة بلا محتوى الصورة (المحتوى بمساره).
@@ -1051,7 +1018,7 @@ async function componentCatalogImages(pool, componentIds) {
 // جديدة للمنتج تستبدل المعتمدة السابقة على نفس أمر التشغيل
 // داخل معاملة واحدة (واحدة مطلوبة فقط، لا خانة رئيسية أخرى).
 async function insertGalleryImage(pool, row) {
-  await ensureGalleryTable(pool);
+  await requireGalleryTable(pool);
   const transaction = new sql.Transaction(pool);
   await transaction.begin();
   try {
@@ -1158,47 +1125,17 @@ async function approvedThreeD(pool, invoiceIds) {
 }
 
 // حالات خانات الصور المطلوبة بلا صورة («لا ينطبق»/«إعفاء
-// المدير») — تغيير مخطط صريح: جدول جديد واحد
-// JobOrderGallerySlotStates يُنشأ عند أول استخدام كما أُنشئ
-// جدول المعرض نفسه في بند 5، بلا تعديل أي جدول قائم.
-let slotTablePromise = null;
-function ensureGallerySlotTable(pool) {
-  if (!slotTablePromise) {
-    slotTablePromise = (async () => {
-      await pool.request().query(`
-        IF OBJECT_ID(N'dbo.JobOrderGallerySlotStates', N'U') IS NULL
-        BEGIN
-          CREATE TABLE dbo.JobOrderGallerySlotStates (
-            SlotStateId INT IDENTITY(1,1) NOT NULL
-              CONSTRAINT PK_JobOrderGallerySlotStates PRIMARY KEY,
-            TransactionId INT NOT NULL,
-            ProductId INT NOT NULL,
-            ComponentId INT NULL,
-            ImageKind NVARCHAR(30) NOT NULL,
-            State NVARCHAR(30) NOT NULL,
-            Reason NVARCHAR(1000) NOT NULL,
-            CreatedBy NVARCHAR(100) NULL,
-            CreatedAt DATETIME NOT NULL
-              CONSTRAINT DF_JobOrderGallerySlotStates_CreatedAt
-              DEFAULT GETDATE()
-          );
-          CREATE UNIQUE INDEX UX_JobOrderGallerySlotStates_Slot
-            ON dbo.JobOrderGallerySlotStates
-               (TransactionId, ProductId, ImageKind)
-            WHERE ComponentId IS NULL;
-          CREATE UNIQUE INDEX UX_JobOrderGallerySlotStates_Component
-            ON dbo.JobOrderGallerySlotStates
-               (TransactionId, ProductId, ComponentId, ImageKind)
-            WHERE ComponentId IS NOT NULL;
-        END`);
-      readyCache.set('t:JobOrderGallerySlotStates', true);
-      return true;
-    })().catch((err) => {
-      slotTablePromise = null;
-      throw err;
-    });
+// المدير»): لا خانة ويب ظاهرة لها في كود الباك إند الحالي
+// (بحث بند 5 أعلاه)، فتبقى على جدولها القائم إن وُجد أصلًا،
+// وبلا إنشاء وقت الطلب؛ غيابه رسالة عامة بلا اسم جدول/سكربت.
+async function requireGallerySlotTable(pool) {
+  if (!(await tableReady(pool, 'JobOrderGallerySlotStates'))) {
+    const err = new Error(
+      'حالات خانات صور الجوب أوردر غير مفعّلة بعد. '
+      + 'تواصل مع الإدارة لتفعيلها.');
+    err.statusCode = 409;
+    throw err;
   }
-  return slotTablePromise;
 }
 
 async function gallerySlotStates(pool, invoiceIds) {
@@ -1224,7 +1161,7 @@ async function gallerySlotStates(pool, invoiceIds) {
 }
 
 async function upsertGallerySlotState(pool, row) {
-  await ensureGallerySlotTable(pool);
+  await requireGallerySlotTable(pool);
   const transaction = new sql.Transaction(pool);
   await transaction.begin();
   try {
@@ -1373,7 +1310,7 @@ module.exports = {
   sampleSnapshot,
   sampleBatch,
   sampleDueRows,
-  ensureGalleryTable,
+  requireGalleryTable,
   galleryRows,
   catalogImages,
   componentCatalogImages,
@@ -1381,7 +1318,7 @@ module.exports = {
   deleteGalleryImage,
   galleryImageContent,
   approvedThreeD,
-  ensureGallerySlotTable,
+  requireGallerySlotTable,
   gallerySlotStates,
   upsertGallerySlotState,
   deleteGallerySlotState,

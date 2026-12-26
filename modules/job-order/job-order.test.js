@@ -734,3 +734,30 @@ test('خانة الصورة: لا ينطبق وإعفاء المدير بسبب�
   assert.equal(gallery.canAddGallery({ isProductionManager: true, seats: {} }), true);
   assert.equal(gallery.canAddGallery({ seats: {} }), false);
 });
+
+test('بند 5: لا إنشاء جداول معرض وقت الطلب ورسائل عامة', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const queries = fs.readFileSync(
+    path.join(__dirname, 'job-order.queries.js'), 'utf8');
+  assert.doesNotMatch(queries, /CREATE TABLE dbo\.JobOrderGallery/);
+  assert.doesNotMatch(queries, /CREATE UNIQUE INDEX UX_JobOrderGallery/);
+  assert.doesNotMatch(queries, /ensureGallery(Table|SlotTable)/);
+  assert.match(queries, /requireGalleryTable/);
+  assert.match(queries, /requireGallerySlotTable/);
+  assert.match(queries, /معرض صور الجوب أوردر غير مفعّل بعد/);
+  assert.match(queries, /حالات خانات صور الجوب أوردر غير مفعّلة بعد/);
+  // رسالة التفعيل للمستخدم بلا اسم جدول أو سكربت
+  for (const line of queries.split('\n')) {
+    if (line.includes('غير مفعّل') && !line.trim().startsWith('//')) {
+      assert.doesNotMatch(line, /JobOrderGallery|\.sql|سكربت/);
+    }
+  }
+  const controller = fs.readFileSync(
+    path.join(__dirname, 'job-order.controller.js'), 'utf8');
+  const reviewCenter = controller.slice(
+    controller.indexOf('async function getReviewCenter'),
+    controller.indexOf('async function getSheet'));
+  assert.doesNotMatch(reviewCenter, /\.sql|سكربت/);
+  assert.match(reviewCenter, /مركز مراجعة أوامر التشغيل غير مفعّل بعد/);
+});
