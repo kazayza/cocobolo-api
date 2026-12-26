@@ -78,7 +78,10 @@ router.put(
 router.post(
   '/:id/share-link',
   authenticate,
-  requirePolicy(quotationPolicy.canView, 'غير مصرح لك بإنشاء رابط مشاركة'),
+  requirePolicy(
+    (auth) => quotationPolicy.canView(auth) && !quotationPolicy.isCostOnlyViewer(auth),
+    'غير مصرح لك بإنشاء رابط مشاركة',
+  ),
   quotationsController.createShareLink,
 );
 router.delete(
@@ -116,8 +119,8 @@ router.post(
   '/:id/request-discount',
   authenticate,
   requirePolicy(
-    (auth) => quotationPolicy.canAdd(auth) || quotationPolicy.canEdit(auth),
-    'غير مصرح لك بطلب خصم',
+    quotationPolicy.canRequestDiscount,
+    'طلب الخصم لمن هم دون أصحاب اعتماده — الأدمن ومدير الحسابات ومدير المبيعات لا يطلبون خصمًا',
   ),
   quotationsController.requestDiscount,
 );

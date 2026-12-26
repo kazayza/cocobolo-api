@@ -228,6 +228,13 @@ const quotations = {
   // مبيعات ولا مدير مبيعات ولا محاسب، ولا مطالبة شاشة تعوّض الدور.
   // النسبة نفسها لا تصل إلا لهذين الدورين (تُحذف من الاستجابة لغيرهما).
   canCommercialPricing: (a) => roles.admin(a) || roles.accountManager(a),
+  // الربح (والتكلفة معه في ملخص التعديل) للأدمن ومدير الحسابات فقط.
+  canViewProfit: (a) => roles.admin(a) || roles.accountManager(a),
+  // طلب الخصم: من له إضافة/تعديل وليس من أصحاب اعتماد الخصم أنفسهم
+  // (الأدمن ومدير الحسابات ومدير المبيعات لا يطلبون خصمًا).
+  canRequestDiscount: (a) => !quotations.isCostOnlyViewer(a)
+    && (quotations.canAdd(a) || quotations.canEdit(a))
+    && !quotations.canApproveDiscount(a),
   canExport: (a) => quotations.canView(a) && !quotations.isCostOnlyViewer(a),
 };
 

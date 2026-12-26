@@ -28,6 +28,12 @@ function capabilities(auth) {
     canConvert: policy.quotations.canConvert(auth),
     canApproveDiscount: policy.quotations.canApproveDiscount(auth),
     canCommercialPricing: policy.quotations.canCommercialPricing(auth),
+    canViewProfit: policy.quotations.canViewProfit(auth),
+    canRequestDiscount: policy.quotations.canRequestDiscount(auth),
+    discountAuthorityRole: policy.roles.admin(auth)
+      || policy.roles.accountManager(auth)
+      ? 'unlimited'
+      : policy.roles.salesManager(auth) ? 'salesManager' : 'sales',
     canExport: policy.quotations.canExport(auth),
     isCostOnlyViewer: policy.quotations.isCostOnlyViewer(auth),
   };
@@ -215,7 +221,10 @@ async function getLookups(req, res) {
       req.query.partyId ? parseInt(req.query.partyId, 10) : null,
       req.query.search || '',
     );
-    return res.json({ success: true, data });
+    return res.json({
+      success: true,
+      data: { ...data, capabilities: capabilities(req.auth) },
+    });
   } catch (error) {
     console.error('quotations.getLookups:', error);
     return errorResponse(res, 'فشل تحميل البيانات الأساسية', 500, error.message);
@@ -230,6 +239,9 @@ async function getProducts(req, res) {
       partyId,
       req.query.warehouseId ? parseInt(req.query.warehouseId, 10) : null,
       req.query.search || '',
+      ['custom', 'stock', 'all'].includes(String(req.query.source || ''))
+        ? String(req.query.source)
+        : 'all',
     );
     const canSale = policy.quotations.canViewSalePrices(req.auth);
     const canCost = policy.quotations.canViewCost(req.auth);
@@ -297,6 +309,7 @@ async function create(req, res) {
         message: error.message,
         code: error.code,
         allowedDiscount: error.allowedDiscount ?? null,
+        basePrice: error.basePrice ?? null,
       });
     }
     return errorResponse(res, error.message || 'فشل إنشاء عرض السعر', error.statusCode || 500, error.message);
@@ -341,6 +354,7 @@ async function update(req, res) {
         message: error.message,
         code: error.code,
         allowedDiscount: error.allowedDiscount ?? null,
+        basePrice: error.basePrice ?? null,
       });
     }
     return errorResponse(res, error.message || 'فشل تحديث عرض السعر', error.statusCode || 500, error.message);
@@ -482,33 +496,95 @@ async function requestPricing(req, res) {
   }
 }
 
+// طلب خصم فوق صلاحية الطالب: نسبة أو قيمة + سبب إلزامي، يُرسل
+// لمدير المبيعات ومدير الحسابات والأدمن. الأدمن ومدير الحسابات
+// ومدير المبيعات لا يطلبون (بوابة المسار)، وداخل صلاحية الطالب
+// لا يُرسل أصلًا — يطبقه بنفسه عند الحفظ.
+function validateDiscountRequest(body, authority) {
+  const reason = String(body?.reason || '').trim();
+  if (!reason) {
+    throw Object.assign(new Error('سبب طلب الخصم إلزامي'), { statusCode: 400 });
+  }
+  const totalAmount = Number(authority?.totalAmount || 0);
+  const percent = body?.discountPercent != null && body.discountPercent !== ''
+    ? Number(body.discountPercent)
+    : null;
+  let amount = body?.discountAmount != null && body.discountAmount !== ''
+    ? Number(body.discountAmount)
+    : null;
+  if (percent != null) {
+    if (!Number.isFinite(percent) || percent <= 0 || percent > 100) {
+      throw Object.assign(new Error('نسبة الخصم المطلوبة يجب أن تكون أكبر من صفر وحتى ١٠٠٪'), { statusCode: 400 });
+    }
+    amount = Math.round(totalAmount * percent) / 100;
+  }
+  if (amount == null || !Number.isFinite(amount) || amount <= 0) {
+    throw Object.assign(new Error('حدّد الخصم المطلوب نسبةً أو قيمةً أكبر من صفر'), { statusCode: 400 });
+  }
+  if (amount > totalAmount) {
+    throw Object.assign(new Error('الخصم المطلوب أكبر من إجمالي العرض'), { statusCode: 400 });
+  }
+  const allowed = Number(authority?.allowedDiscount || 0);
+  if (amount <= allowed + 0.001) {
+    throw Object.assign(new Error(
+      `الخصم المطلوب (${amount} ج) داخل حد صلاحيتك (${allowed} ج) — طبّقه مباشرة عند حفظ العرض دون طلب`,
+    ), { statusCode: 400, code: 'DISCOUNT_WITHIN_AUTHORITY', allowedDiscount: allowed });
+  }
+  return {
+    reason,
+    percent,
+    amount: Math.round(amount * 100) / 100,
+    allowedDiscount: allowed,
+  };
+}
+
 async function requestDiscount(req, res) {
   try {
-    const quotation = req.params.id
-      ? await assertQuotationAccess(parseInt(req.params.id, 10), req.auth)
-      : null;
+    const id = parseInt(req.params.id, 10);
+    const quotation = await assertQuotationAccess(id, req.auth);
+    if (quotation.InvoiceID != null) {
+      return errorResponse(res, 'لا يمكن طلب خصم لعرض تم تحويله لفاتورة', 400);
+    }
+    const authority = await quotationsQueries.getDiscountAuthorityForQuotation(id, req.auth);
+    const validated = validateDiscountRequest(req.body || {}, authority);
+    const requestedText = validated.percent != null
+      ? `${validated.percent}% (${validated.amount} ج)`
+      : `${validated.amount} ج`;
     const message = [
       `طلب خصم بواسطة ${req.auth.username}`,
-      `عرض السعر: ${quotation?.ReferenceNumber || 'مسودة جديدة'}`,
-      `العميل: ${quotation?.PartyName || req.body.partyName || 'غير محدد'}`,
-      `الإجمالي: ${quotation?.GrandTotal || req.body.grandTotal || 0}`,
-      `الخصم المطلوب: ${req.body.discountAmount || 0}`,
-      `السبب: ${req.body.reason || 'بدون سبب'}`,
+      `عرض السعر: ${quotation.ReferenceNumber || `#${id}`}`,
+      `العميل: ${quotation.PartyName || 'غير محدد'}`,
+      `الإجمالي قبل الخصم: ${authority.totalAmount} ج`,
+      `الخصم المطلوب: ${requestedText}`,
+      `حد صلاحية الطالب: ${validated.allowedDiscount} ج`,
+      `السبب: ${validated.reason}`,
     ].join('\n');
-    for (const role of ['Admin', 'AccountManager', 'SalesManager']) {
+    for (const role of ['SalesManager', 'AccountManager', 'Admin']) {
       await notificationsQueries.createNotificationSmart({
         title: 'طلب خصم على عرض سعر',
         message,
         createdBy: req.auth.username,
         formName: 'quotations',
-        relatedTable: quotation ? 'Quotations' : null,
-        relatedId: quotation?.QuotationID || null,
+        relatedTable: 'Quotations',
+        relatedId: id,
       }, role);
     }
-    return res.json({ success: true, message: 'تم إرسال طلب الخصم للمراجعة' });
+    return res.json({
+      success: true,
+      data: validated,
+      message: 'تم إرسال طلب الخصم لمدير المبيعات ومدير الحسابات والأدمن',
+    });
   } catch (error) {
     console.error('quotations.requestDiscount:', error);
-    return errorResponse(res, 'فشل إرسال طلب الخصم', 500, error.message);
+    if (error.code) {
+      return res.status(error.statusCode || 400).json({
+        success: false,
+        message: error.message,
+        code: error.code,
+        allowedDiscount: error.allowedDiscount ?? null,
+      });
+    }
+    return errorResponse(res, error.message || 'فشل إرسال طلب الخصم', error.statusCode || 500, error.message);
   }
 }
 
@@ -638,6 +714,9 @@ async function createShareLink(req, res) {
   try {
     const id = parseInt(req.params.id, 10);
     const quotation = await assertQuotationAccess(id, req.auth);
+    if (quotation.InvoiceID != null) {
+      return errorResponse(res, 'العرض تم تحويله لفاتورة — لا رابط مشاركة له', 400);
+    }
     const daysRaw = req.body?.days ?? req.query.days;
     const generated = generateShareToken('quotation', quotation.QuotationID, daysRaw != null ? Number(daysRaw) : 30);
     if (!generated) {
@@ -681,5 +760,5 @@ module.exports = {
   getPublic,
   publicRespond,
   // دوال نقية تُصدَّر للاختبارات فقط
-  _test: { stripProductSalePrices, scopeQuotation },
+  _test: { stripProductSalePrices, scopeQuotation, validateDiscountRequest },
 };;

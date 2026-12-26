@@ -325,16 +325,53 @@ async function getQuotationById(id) {
         p.PartyName, p.Phone AS PartyPhone, p.Address AS PartyAddress,
         p.Email AS PartyEmail, p.City AS PartyCity,
         w.WarehouseName, e.FullName AS EmpName,
-        inv.ReferenceNumber AS InvoiceReference
+        inv.ReferenceNumber AS InvoiceReference,
+        opp.StageID AS OpportunityStageID,
+        oppStage.StageNameAr AS OpportunityStageNameAr,
+        opp.ExpectedValue AS OpportunityExpectedValue,
+        opp.EmployeeID AS OpportunityEmployeeID,
+        oppEmp.FullName AS OpportunityEmployeeName,
+        opp.InterestedProduct AS OpportunityInterestedProduct,
+        opp.NextFollowUpDate AS OpportunityNextFollowUpDate
       FROM Quotations q
       INNER JOIN Parties p ON q.PartyID = p.PartyID
       LEFT JOIN Warehouses w ON q.WarehouseID = w.WarehouseID
       LEFT JOIN Employees e ON q.EmpId = e.EmployeeID
       LEFT JOIN Transactions inv ON q.InvoiceID = inv.TransactionID
+      LEFT JOIN SalesOpportunities opp ON q.OpportunityID = opp.OpportunityID
+      LEFT JOIN SalesStages oppStage ON opp.StageID = oppStage.StageID
+      LEFT JOIN Employees oppEmp ON opp.EmployeeID = oppEmp.EmployeeID
       WHERE q.QuotationID = @id
     `);
   const header = headerResult.recordset[0];
   if (!header) return null;
+
+  // مهندسا التصميم والتنفيذ من مقعدي العميل في JobOrderEngineers
+  // (نفس مصدر الجوب أوردر) — الجدول قد لا يكون منشأ بعد في بيئة ما،
+  // فالفشل هنا لا يكسر تحميل العرض ويبقى الاسمان فارغين.
+  header.DesignEngineerName = null;
+  header.ExecutionEngineerName = null;
+  try {
+    const engineersResult = await pool.request()
+      .input('partyId', sql.Int, header.PartyID)
+      .query(`
+        SELECT designEmp.FullName AS DesignEngineerName,
+               execEmp.FullName AS ExecutionEngineerName
+        FROM dbo.JobOrderEngineers seats
+        LEFT JOIN Employees designEmp
+          ON seats.DesignEmployeeId = designEmp.EmployeeID
+        LEFT JOIN Employees execEmp
+          ON seats.ExecutionEmployeeId = execEmp.EmployeeID
+        WHERE seats.PartyId = @partyId
+      `);
+    const engineers = engineersResult.recordset[0];
+    if (engineers) {
+      header.DesignEngineerName = engineers.DesignEngineerName || null;
+      header.ExecutionEngineerName = engineers.ExecutionEngineerName || null;
+    }
+  } catch (_) {
+    // لا جدول مقاعد بعد — الاسمان يبقيان null كما هو معلن أعلاه.
+  }
 
   const detailsResult = await pool.request()
     .input('id', sql.Int, id)
@@ -430,7 +467,8 @@ async function getQuotationLookups(partyId = null, search = '') {
     partyId
       ? pool.request().input('partyId', sql.Int, partyId).query(`
           SELECT o.OpportunityID, o.StageID, s.StageNameAr,
-                 o.ExpectedValue, o.EmployeeID, e.FullName AS EmployeeName
+                 o.ExpectedValue, o.EmployeeID, e.FullName AS EmployeeName,
+                 o.InterestedProduct, o.NextFollowUpDate, o.CreatedAt
           FROM SalesOpportunities o
           LEFT JOIN SalesStages s ON o.StageID = s.StageID
           LEFT JOIN Employees e ON o.EmployeeID = e.EmployeeID
@@ -446,16 +484,29 @@ async function getQuotationLookups(partyId = null, search = '') {
   };
 }
 
-async function getAvailableProducts(partyId, warehouseId = null, search = '') {
+async function getAvailableProducts(partyId, warehouseId = null, search = '', source = 'all') {
   const pool = await connectDB();
   const request = pool.request()
     .input('partyId', sql.Int, partyId)
     .input('search', sql.NVarChar(200), likePattern(String(search || '').trim()));
   const hasWarehouse = intValue(warehouseId) > 0;
   if (hasWarehouse) request.input('warehouseId', sql.Int, warehouseId);
+  // مرشح المصدر: مخصص للعميل / من المخزن / الكل — والبحث بالاسم
+  // والوصف ورقم المنتج داخل WHERE قبل TOP، فلا يقتطع الحد نتائج
+  // البحث قبل تطبيقها.
+  const sourceFilter = source === 'custom'
+    ? 'AND p.Customer = @partyId'
+    : source === 'stock'
+      ? 'AND p.Customer IS NULL AND ISNULL(stock.AvailableStock, 0) > 0'
+      : '';
   const result = await request.query(`
-    SELECT
+    SELECT TOP (100)
       p.ProductID, p.ProductName, p.ProductDescription, p.Customer,
+      CASE WHEN p.Customer = @partyId THEN 1 ELSE 0 END AS IsCustomerSpecific,
+      CASE WHEN p.Customer = @partyId THEN N'custom' ELSE N'stock' END AS SourceType,
+      CASE WHEN ISNULL(p.SuggestedSalePriceCClass, 0) > 0 THEN 1 ELSE 0 END AS HasCClassPrice,
+      CASE WHEN ISNULL(p.SuggestedSalePrice, 0) > 0 THEN 1 ELSE 0 END AS HasPremiumPrice,
+      CASE WHEN ISNULL(p.SuggestedSalePriceElite, 0) > 0 THEN 1 ELSE 0 END AS HasElitePrice,
       p.SuggestedSalePriceCClass, p.SuggestedSalePrice,
       p.SuggestedSalePriceElite,
       p.PurchasePriceCClass, p.PurchasePrice, p.PurchasePriceElite,
@@ -480,6 +531,7 @@ async function getAvailableProducts(partyId, warehouseId = null, search = '') {
       AND (${normSql('p.ProductName')} LIKE @search OR ${normSql('p.ProductDescription')} LIKE @search
            OR CAST(p.ProductID AS NVARCHAR(30)) LIKE @search)
       AND (p.Customer = @partyId OR ISNULL(stock.AvailableStock, 0) > 0)
+      ${sourceFilter}
     ORDER BY CASE WHEN p.Customer = @partyId THEN 0 ELSE 1 END, p.ProductName
   `);
   return result.recordset;
@@ -611,26 +663,66 @@ function validateQuotationPayload(data, items) {
   return { quotationDate, validUntil };
 }
 
+// حد صلاحية الخصم: البائع يخصم من الزيادة فوق السعر الأساسي فقط،
+// ومدير المبيعات الزيادة + ١٠٪ من الأساسي، والأدمن ومدير الحسابات
+// بلا حد عملي (حتى إجمالي العرض).
+function discountAuthority(totalAmount, baseTotal, auth) {
+  const increaseCap = Math.max(0, money(totalAmount - baseTotal));
+  if (policy.roles.admin(auth) || policy.roles.accountManager(auth)) {
+    return { allowedDiscount: money(totalAmount), increaseCap, role: 'unlimited' };
+  }
+  if (policy.roles.salesManager(auth)) {
+    return {
+      allowedDiscount: money(Math.min(totalAmount, increaseCap + baseTotal * 0.10)),
+      increaseCap,
+      role: 'salesManager',
+    };
+  }
+  return { allowedDiscount: increaseCap, increaseCap, role: 'sales' };
+}
+
+// حد السعر الأساسي + بديل بلا سعر بيع: يُفرضان من الخادم عند الحفظ.
+// النزول تحت سعر بيع الباقة الأساسي للأدمن ومدير الحسابات فقط
+// (التسعير التجاري نفسه منهما)، والبديل المختار بلا سعر بيع لباقته
+// يمنع الحفظ برسالة واضحة بدل سعر صفر صامت.
+function validateItemsPricing(items, products, alternatives, auth) {
+  const canGoBelowBase = policy.roles.admin(auth)
+    || policy.roles.accountManager(auth);
+  let baseTotal = 0;
+  for (const item of items) {
+    const product = products.get(item.productId);
+    const alternative = item.selectedAlternativeId
+      ? alternatives.get(item.selectedAlternativeId)
+      : null;
+    const basePrice = getItemSalePrice(item, product, alternative);
+    baseTotal += item.quantity * basePrice;
+    if (alternative && !(basePrice > 0)) {
+      throw Object.assign(new Error(
+        `البديل «${alternative.AlternativeName}» للمنتج «${product.ProductName}» ليس له سعر بيع لباقة ${item.pricingTier} — حدّد سعر بيع البديل أولًا أو اختر باقة/بديلًا آخر`,
+      ), { statusCode: 400, code: 'ALTERNATIVE_NO_SALE_PRICE' });
+    }
+    if (!canGoBelowBase && basePrice > 0 && money(item.unitPrice) < money(basePrice)) {
+      throw Object.assign(new Error(
+        `سعر «${alternative?.AlternativeName || product.ProductName}» (${money(item.unitPrice)} ج) أقل من حد السعر الأساسي لباقته (${money(basePrice)} ج) — النزول تحت الأساسي للأدمن ومدير الحسابات فقط`,
+      ), {
+        statusCode: 403,
+        code: 'BASE_PRICE_FLOOR',
+        basePrice: money(basePrice),
+        productId: item.productId,
+      });
+    }
+  }
+  return money(baseTotal);
+}
+
 function calculateQuotationTotals(data, items, products, alternatives, auth) {
   const totalAmount = money(items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0));
   let discountAmount = data.discountAmount != null
     ? numberValue(data.discountAmount)
     : totalAmount * numberValue(data.discountPercentage) / 100;
   discountAmount = money(roundDiscountToNearest100(discountAmount));
-  const baseTotal = money(items.reduce((sum, item) => {
-    const product = products.get(item.productId);
-    const alternative = item.selectedAlternativeId
-      ? alternatives.get(item.selectedAlternativeId)
-      : null;
-    return sum + item.quantity * getItemSalePrice(item, product, alternative);
-  }, 0));
-  const increaseCap = Math.max(0, money(totalAmount - baseTotal));
-  let allowedDiscount = increaseCap;
-  if (policy.roles.admin(auth) || policy.roles.accountManager(auth)) {
-    allowedDiscount = totalAmount;
-  } else if (policy.roles.salesManager(auth)) {
-    allowedDiscount = Math.min(totalAmount, increaseCap + baseTotal * 0.10);
-  }
+  const baseTotal = validateItemsPricing(items, products, alternatives, auth);
+  const { allowedDiscount } = discountAuthority(totalAmount, baseTotal, auth);
   if (discountAmount > allowedDiscount + 0.001) {
     throw Object.assign(new Error(
       policy.roles.salesManager(auth)
@@ -754,8 +846,10 @@ async function saveQuotation(id, data, auth) {
         .input('partyId', sql.Int, intValue(data.partyId))
         .input('warehouseId', sql.Int, intValue(data.warehouseId) || null)
         .input('opportunityId', sql.Int, intValue(data.opportunityId) || null)
-        .input('empId', sql.Int, intValue(data.employeeId ?? data.empId) || auth.employeeId || null)
-        .input('pricingType', sql.NVarChar(50), resolvePricingType(items))
+        // موظف العرض لا يتغير من موظف الفرصة ولا من حساب المعدِّل:
+        // يبقى المخزّن ما لم يُرسل صراحة في جسم الحفظ.
+        .input('empId', sql.Int, intValue(data.employeeId ?? data.empId) || oldHeader.EmpId || auth.employeeId || null)
+        .input('pricingType', sql.NVarChar(50), resolvePricingType(items, data.pricingType))
         .input('total', sql.Decimal(18, 2), totals.totalAmount)
         .input('discount', sql.Decimal(18, 2), totals.discountAmount)
         .input('grand', sql.Decimal(18, 2), totals.grandTotal)
@@ -782,7 +876,7 @@ async function saveQuotation(id, data, auth) {
         .input('warehouseId', sql.Int, intValue(data.warehouseId) || null)
         .input('opportunityId', sql.Int, intValue(data.opportunityId) || null)
         .input('empId', sql.Int, intValue(data.employeeId ?? data.empId) || auth.employeeId || null)
-        .input('pricingType', sql.NVarChar(50), resolvePricingType(items))
+        .input('pricingType', sql.NVarChar(50), resolvePricingType(items, data.pricingType))
         .input('total', sql.Decimal(18, 2), totals.totalAmount)
         .input('discount', sql.Decimal(18, 2), totals.discountAmount)
         .input('grand', sql.Decimal(18, 2), totals.grandTotal)
@@ -917,9 +1011,66 @@ async function saveQuotation(id, data, auth) {
   }
 }
 
-function resolvePricingType(items) {
+// وضع التسعير المحفوظ على العرض: الصريح من الشاشة يُحترم (بما فيه
+// «مختلط» حتى لو اتحدت البنود مؤقتًا)، ووضع باقة واحدة يفرض اتساق
+// البنود معه — وإلا رفض واضح بدل حفظ وضع كاذب.
+function resolvePricingType(items, explicit) {
   const tiers = [...new Set(items.map((item) => normalizeTier(item.pricingTier)))];
-  return tiers.length === 1 ? tiers[0] : 'Mixed';
+  const derived = tiers.length === 1 ? tiers[0] : 'Mixed';
+  const wanted = String(explicit || '').trim();
+  if (!wanted) return derived;
+  if (wanted === 'Mixed') return 'Mixed';
+  if (!TIERS.has(wanted)) {
+    throw Object.assign(new Error('وضع التسعير غير صحيح'), { statusCode: 400 });
+  }
+  if (tiers.some((tier) => tier !== wanted)) {
+    throw Object.assign(new Error(
+      'وضع التسعير المختار لا يطابق باقات البنود — حوّل البنود للباقة المختارة أو اختر الوضع المختلط',
+    ), { statusCode: 400, code: 'PRICING_TYPE_MISMATCH' });
+  }
+  return wanted;
+}
+
+// حد خصم الطالب على عرض قائم (لطلب الخصم): من بنوده المخزّنة
+// وأسعار باقاتها الأساسية، بنفس قاعدة الحفظ حرفيًا.
+async function getDiscountAuthorityForQuotation(id, auth) {
+  const pool = await connectDB();
+  const headerResult = await pool.request()
+    .input('id', sql.Int, id)
+    .query('SELECT QuotationID, TotalAmount, DiscountAmount, GrandTotal, InvoiceID, Status FROM Quotations WHERE QuotationID = @id');
+  const header = headerResult.recordset[0];
+  if (!header) return null;
+  const detailsResult = await pool.request()
+    .input('id', sql.Int, id)
+    .query(`SELECT QuotationDetailID, ProductID, Quantity, UnitPrice,
+                   SelectedAlternativeID, PricingTier
+            FROM QuotationDetails WHERE QuotationID = @id`);
+  const items = normalizeItems(detailsResult.recordset.map((row) => ({
+    quotationDetailId: row.QuotationDetailID,
+    productId: row.ProductID,
+    quantity: row.Quantity,
+    unitPrice: row.UnitPrice,
+    pricingTier: row.PricingTier,
+    selectedAlternativeId: row.SelectedAlternativeID,
+  })));
+  let baseTotal = 0;
+  if (items.length) {
+    const { products, alternatives } = await loadProductMaps(pool, items);
+    baseTotal = money(items.reduce((sum, item) => {
+      const product = products.get(item.productId);
+      const alternative = item.selectedAlternativeId
+        ? alternatives.get(item.selectedAlternativeId)
+        : null;
+      return sum + item.quantity * getItemSalePrice(item, product, alternative);
+    }, 0));
+  }
+  const totalAmount = money(header.TotalAmount);
+  return {
+    header,
+    totalAmount,
+    baseTotal,
+    ...discountAuthority(totalAmount, baseTotal, auth),
+  };
 }
 
 async function changeQuotationStatus(id, newStatus, username, { isPublic = false, reason = null } = {}) {
@@ -1821,6 +1972,10 @@ async function getPublicQuotation(id) {
   delete publicQuote.advances;
   // نسبة التسعير التجاري داخلية تمامًا — لا تصل للعميل بالرابط العام.
   delete publicQuote.CommercialPricingPercent;
+  delete publicQuote.DesignEngineerName;
+  delete publicQuote.ExecutionEngineerName;
+  delete publicQuote.OpportunityEmployeeName;
+  delete publicQuote.OpportunityExpectedValue;
   for (const item of publicQuote.details || []) {
     delete item.PurchasePriceCClass;
     delete item.PurchasePrice;
@@ -1846,6 +2001,7 @@ module.exports = {
   updateQuotationItemCosts,
   applyCommercialPricing,
   convertQuotationToInvoice,
+  getDiscountAuthorityForQuotation,
   resolveQuotationConvertOptions,
   getPublicQuotation,
   // دوال نقية تُصدَّر للاختبارات فقط
@@ -1854,5 +2010,10 @@ module.exports = {
     roundToNearest100,
     normalizeCommercialPercent,
     computeCommercialPricing,
+    roundDiscountToNearest100,
+    discountAuthority,
+    validateItemsPricing,
+    resolvePricingType,
+    getItemSalePrice,
   },
 };
