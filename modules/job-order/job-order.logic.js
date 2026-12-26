@@ -289,6 +289,71 @@ function clientChangeNotice({ partyId, invoiceId, partyName, text, recipients })
   });
 }
 
+// ─── تعيين/تغيير مهندس التنفيذ (بند بيومى 2) ─────────────────
+// قبل اعتماد العميل: مهندس التصميم صاحب المقعد يضيف أو يغيّر.
+// بعد اعتماد العميل: التغيير لمدير المصنع أو الأدمن فقط، ويبقى
+// التعيين الأول ممكنًا إن لم يوجد مهندس تنفيذ أصلًا (لصاحب مقعد
+// التصميم أو مدير المصنع أو الأدمن). السبب إلزامي في الحالتين،
+// والفرض هنا في الخادم لا بإخفاء زر في الواجهة.
+function isDesignSeat(auth, seats = {}) {
+  return auth?.employeeId != null
+    && seats.designEmployeeId != null
+    && Number(auth.employeeId) === Number(seats.designEmployeeId);
+}
+
+function canAssignExecution({ auth, seats = {}, clientApproved }) {
+  const designSeat = isDesignSeat(auth, seats);
+  const managerOrAdmin = policy.jobOrder.canChangeExecutionAfterClientApproval(auth);
+  const hasExecution = seats.executionEmployeeId != null;
+  if (!clientApproved) return designSeat;
+  if (!hasExecution) return designSeat || managerOrAdmin;
+  return managerOrAdmin;
+}
+
+function assignExecutionVerdict({
+  auth, seats = {}, clientApproved, employeeId, reason,
+}) {
+  const fail = (message, status = 400) => ({ ok: false, status, message });
+  const text = String(reason ?? '').trim();
+  const current = seats.executionEmployeeId ?? null;
+  const isChange = current != null;
+  if (!(Number(employeeId) > 0)) return fail('اختر مهندس التنفيذ.');
+  if (!text) return fail('اكتب سبب تعيين مهندس التنفيذ.');
+  if (isChange && Number(employeeId) === Number(current)) {
+    return fail('مهندس التنفيذ المختار هو المعيّن أصلًا. اختر مهندسًا آخر للتغيير.');
+  }
+  if (!canAssignExecution({ auth, seats, clientApproved })) {
+    if (clientApproved && isChange) {
+      return fail(
+        'بعد اعتماد العميل، تغيير مهندس التنفيذ لمدير المصنع أو الأدمن فقط.', 403);
+    }
+    return fail('تعيين مهندس التنفيذ لمهندس التصميم صاحب المقعد.', 403);
+  }
+  return { ok: true, isChange, reason: text.slice(0, 1000) };
+}
+
+// إشعار التعيين/التغيير: باسم العميل ورقم الفاتورة ومن/إلى
+// والسبب، بلا أي مبلغ.
+function executionAssignNotice({
+  partyId, invoiceId, partyName, invoiceNumber,
+  oldName, newName, reason, isChange, recipients,
+}) {
+  const name = String(partyName || '').trim() || 'العميل';
+  const number = String(invoiceNumber || '').trim() || `#${invoiceId}`;
+  const from = isChange && oldName ? ` من ${oldName}` : '';
+  const message = `جوب أوردر العميل ${name}، فاتورة ${number}: `
+    + `${isChange ? 'تم تغيير' : 'تم تعيين'} مهندس التنفيذ${from} إلى ${newName}. `
+    + `السبب: ${reason}`;
+  return [{
+    title: isChange ? 'تغيير مهندس التنفيذ' : 'تعيين مهندس التنفيذ',
+    message: truncate900(message),
+    formName: `sales/invoices/${invoiceId}/execution`,
+    relatedTable: 'Transactions',
+    relatedId: invoiceId,
+    recipients,
+  }];
+}
+
 // NotifyApprovedAsync: مديرا المصنع والإنتاج + مهندس التنفيذ،
 // ودعوة اجتماع الخطة لمهندس التنفيذ (الدعوة منه أو من الأدمن).
 function approvedNotices({
@@ -749,6 +814,10 @@ module.exports = {
   COST_CHANGE_REASON,
   clientApprovedNotice,
   clientChangeNotice,
+  isDesignSeat,
+  canAssignExecution,
+  assignExecutionVerdict,
+  executionAssignNotice,
   approvedNotices,
   QTY_EPSILON,
   deliveryMark,

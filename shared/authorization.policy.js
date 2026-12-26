@@ -321,6 +321,12 @@ const jobOrder = {
     || roles.designEngineer(a)
     || roles.executionEngineer(a)
     || hasClaim(a, 'frm_JobOrderSheet:View'),
+  // تغيير مهندس التنفيذ بعد اعتماد العميل: مدير المصنع أو
+  // الأدمن فقط (بند بيومى 2). قبل الاعتماد لصاحب مقعد التصميم،
+  // والتعيين الأول بعد الاعتماد يبقى ممكنًا — الفحص الصفي
+  // والحالة في job-order.logic/المتحكم.
+  canChangeExecutionAfterClientApproval: (a) => roles.admin(a)
+    || roles.factoryManager(a),
   // إرسال دفعة القشرة والدهان وقرارها: _canPlan في صفحة الخطة.
   canPlanSample: (a) => roles.admin(a) || roles.productionManager(a),
   // تسليم العينة بالأدوار (صفحة الخطة) — والمسؤول فحص صفي.

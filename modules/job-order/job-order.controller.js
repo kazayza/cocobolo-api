@@ -304,6 +304,64 @@ async function sampleView(pool, auth, orderId) {
   };
 }
 
+// اعتماد العميل لهذه الفاتورة: أمر تنفيذ موجود (معتمد أو بانتظار
+// إعادة اعتماد بعد طلب تعديل) أو موافقة عميل مسجلة في جولة
+// المراجعة الحالية. طلب تعديل العميل يفتح جولة جديدة فيزول القفل.
+async function clientApprovedOfInvoice(pool, invoice) {
+  if (await q.executionOrderOfInvoice(pool, invoice.invoiceId)) return true;
+  if (!(await reviewTablesReady(pool))) return false;
+  const result = await pool.request()
+    .input('partyId', sql.Int, invoice.partyId)
+    .input('invoiceId', sql.Int, invoice.invoiceId)
+    .input('kind', sql.NVarChar(30), logic.KIND.ClientApproved)
+    .query(`SELECT TOP 1 r.ReviewId AS reviewId
+            FROM dbo.JobOrderReviews r
+            INNER JOIN dbo.JobOrderReviewStates st
+              ON st.PartyId = r.PartyId
+             AND st.TransactionId = r.TransactionId
+             AND st.RoundNo = r.RoundNo
+            WHERE r.PartyId = @partyId AND r.TransactionId = @invoiceId
+              AND r.Kind = @kind`);
+  return result.recordset.length > 0;
+}
+
+// سجل تعيين/تغيير مهندس التنفيذ من Audit_Log الموجود (نفس جدول
+// سجل اعتماد أمر التنفيذ)، الأحدث أولًا.
+async function executionAssignHistory(pool, partyId) {
+  if (!(await q.tableReady(pool, 'Audit_Log'))) return [];
+  const result = await pool.request()
+    .input('partyKey', sql.NVarChar(200), String(partyId))
+    .query(`SELECT TOP 10 AuditID AS auditId, ActionType AS actionType,
+                   OldData AS oldData, NewData AS newData,
+                   ActionDate AS actionDate, LoginName AS loginName
+            FROM Audit_Log
+            WHERE TableName = N'JobOrderEngineers'
+              AND PrimaryKeyValue = @partyKey
+              AND ActionType IN (N'ExecutionEngineerAssigned',
+                                 N'ExecutionEngineerChanged')
+            ORDER BY ActionDate DESC, AuditID DESC`);
+  const parse = (value) => {
+    try { return value ? JSON.parse(value) : {}; } catch (_) { return {}; }
+  };
+  return result.recordset.map((row) => {
+    const oldData = parse(row.oldData);
+    const newData = parse(row.newData);
+    return {
+      auditId: row.auditId,
+      isChange: row.actionType === 'ExecutionEngineerChanged',
+      oldName: oldData.ExecutionName || null,
+      newName: newData.ExecutionName || null,
+      reason: newData.Reason || null,
+      invoiceId: newData.InvoiceId ?? null,
+      invoiceNumber: newData.InvoiceNumber || null,
+      partyName: newData.PartyName || null,
+      clientApproved: newData.ClientApproved === true,
+      assignedBy: row.loginName || null,
+      assignedAt: logic.isoDateTime(row.actionDate),
+    };
+  });
+}
+
 // ─── تفاصيل أمر تنفيذ فاتورة ─────────────────────────────────
 async function getExecutionOrder(req, res) {
   try {
@@ -363,10 +421,15 @@ async function getExecutionOrder(req, res) {
           : order ? 'مثبتة عند الاعتماد' : null,
       };
     });
+    const clientApproved = await clientApprovedOfInvoice(pool, invoice);
+    const canAssignExecution = logic.canAssignExecution({
+      auth, seats: people.seats, clientApproved,
+    });
     let engineerOptions = [];
-    if (isDesignSeat && people.seats.executionEmployeeId == null) {
+    if (canAssignExecution) {
       engineerOptions = await executionEngineerOptions(pool);
     }
+    const assignHistory = await executionAssignHistory(pool, invoice.partyId);
     return ok(res, '', {
       invoice: {
         invoiceId,
@@ -407,12 +470,18 @@ async function getExecutionOrder(req, res) {
       sample,
       lines,
       engineerOptions,
+      clientApproved,
+      executionAssignHistory: assignHistory,
       permissions: {
         canApprove: canApprove && !finished && (!order || changePending),
         canRequestChange: policy.roles.admin(auth) && Boolean(order)
           && !finished && !changePending,
-        canAssignExecution: isDesignSeat
-          && people.seats.executionEmployeeId == null,
+        canAssignExecution,
+        assignExecutionIsChange: people.seats.executionEmployeeId != null,
+        assignExecutionNote: isDesignSeat && clientApproved
+          && people.seats.executionEmployeeId != null && !canAssignExecution
+          ? 'بعد اعتماد العميل، تغيير مهندس التنفيذ لمدير المصنع أو الأدمن فقط.'
+          : null,
         isDesignSeat,
         canOpenInvoice: !policy.roles.factory(auth)
           && !policy.roles.factoryManager(auth)
@@ -444,15 +513,21 @@ async function executionEngineerOptions(pool) {
   return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
 }
 
-// إسناد مهندس التنفيذ (AssignExecutionSeatAsync) — لصاحب مقعد
-// التصميم من صفحة أمر التنفيذ كما في بلازور.
-async function assignExecutionSeat(pool, partyId, employeeId, actor) {
-  if (!(partyId > 0) || !(employeeId > 0)) {
-    return { ok: false, status: 400, message: 'اختر مهندس التنفيذ.' };
-  }
-  if (!(await q.tableReady(pool, 'JobOrderEngineers'))) {
-    return { ok: false, status: 409, message: 'شغّل سكربت مهندسي الجوب أوردر مرة واحدة.' };
-  }
+// تعيين/تغيير مهندس التنفيذ (بند بيومى 2): الفرض في الخادم —
+// قبل اعتماد العميل لمهندس التصميم صاحب المقعد، وبعده التغيير
+// لمدير المصنع أو الأدمن فقط مع بقاء التعيين الأول ممكنًا إن لم
+// يوجد مهندس تنفيذ. سبب إلزامي، وسجل في Audit_Log داخل نفس
+// المعاملة، وإشعارات باسم العميل. المقعد لكل عميل (PartyId)
+// كما هو موجود، لا لكل فاتورة.
+async function employeeName(pool, employeeId) {
+  if (employeeId == null) return null;
+  const result = await pool.request()
+    .input('employeeId', sql.Int, employeeId)
+    .query('SELECT FullName FROM Employees WHERE EmployeeID = @employeeId');
+  return result.recordset[0]?.FullName || null;
+}
+
+async function validateExecutionTarget(pool, seats, employeeId) {
   const holder = await pool.request()
     .input('employeeId', sql.Int, employeeId)
     .query(`SELECT TOP 1 Role FROM Users
@@ -464,7 +539,6 @@ async function assignExecutionSeat(pool, partyId, employeeId, actor) {
       message: 'المهندس المختار ليس له دور ExecutionEngineer أو غير مربوط بموظف.',
     };
   }
-  const seats = await q.engineerSeats(pool, partyId);
   if (seats.designEmployeeId != null
     && Number(seats.designEmployeeId) === Number(employeeId)) {
     return {
@@ -472,19 +546,115 @@ async function assignExecutionSeat(pool, partyId, employeeId, actor) {
       message: 'مهندس التصميم ومهندس التنفيذ لا يكونان نفس الشخص.',
     };
   }
-  await pool.request()
-    .input('partyId', sql.Int, partyId)
-    .query(`IF NOT EXISTS (SELECT 1 FROM dbo.JobOrderEngineers WHERE PartyId = @partyId)
-              INSERT INTO dbo.JobOrderEngineers (PartyId) VALUES (@partyId)`);
-  await pool.request()
-    .input('partyId', sql.Int, partyId)
-    .input('employeeId', sql.Int, employeeId)
-    .input('by', sql.NVarChar(100), actor)
-    .query(`UPDATE dbo.JobOrderEngineers
-            SET ExecutionEmployeeId = @employeeId,
-                ExecutionAssignedAt = GETDATE(), ExecutionAssignedBy = @by
-            WHERE PartyId = @partyId`);
-  return { ok: true, message: 'تم إسناد مهندس التنفيذ.' };
+  return { ok: true };
+}
+
+async function assignExecutionSeat(pool, {
+  invoice, employeeId, reason, auth, clientApproved,
+}) {
+  const partyId = invoice.partyId;
+  const actor = actorName(auth);
+  if (!(await q.tableReady(pool, 'JobOrderEngineers'))) {
+    return { ok: false, status: 409, message: 'شغّل سكربت مهندسي الجوب أوردر مرة واحدة.' };
+  }
+  const seats = await q.engineerSeats(pool, partyId);
+  const verdict = logic.assignExecutionVerdict({
+    auth, seats, clientApproved, employeeId, reason,
+  });
+  if (!verdict.ok) return verdict;
+  const target = await validateExecutionTarget(pool, seats, employeeId);
+  if (!target.ok) return target;
+
+  const invoiceNumber = String(invoice.referenceNumber || '').trim()
+    || `#${invoice.invoiceId}`;
+  const oldEmployeeId = seats.executionEmployeeId ?? null;
+  const [oldName, newName] = await Promise.all([
+    employeeName(pool, oldEmployeeId),
+    employeeName(pool, employeeId),
+  ]);
+
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin();
+  try {
+    await transaction.request()
+      .input('partyId', sql.Int, partyId)
+      .query(`IF NOT EXISTS (SELECT 1 FROM dbo.JobOrderEngineers WHERE PartyId = @partyId)
+                INSERT INTO dbo.JobOrderEngineers (PartyId) VALUES (@partyId)`);
+    const updated = await transaction.request()
+      .input('partyId', sql.Int, partyId)
+      .input('employeeId', sql.Int, employeeId)
+      .input('oldId', sql.Int, oldEmployeeId)
+      .input('by', sql.NVarChar(100), actor)
+      .query(`UPDATE dbo.JobOrderEngineers
+              SET ExecutionEmployeeId = @employeeId,
+                  ExecutionAssignedAt = GETDATE(), ExecutionAssignedBy = @by
+              WHERE PartyId = @partyId
+                AND ((@oldId IS NULL AND ExecutionEmployeeId IS NULL)
+                     OR ExecutionEmployeeId = @oldId)`);
+    if (updated.rowsAffected[0] !== 1) {
+      await transaction.rollback();
+      return {
+        ok: false, status: 409,
+        message: 'تغيّر مهندس التنفيذ أثناء الحفظ. حدّث الشاشة وحاول مرة أخرى.',
+      };
+    }
+    await transaction.request()
+      .input('partyKey', sql.NVarChar(200), String(partyId))
+      .input('action', sql.NVarChar(100), verdict.isChange
+        ? 'ExecutionEngineerChanged' : 'ExecutionEngineerAssigned')
+      .input('oldData', sql.NVarChar(sql.MAX), JSON.stringify({
+        ExecutionEmployeeId: oldEmployeeId,
+        ExecutionName: oldName,
+      }))
+      .input('newData', sql.NVarChar(sql.MAX), JSON.stringify({
+        ExecutionEmployeeId: Number(employeeId),
+        ExecutionName: newName,
+        Reason: verdict.reason,
+        InvoiceId: invoice.invoiceId,
+        InvoiceNumber: invoiceNumber,
+        PartyName: invoice.partyName,
+        ClientApproved: Boolean(clientApproved),
+      }))
+      .input('actor', sql.NVarChar(100), actor)
+      .query(`INSERT INTO [dbo].[Audit_Log]
+                (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
+                 ActionDate, LoginName, AppName, AccessUserName)
+              VALUES (N'JobOrderEngineers', @action, @partyKey,
+                      @oldData, @newData, GETDATE(), @actor,
+                      N'COCOBOLO Flutter', @actor)`);
+    await transaction.commit();
+  } catch (err) {
+    try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
+    throw err;
+  }
+
+  const [newUser, oldUser, designUser, factoryManagers, admins] = await Promise.all([
+    q.usernameForEmployee(pool, employeeId),
+    q.usernameForEmployee(pool, oldEmployeeId),
+    q.usernameForEmployee(pool, seats.designEmployeeId),
+    q.roleUsernamesAll(pool, 'FactoryManager'),
+    q.roleUsernamesAll(pool, 'Admin'),
+  ]);
+  await sendNotices(logic.executionAssignNotice({
+    partyId,
+    invoiceId: invoice.invoiceId,
+    partyName: invoice.partyName,
+    invoiceNumber,
+    oldName,
+    newName: newName || 'مهندس التنفيذ',
+    reason: verdict.reason,
+    isChange: verdict.isChange,
+    recipients: [newUser, oldUser, designUser, ...factoryManagers, ...admins]
+      .filter(Boolean),
+  }), actor);
+
+  return {
+    ok: true,
+    isChange: verdict.isChange,
+    message: verdict.isChange
+      ? `تم تغيير مهندس التنفيذ للعميل ${invoice.partyName}.`
+      : `تم تعيين مهندس التنفيذ للعميل ${invoice.partyName}.`,
+  };
 }
 
 async function assignExecution(req, res) {
@@ -496,19 +666,18 @@ async function assignExecution(req, res) {
     const pool = await q.connectDB();
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
-    const seats = await q.engineerSeats(pool, invoice.partyId);
-    const isDesignSeat = auth?.employeeId != null
-      && seats.designEmployeeId != null
-      && Number(auth.employeeId) === Number(seats.designEmployeeId);
-    if (!isDesignSeat) {
-      return fail(res, 403, 'إسناد مهندس التنفيذ لمهندس التصميم صاحب المقعد.');
-    }
-    const result = await assignExecutionSeat(
-      pool, invoice.partyId, employeeId, actorName(auth));
+    const clientApproved = await clientApprovedOfInvoice(pool, invoice);
+    const result = await assignExecutionSeat(pool, {
+      invoice,
+      employeeId,
+      reason: req.body?.reason,
+      auth,
+      clientApproved,
+    });
     if (!result.ok) return fail(res, result.status, result.message);
-    return ok(res, result.message, {});
+    return ok(res, result.message, { isChange: result.isChange });
   } catch (err) {
-    return fail(res, err.statusCode || 500, err.message || 'تعذر إسناد مهندس التنفيذ.');
+    return fail(res, err.statusCode || 500, err.message || 'تعذر تعيين مهندس التنفيذ.');
   }
 }
 
@@ -561,8 +730,26 @@ async function approveExecution(req, res) {
       && seats.designEmployeeId != null
       && Number(auth.employeeId) === Number(seats.designEmployeeId);
     const selectedExec = intParam(req.body?.executionEmployeeId);
-    if (isDesignSeat && !selectedExec) {
+    if (isDesignSeat && seats.executionEmployeeId == null && !selectedExec) {
       return fail(res, 400, 'اختر مهندس التنفيذ. الإسناد إلزامي مع اعتمادك.');
+    }
+    // الاعتماد نفسه بعد اعتماد العميل: تعيين أول ممكن لصاحب مقعد
+    // التصميم أو مدير المصنع أو الأدمن، والتغيير لمدير المصنع أو
+    // الأدمن فقط، وبسبب إلزامي — ويُتحقق قبل الاعتماد حتى لا
+    // يُعتمد الأمر ثم يفشل التعيين.
+    const execChange = selectedExec != null
+      && Number(selectedExec) !== Number(seats.executionEmployeeId);
+    if (execChange) {
+      const verdict = logic.assignExecutionVerdict({
+        auth,
+        seats,
+        clientApproved: true,
+        employeeId: selectedExec,
+        reason: req.body?.executionAssignReason,
+      });
+      if (!verdict.ok) return fail(res, verdict.status, verdict.message);
+      const target = await validateExecutionTarget(pool, seats, selectedExec);
+      if (!target.ok) return fail(res, target.status, target.message);
     }
 
     // تجميد العينة عند الاعتماد الأول (PrepareChoiceAsync).
@@ -769,11 +956,16 @@ async function approveExecution(req, res) {
     }), actor);
 
     let assignWarning = null;
-    if (isDesignSeat && selectedExec) {
-      const assign = await assignExecutionSeat(
-        pool, invoice.partyId, selectedExec, actor);
+    if (execChange) {
+      const assign = await assignExecutionSeat(pool, {
+        invoice,
+        employeeId: selectedExec,
+        reason: req.body?.executionAssignReason,
+        auth,
+        clientApproved: true,
+      });
       if (!assign.ok) assignWarning = assign.message;
-    } else if (!isDesignSeat && seats.executionEmployeeId == null) {
+    } else if (!selectedExec && seats.executionEmployeeId == null) {
       const designHolder = seats.designEmployeeId != null
         ? await q.usernameForEmployee(pool, seats.designEmployeeId) : null;
       if (designHolder) {

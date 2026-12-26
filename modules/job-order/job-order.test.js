@@ -267,3 +267,88 @@ test('صور العينة: نوع وحجم ومحتوى', () => {
     { originalname: 'a.gif', buffer: Buffer.alloc(10) }, 'صورة العينة'), /JPG/);
   assert.match(logic.sampleFileError(null, 'صورة القشرة'), /أرفق/);
 });
+
+// ─── تعيين/تغيير مهندس التنفيذ (بند بيومى 2) ─────────────────
+test('قبل اعتماد العميل التعيين والتغيير لصاحب مقعد التصميم فقط', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  const design = auth('DesignEngineer', 10);
+  assert.equal(logic.canAssignExecution(
+    { auth: design, seats, clientApproved: false }), true);
+  assert.equal(logic.assignExecutionVerdict({
+    auth: design, seats, clientApproved: false, employeeId: 21, reason: 'ضغط شغل',
+  }).ok, true);
+  // مهندس تصميم آخر ليس صاحب المقعد
+  assert.equal(logic.assignExecutionVerdict({
+    auth: auth('DesignEngineer', 11), seats, clientApproved: false,
+    employeeId: 21, reason: 'سبب',
+  }).status, 403);
+  // مدير المصنع والأدمن لا يغيّران قبل الاعتماد من هذا المسار
+  for (const role of ['FactoryManager', 'Admin', 'Sales']) {
+    assert.equal(logic.canAssignExecution(
+      { auth: auth(role), seats, clientApproved: false }), false, role);
+  }
+});
+
+test('بعد اعتماد العميل التغيير لمدير المصنع أو الأدمن فقط', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  assert.equal(logic.assignExecutionVerdict({
+    auth: auth('DesignEngineer', 10), seats, clientApproved: true,
+    employeeId: 21, reason: 'سبب',
+  }).status, 403);
+  for (const role of ['FactoryManager', 'Admin']) {
+    const verdict = logic.assignExecutionVerdict({
+      auth: auth(role), seats, clientApproved: true,
+      employeeId: 21, reason: 'إعادة توزيع',
+    });
+    assert.equal(verdict.ok, true, role);
+    assert.equal(verdict.isChange, true, role);
+  }
+  assert.equal(policy.jobOrder.canChangeExecutionAfterClientApproval(
+    auth('FactoryManager')), true);
+  assert.equal(policy.jobOrder.canChangeExecutionAfterClientApproval(
+    auth('ProductionManager')), false);
+});
+
+test('التعيين الأول بعد اعتماد العميل يبقى ممكنًا عند خلو المقعد', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: null };
+  for (const actor of [auth('DesignEngineer', 10), auth('FactoryManager'), auth('Admin')]) {
+    const verdict = logic.assignExecutionVerdict({
+      auth: actor, seats, clientApproved: true, employeeId: 20, reason: 'تعيين أول',
+    });
+    assert.equal(verdict.ok, true, actor.role);
+    assert.equal(verdict.isChange, false, actor.role);
+  }
+  assert.equal(logic.assignExecutionVerdict({
+    auth: auth('Sales'), seats, clientApproved: true, employeeId: 20, reason: 'سبب',
+  }).status, 403);
+});
+
+test('سبب التعيين إلزامي واختيار المعيّن نفسه ليس تغييرًا', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  const design = auth('DesignEngineer', 10);
+  assert.equal(logic.assignExecutionVerdict({
+    auth: design, seats, clientApproved: false, employeeId: 21, reason: '  ',
+  }).ok, false);
+  assert.equal(logic.assignExecutionVerdict({
+    auth: design, seats, clientApproved: false, employeeId: 20, reason: 'سبب',
+  }).ok, false);
+  assert.equal(logic.assignExecutionVerdict({
+    auth: design, seats: { designEmployeeId: 10, executionEmployeeId: null },
+    clientApproved: false, employeeId: null, reason: 'سبب',
+  }).ok, false);
+});
+
+test('إشعار التعيين باسم العميل والفاتورة والسبب وبلا مبلغ', () => {
+  const [notice] = logic.executionAssignNotice({
+    partyId: 1, invoiceId: 2, partyName: 'عميل الاختبار', invoiceNumber: 'INV-9',
+    oldName: 'مهندس قديم', newName: 'مهندس جديد', reason: 'ضغط تسليمات',
+    isChange: true, recipients: ['a'],
+  });
+  assert.match(notice.message, /عميل الاختبار/);
+  assert.match(notice.message, /INV-9/);
+  assert.match(notice.message, /مهندس قديم/);
+  assert.match(notice.message, /مهندس جديد/);
+  assert.match(notice.message, /ضغط تسليمات/);
+  assert.doesNotMatch(notice.message, /جنيه|EGP/);
+  assert.equal(notice.formName, 'sales/invoices/2/execution');
+});
