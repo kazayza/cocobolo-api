@@ -102,6 +102,85 @@ test('حد السعر الأساسي: الأدمن ومدير الحسابات �
   );
 });
 
+test('سطر قائم تحت الأساسي بسعره دون تخفيض لا يمنع حفظ البائع', () => {
+  const existing = [{
+    QuotationDetailID: 5, ProductID: 1, Quantity: 2, UnitPrice: 800,
+    SelectedAlternativeID: null, PricingTier: 'Premium',
+  }];
+  // نفس السعر، ورفعه دون الأساسي، كلاهما يمر.
+  for (const unitPrice of [800, 900]) {
+    assert.equal(
+      validateItemsPricing(
+        [item({ quotationDetailId: 5, unitPrice })],
+        products, alternatives, SALES, existing,
+      ),
+      2000,
+      `سعر ${unitPrice}`,
+    );
+  }
+  // تخفيضه أكثر وهو تحت الأساسي ممنوع.
+  assert.throws(
+    () => validateItemsPricing(
+      [item({ quotationDetailId: 5, unitPrice: 799 })],
+      products, alternatives, SALES, existing,
+    ),
+    (error) => error.code === 'BASE_PRICE_FLOOR',
+  );
+  // نفس السعر كسطر جديد (بلا معرّف قائم أو بمعرّف غريب) ممنوع.
+  for (const quotationDetailId of [0, 99]) {
+    assert.throws(
+      () => validateItemsPricing(
+        [item({ quotationDetailId, unitPrice: 800 })],
+        products, alternatives, SALES, existing,
+      ),
+      (error) => error.code === 'BASE_PRICE_FLOOR',
+      `معرّف ${quotationDetailId}`,
+    );
+  }
+});
+
+test('تخفيض قائم من فوق الأساسي إلى تحته ممنوع، وتغيير الباقة أو المنتج يلغي الإعفاء', () => {
+  const aboveBase = [{
+    QuotationDetailID: 5, ProductID: 1, Quantity: 2, UnitPrice: 1100,
+    SelectedAlternativeID: null, PricingTier: 'Premium',
+  }];
+  assert.throws(
+    () => validateItemsPricing(
+      [item({ quotationDetailId: 5, unitPrice: 900 })],
+      products, alternatives, SALES, aboveBase,
+    ),
+    (error) => error.code === 'BASE_PRICE_FLOOR',
+  );
+  const belowBase = [{
+    QuotationDetailID: 5, ProductID: 1, Quantity: 2, UnitPrice: 800,
+    SelectedAlternativeID: null, PricingTier: 'Premium',
+  }];
+  // تغيير الباقة على نفس السطر بسعره نفسه: أساسي إيليت 1100، بلا إعفاء.
+  assert.throws(
+    () => validateItemsPricing(
+      [item({ quotationDetailId: 5, unitPrice: 800, pricingTier: 'Elite' })],
+      products, alternatives, SALES, belowBase,
+    ),
+    (error) => error.code === 'BASE_PRICE_FLOOR' && error.basePrice === 1100,
+  );
+  // تغيير البديل على نفس السطر: أساسي البديل 1200، بلا إعفاء.
+  assert.throws(
+    () => validateItemsPricing(
+      [item({ quotationDetailId: 5, unitPrice: 800, selectedAlternativeId: 7 })],
+      products, alternatives, SALES, belowBase,
+    ),
+    (error) => error.code === 'BASE_PRICE_FLOOR' && error.basePrice === 1200,
+  );
+  // الأدمن ومدير الحسابات يتجاوزان في كل الحالات.
+  assert.equal(
+    validateItemsPricing(
+      [item({ quotationDetailId: 5, unitPrice: 700 })],
+      products, alternatives, ACCOUNT_MANAGER, belowBase,
+    ),
+    2000,
+  );
+});
+
 test('بديل بلا سعر بيع لباقته يمنع الحفظ برسالة واضحة لا سعر صفر', () => {
   assert.throws(
     () => validateItemsPricing(

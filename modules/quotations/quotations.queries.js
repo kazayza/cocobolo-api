@@ -692,10 +692,26 @@ function discountAuthority(totalAmount, baseTotal, auth) {
 // حد السعر الأساسي + بديل بلا سعر بيع: يُفرضان من الخادم عند الحفظ.
 // النزول تحت سعر بيع الباقة الأساسي للأدمن ومدير الحسابات فقط
 // (التسعير التجاري نفسه منهما)، والبديل المختار بلا سعر بيع لباقته
-// يمنع الحفظ برسالة واضحة بدل سعر صفر صامت.
-function validateItemsPricing(items, products, alternatives, auth) {
+// يمنع الحفظ برسالة واضحة بدل سعر صفر صامت. سطر قائم أصلًا تحت
+// الأساسي لا يمنع الحفظ إن بقي سعره كما هو أو ارتفع دون الأساسي
+// وبنفس منتجه وباقته وبديله؛ المنع على إنشاء سعر تحت الأساسي أو
+// تخفيض قائم إلى تحته أو تخفيضه أكثر وهو تحته، وتغيير المنتج أو
+// الباقة أو البديل على السطر القائم يُعامله سعرًا جديدًا بلا إعفاء.
+function validateItemsPricing(items, products, alternatives, auth, existingItems = []) {
   const canGoBelowBase = policy.roles.admin(auth)
     || policy.roles.accountManager(auth);
+  const existingById = new Map(
+    (Array.isArray(existingItems) ? existingItems : [])
+      .filter((row) => intValue(row.quotationDetailId ?? row.QuotationDetailID) > 0)
+      .map((row) => [intValue(row.quotationDetailId ?? row.QuotationDetailID), {
+        productId: intValue(row.productId ?? row.ProductID),
+        unitPrice: numberValue(row.unitPrice ?? row.UnitPrice),
+        pricingTier: normalizeTier(row.pricingTier ?? row.PricingTier),
+        selectedAlternativeId:
+          intValue(row.selectedAlternativeId ?? row.SelectedAlternativeID) || null,
+      }]),
+  );
+  const claimedExistingIds = new Set();
   let baseTotal = 0;
   for (const item of items) {
     const product = products.get(item.productId);
@@ -709,9 +725,25 @@ function validateItemsPricing(items, products, alternatives, auth) {
         `البديل «${alternative.AlternativeName}» للمنتج «${product.ProductName}» ليس له سعر بيع لباقة ${item.pricingTier} — حدّد سعر بيع البديل أولًا أو اختر باقة/بديلًا آخر`,
       ), { statusCode: 400, code: 'ALTERNATIVE_NO_SALE_PRICE' });
     }
-    if (!canGoBelowBase && basePrice > 0 && money(item.unitPrice) < money(basePrice)) {
+    const existing = item.quotationDetailId > 0
+      && !claimedExistingIds.has(item.quotationDetailId)
+      ? existingById.get(item.quotationDetailId)
+      : null;
+    if (item.quotationDetailId > 0) {
+      claimedExistingIds.add(item.quotationDetailId);
+    }
+    const unchangedExistingBelowBase = existing != null
+      && existing.productId === item.productId
+      && existing.pricingTier === normalizeTier(item.pricingTier)
+      && existing.selectedAlternativeId
+        === (item.selectedAlternativeId || null)
+      && money(existing.unitPrice) < money(basePrice)
+      && money(item.unitPrice) >= money(existing.unitPrice);
+    if (!canGoBelowBase && basePrice > 0
+      && money(item.unitPrice) < money(basePrice)
+      && !unchangedExistingBelowBase) {
       throw Object.assign(new Error(
-        `سعر «${alternative?.AlternativeName || product.ProductName}» (${money(item.unitPrice)} ج) أقل من حد السعر الأساسي لباقته (${money(basePrice)} ج) — النزول تحت الأساسي للأدمن ومدير الحسابات فقط`,
+        `سعر «${alternative?.AlternativeName || product.ProductName}» (${money(item.unitPrice)} ج) أقل من حد السعر الأساسي لباقته (${money(basePrice)} ج) — النزول تحت الأساسي للأدمن ومدير الحسابات فقط، والسطر القائم تحت الأساسي يبقى بسعره دون تخفيض`,
       ), {
         statusCode: 403,
         code: 'BASE_PRICE_FLOOR',
@@ -723,13 +755,14 @@ function validateItemsPricing(items, products, alternatives, auth) {
   return money(baseTotal);
 }
 
-function calculateQuotationTotals(data, items, products, alternatives, auth) {
+function calculateQuotationTotals(data, items, products, alternatives, auth, existingItems = []) {
   const totalAmount = money(items.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0));
   let discountAmount = data.discountAmount != null
     ? numberValue(data.discountAmount)
     : totalAmount * numberValue(data.discountPercentage) / 100;
   discountAmount = money(roundDiscountToNearest100(discountAmount));
-  const baseTotal = validateItemsPricing(items, products, alternatives, auth);
+  const baseTotal = validateItemsPricing(
+    items, products, alternatives, auth, existingItems);
   const { allowedDiscount } = discountAuthority(totalAmount, baseTotal, auth);
   if (discountAmount > allowedDiscount + 0.001) {
     throw Object.assign(new Error(
@@ -785,8 +818,21 @@ async function saveQuotation(id, data, auth) {
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
     const { products, alternatives } = await loadProductMaps(transaction, items);
-    const totals = calculateQuotationTotals(data, items, products, alternatives, auth);
     let quotationId = intValue(id);
+    // بنود العرض القائمة من الخادم نفسه (لا من جسم الطلب) حتى
+    // لا يُعفى من حد الأساسي إلا سطر قائم فعلًا بهذا العرض.
+    let existingItems = [];
+    if (quotationId > 0) {
+      const existingResult = await transaction.request()
+        .input('id', sql.Int, quotationId)
+        .query(`SELECT QuotationDetailID, ProductID, Quantity, UnitPrice,
+                       SelectedAlternativeID, PricingTier
+                FROM QuotationDetails WITH (UPDLOCK, HOLDLOCK)
+                WHERE QuotationID = @id`);
+      existingItems = existingResult.recordset;
+    }
+    const totals = calculateQuotationTotals(
+      data, items, products, alternatives, auth, existingItems);
     let oldHeader = null;
     let acceptanceVoided = false;
     let status = String(data.status || 'Draft');
