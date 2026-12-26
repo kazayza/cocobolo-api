@@ -5,7 +5,8 @@
 //  وLeadsCRM وCustomerInteractions وContactStatus وCRM_Tasks.
 //  أسماء الأعمدة الفيزيائية كما في EF (حساسية حالة الأحرف):
 //  OpportunityID وPartyID وEmployeeID وStageID وSourceID وStatusID
-//  وLeadId وLeadInteractionId وEmployeeId (في LeadInteractions).
+//  وLeadId وLeadInteractionId وEmployeeId (في LeadInteractions)،
+//  بينما عمود الليد في CRM_Tasks هو LeadID (حالة أحرف مختلفة).
 //  TaskScope قيمه: Opportunity/Lead/General/Recovery فقط.
 //  كل القيم مُعامَلة — لا دمج نصي لمدخلات العميل أبدًا.
 // ════════════════════════════════════════════════════════════════════
@@ -372,7 +373,7 @@ async function calendarEvents({ monthStart, monthEnd, employeeId, accessFrom }) 
         t.TaskID AS taskId,
         CAST(1 AS BIT) AS isLeadTask,
         NULL AS opportunityId,
-        t.LeadId AS leadId,
+        t.LeadID AS leadId,
         NULL AS partyId,
         l.FullName AS clientName,
         l.Phone AS phone,
@@ -385,9 +386,9 @@ async function calendarEvents({ monthStart, monthEnd, employeeId, accessFrom }) 
         e.FullName AS assignedToName,
         t.TaskScope AS taskScope
       FROM CRM_Tasks t
-      INNER JOIN LeadsCRM l ON l.LeadId = t.LeadId
+      INNER JOIN LeadsCRM l ON l.LeadId = t.LeadID
       LEFT JOIN Employees e ON e.EmployeeID = t.AssignedTo
-      WHERE t.IsActive = 1 AND t.LeadId IS NOT NULL AND t.TaskScope = 'Lead'
+      WHERE t.IsActive = 1 AND t.LeadID IS NOT NULL AND t.TaskScope = 'Lead'
         ${accessClause('t.CreatedAt')}
         ${empClause('t.AssignedTo')}
     ) events
