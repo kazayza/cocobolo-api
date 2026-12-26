@@ -39,6 +39,92 @@ function roundDiscountToNearest100(amount) {
   return units * 100;
 }
 
+// ── التسعير التجاري (بند بيومى 4) ────────────────────────────────
+// سعر بيع المنتج = تكلفة الباقة/الفئة المختارة له (أو بديله المعتمد)
+// + النسبة، مقربًا لأقرب 100 (النصف إلى أعلى كما يحسبها الإنسان:
+// 1050 تصبح 1100)، والإجمالي النهائي مقرب لأقرب 100 أيضًا.
+// النسب الجاهزة 10/15/20/25/30/35% واليدوية حتى 35% كحد أقصى.
+const COMMERCIAL_PRICING_PRESETS = [10, 15, 20, 25, 30, 35];
+const COMMERCIAL_PRICING_MAX_PERCENT = 35;
+
+function roundToNearest100(amount) {
+  return Math.round(Math.max(0, numberValue(amount)) / 100) * 100;
+}
+
+function normalizeCommercialPercent(value) {
+  const percent = Number(value);
+  if (!Number.isFinite(percent) || percent <= 0
+    || percent > COMMERCIAL_PRICING_MAX_PERCENT) {
+    throw Object.assign(
+      new Error(`نسبة التسعير التجاري يجب أن تكون أكبر من صفر وحتى ${COMMERCIAL_PRICING_MAX_PERCENT}%`),
+      { statusCode: 400 },
+    );
+  }
+  return Math.round(percent * 100) / 100;
+}
+
+// حساب نقي قابل للاختبار: بنود تحمل تكلفتها المحسومة سلفًا حسب
+// الفئة/الباقة المختارة لكل منتج. الخصم القائم يبقى كما هو ما لم
+// يتجاوز الإجمالي الجديد؛ وتقريب الإجمالي النهائي لأقرب 100 يُمتص
+// في الخصم حتى تبقى المعادلة: الإجمالي − الخصم = النهائي.
+function computeCommercialPricing(items, percent, discountAmount = 0) {
+  const pct = normalizeCommercialPercent(percent);
+  const pricedItems = (Array.isArray(items) ? items : []).map((item) => {
+    const unitCost = money(item.unitCost);
+    const quantity = numberValue(item.quantity);
+    const unitPrice = roundToNearest100(unitCost * (1 + pct / 100));
+    return {
+      ...item,
+      unitCost,
+      quantity,
+      unitPrice,
+      lineTotal: money(quantity * unitPrice),
+    };
+  });
+  const totalAmount = roundToNearest100(
+    pricedItems.reduce((sum, item) => sum + item.lineTotal, 0),
+  );
+  let discount = money(Math.max(0, numberValue(discountAmount)));
+  if (discount > totalAmount) {
+    throw Object.assign(
+      new Error('الخصم الحالي أكبر من إجمالي العرض بعد التسعير التجاري — قلّل الخصم أولًا ثم أعد التسعير'),
+      { statusCode: 400 },
+    );
+  }
+  const grandTotal = roundToNearest100(totalAmount - discount);
+  discount = money(totalAmount - grandTotal);
+  return { percent: pct, items: pricedItems, totalAmount, discountAmount: discount, grandTotal };
+}
+
+// عمود النسبة على عرض السعر نفسه فقط — لا مكان موجودًا له في
+// المخطط الحالي، فيُنشأ مرة واحدة بشكل idempotent عند أول تطبيق
+// (COL_LENGTH قبل ALTER كما في pricing.queries)، ولا يُلمس أي عرض
+// قديم: قيمته NULL حتى يُسعَّر تجاريًا صراحة.
+let commercialPricingColumnKnown = null;
+async function hasCommercialPricingColumn(pool) {
+  if (commercialPricingColumnKnown != null) return commercialPricingColumnKnown;
+  try {
+    const result = await pool.request().query(
+      "SELECT COL_LENGTH('dbo.Quotations', 'CommercialPricingPercent') AS ColumnLength",
+    );
+    commercialPricingColumnKnown = result.recordset[0]?.ColumnLength != null;
+  } catch (_) {
+    // فحص المخطط لا يكسر مسارات قائمة (حفظ/تكاليف) إن تعذّر.
+    return false;
+  }
+  return commercialPricingColumnKnown;
+}
+
+async function ensureCommercialPricingColumn(pool) {
+  if (await hasCommercialPricingColumn(pool)) return;
+  await pool.request().query(`
+    IF COL_LENGTH('dbo.Quotations', 'CommercialPricingPercent') IS NULL
+      ALTER TABLE dbo.Quotations
+        ADD CommercialPricingPercent DECIMAL(5, 2) NULL;
+  `);
+  commercialPricingColumnKnown = true;
+}
+
 // أسماء الحالات بالعربية — DTOS/QuotationDto.cs:242 (QuotationStatuses.All)
 const STATUS_TEXT = {
   Draft: 'مسودة',
@@ -626,35 +712,40 @@ async function saveQuotation(id, data, auth) {
       // (ProductId, Quantity, UnitPrice مقربًا لمنزلتين, SelectedAlternativeId ?? 0,
       // الفئة بعد التطبيع) أو الخصم أو الإجمالي يُبطل القبول عند الحفظ.
       acceptanceVoided = false;
+      const storedResult = await transaction.request()
+        .input('qid', sql.Int, quotationId)
+        .query(`SELECT ProductID, Quantity, UnitPrice, SelectedAlternativeID, PricingTier
+                FROM QuotationDetails WHERE QuotationID = @qid`);
+      const signature = (row) => [
+        intValue(row.productId),
+        numberValue(row.quantity),
+        money(row.unitPrice),
+        intValue(row.selectedAlternativeId) || 0,
+        normalizeTier(row.pricingTier),
+      ];
+      const sortSignatures = (list) => list.sort((a, b) =>
+        a[0] - b[0] || a[3] - b[3] || a[2] - b[2] || a[1] - b[1]
+        || String(a[4]).localeCompare(String(b[4])));
+      const incomingSignatures = sortSignatures(items.map((item) => signature({
+        productId: item.productId, quantity: item.quantity, unitPrice: item.unitPrice,
+        selectedAlternativeId: item.selectedAlternativeId, pricingTier: item.pricingTier,
+      })));
+      const storedSignatures = sortSignatures(storedResult.recordset.map((row) => signature({
+        productId: row.ProductID, quantity: row.Quantity, unitPrice: row.UnitPrice,
+        selectedAlternativeId: row.SelectedAlternativeID, pricingTier: row.PricingTier,
+      })));
+      const itemsChanged = JSON.stringify(incomingSignatures) !== JSON.stringify(storedSignatures);
       if (String(oldHeader.Status || '') === 'Accepted') {
-        const storedResult = await transaction.request()
-          .input('qid', sql.Int, quotationId)
-          .query(`SELECT ProductID, Quantity, UnitPrice, SelectedAlternativeID, PricingTier
-                  FROM QuotationDetails WHERE QuotationID = @qid`);
-        const signature = (row) => [
-          intValue(row.productId),
-          numberValue(row.quantity),
-          money(row.unitPrice),
-          intValue(row.selectedAlternativeId) || 0,
-          normalizeTier(row.pricingTier),
-        ];
-        const sortSignatures = (list) => list.sort((a, b) =>
-          a[0] - b[0] || a[3] - b[3] || a[2] - b[2] || a[1] - b[1]
-          || String(a[4]).localeCompare(String(b[4])));
-        const incomingSignatures = sortSignatures(items.map((item) => signature({
-          productId: item.productId, quantity: item.quantity, unitPrice: item.unitPrice,
-          selectedAlternativeId: item.selectedAlternativeId, pricingTier: item.pricingTier,
-        })));
-        const storedSignatures = sortSignatures(storedResult.recordset.map((row) => signature({
-          productId: row.ProductID, quantity: row.Quantity, unitPrice: row.UnitPrice,
-          selectedAlternativeId: row.SelectedAlternativeID, pricingTier: row.PricingTier,
-        })));
-        const itemsChanged = JSON.stringify(incomingSignatures) !== JSON.stringify(storedSignatures);
         const discountChanged = money(totals.discountAmount) !== money(oldHeader.DiscountAmount ?? 0);
         const totalChanged = money(totals.totalAmount) !== money(oldHeader.TotalAmount);
         acceptanceVoided = itemsChanged || discountChanged || totalChanged;
         if (acceptanceVoided) status = 'Draft';
       }
+      // تعديل يدوي لاحق في البنود/الأسعار يُسقط نسبة التسعير التجاري
+      // حتى لا تظهر نسبة لم تعد تصف الأسعار الحالية.
+      const clearCommercialPercent = itemsChanged
+        && oldHeader.CommercialPricingPercent != null
+        && await hasCommercialPricingColumn(pool);
 
       await transaction.request()
         .input('id', sql.Int, quotationId)
@@ -678,6 +769,7 @@ async function saveQuotation(id, data, auth) {
             [pricingType] = @pricingType, TotalAmount = @total,
             DiscountAmount = @discount, GrandTotal = @grand,
             Notes = @notes, Status = @status
+            ${clearCommercialPercent ? ', CommercialPricingPercent = NULL' : ''}
             ${acceptanceVoided ? `, AcceptedAt = NULL, AcceptedBy = NULL,
             RejectedAt = NULL, RejectedBy = NULL, RejectionReason = NULL` : ''}
           WHERE QuotationID = @id
@@ -1004,9 +1096,143 @@ async function updateQuotationItemCosts(id, updates, username) {
         `);
       changed.push(detail.AlternativeName || detail.ProductName);
     }
+    if (changed.length && await hasCommercialPricingColumn(pool)) {
+      // تغيّرت التكلفة التي بُنيت عليها النسبة — تُسقط حتى لا تصف
+      // أسعارًا لم تعد ناتجة عنها.
+      await transaction.request()
+        .input('id', sql.Int, id)
+        .query('UPDATE Quotations SET CommercialPricingPercent = NULL WHERE QuotationID = @id');
+    }
     await writeAudit(transaction, 'CostUpdate', id, null, { Changed: changed }, username);
     await transaction.commit();
     return changed;
+  } catch (error) {
+    try { await transaction.rollback(); } catch (_) {}
+    throw error;
+  }
+}
+
+// تطبيق التسعير التجاري على عرض قائم: يعيد تسعير كل منتج من تكلفة
+// باقة/فئة اختياره (أو بديله المعتمد) بالنسبة المطلوبة، ويحفظ
+// النسبة على العرض نفسه فقط. الأسعار الجديدة في UnitPrice وإجماليات
+// الترويسة — فيحملها التحويل لفاتورة كما هي دون أي تغيير في مساره.
+// عرض مقبول يُعاد مسودة (تعديل مالي يُبطل القبول كحفظ النموذج)،
+// والمحوّل لفاتورة مرفوض، والقديم الذي لم يُسعَّر لا يُلمس أبدًا.
+async function applyCommercialPricing(id, percent, auth) {
+  const pct = normalizeCommercialPercent(percent);
+  const pool = await connectDB();
+  await ensureCommercialPricingColumn(pool);
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  try {
+    const currentResult = await transaction.request()
+      .input('id', sql.Int, id)
+      .query('SELECT * FROM Quotations WITH (UPDLOCK, HOLDLOCK) WHERE QuotationID = @id');
+    const quotation = currentResult.recordset[0];
+    if (!quotation) throw Object.assign(new Error('عرض السعر غير موجود'), { statusCode: 404 });
+    if (quotation.InvoiceID != null || String(quotation.Status || '') === 'Converted') {
+      throw Object.assign(new Error('لا يمكن تسعير عرض تم تحويله لفاتورة'), { statusCode: 400 });
+    }
+
+    const detailsResult = await transaction.request()
+      .input('id', sql.Int, id)
+      .query(`SELECT QuotationDetailID, ProductID, Quantity, UnitPrice,
+                     SelectedAlternativeID, PricingTier
+              FROM QuotationDetails WHERE QuotationID = @id
+              ORDER BY QuotationDetailID`);
+    const details = detailsResult.recordset;
+    if (!details.length) {
+      throw Object.assign(new Error('عرض السعر لا يحتوي أصنافاً'), { statusCode: 400 });
+    }
+    const items = normalizeItems(details.map((row) => ({
+      quotationDetailId: row.QuotationDetailID,
+      productId: row.ProductID,
+      quantity: row.Quantity,
+      unitPrice: row.UnitPrice,
+      pricingTier: row.PricingTier,
+      selectedAlternativeId: row.SelectedAlternativeID,
+    })));
+    const { products, alternatives } = await loadProductMaps(transaction, items);
+
+    const costedItems = items.map((item) => {
+      const product = products.get(item.productId);
+      const alternative = item.selectedAlternativeId
+        ? alternatives.get(item.selectedAlternativeId)
+        : null;
+      return {
+        quotationDetailId: item.quotationDetailId,
+        productId: item.productId,
+        productName: alternative?.AlternativeName || product.ProductName,
+        pricingTier: item.pricingTier,
+        selectedAlternativeId: item.selectedAlternativeId,
+        quantity: item.quantity,
+        unitCost: getItemCost(item, product, alternative),
+        previousUnitPrice: money(item.unitPrice),
+      };
+    });
+    const missingCost = costedItems.filter((item) => !(item.unitCost > 0));
+    if (missingCost.length) {
+      throw Object.assign(new Error(
+        `لا توجد تكلفة مسجلة للباقة المختارة في: ${missingCost.map((item) => item.productName).join('، ')} — حدّث التكلفة أولًا ثم أعد التسعير`,
+      ), { statusCode: 400 });
+    }
+
+    const priced = computeCommercialPricing(costedItems, pct, quotation.DiscountAmount || 0);
+    for (const item of priced.items) {
+      await transaction.request()
+        .input('detailId', sql.Int, item.quotationDetailId)
+        .input('quotationId', sql.Int, id)
+        .input('unitPrice', sql.Decimal(18, 2), item.unitPrice)
+        .query(`UPDATE QuotationDetails SET UnitPrice = @unitPrice
+                WHERE QuotationDetailID = @detailId AND QuotationID = @quotationId`);
+    }
+
+    const acceptanceVoided = String(quotation.Status || '') === 'Accepted';
+    await transaction.request()
+      .input('id', sql.Int, id)
+      .input('percent', sql.Decimal(5, 2), priced.percent)
+      .input('total', sql.Decimal(18, 2), priced.totalAmount)
+      .input('discount', sql.Decimal(18, 2), priced.discountAmount)
+      .input('grand', sql.Decimal(18, 2), priced.grandTotal)
+      .query(`
+        UPDATE Quotations SET
+          CommercialPricingPercent = @percent,
+          TotalAmount = @total, DiscountAmount = @discount,
+          GrandTotal = @grand
+          ${acceptanceVoided ? `, Status = 'Draft', AcceptedAt = NULL,
+          AcceptedBy = NULL, RejectedAt = NULL, RejectedBy = NULL,
+          RejectionReason = NULL` : ''}
+        WHERE QuotationID = @id
+      `);
+    if (acceptanceVoided) {
+      await writeAudit(
+        transaction, 'VoidAccept', id,
+        { Status: 'Accepted' },
+        { Status: 'Draft', Reason: 'CommercialPricing' },
+        auth.username,
+      );
+    }
+    await writeAudit(transaction, 'CommPrice', id, {
+      CommercialPricingPercent: quotation.CommercialPricingPercent ?? null,
+      TotalAmount: quotation.TotalAmount,
+      DiscountAmount: quotation.DiscountAmount,
+      GrandTotal: quotation.GrandTotal,
+    }, {
+      CommercialPricingPercent: priced.percent,
+      TotalAmount: priced.totalAmount,
+      DiscountAmount: priced.discountAmount,
+      GrandTotal: priced.grandTotal,
+    }, auth.username);
+    await transaction.commit();
+    return {
+      quotationId: Number(id),
+      percent: priced.percent,
+      totalAmount: priced.totalAmount,
+      discountAmount: priced.discountAmount,
+      grandTotal: priced.grandTotal,
+      acceptanceVoided,
+      items: priced.items,
+    };
   } catch (error) {
     try { await transaction.rollback(); } catch (_) {}
     throw error;
@@ -1593,6 +1819,8 @@ async function getPublicQuotation(id) {
   delete publicQuote.RejectedBy;
   delete publicQuote.AcceptedBy;
   delete publicQuote.advances;
+  // نسبة التسعير التجاري داخلية تمامًا — لا تصل للعميل بالرابط العام.
+  delete publicQuote.CommercialPricingPercent;
   for (const item of publicQuote.details || []) {
     delete item.PurchasePriceCClass;
     delete item.PurchasePrice;
@@ -1616,7 +1844,15 @@ module.exports = {
   changeQuotationStatus,
   deleteQuotation,
   updateQuotationItemCosts,
+  applyCommercialPricing,
   convertQuotationToInvoice,
   resolveQuotationConvertOptions,
   getPublicQuotation,
+  // دوال نقية تُصدَّر للاختبارات فقط
+  _test: {
+    COMMERCIAL_PRICING_PRESETS,
+    roundToNearest100,
+    normalizeCommercialPercent,
+    computeCommercialPricing,
+  },
 };

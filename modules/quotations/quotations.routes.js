@@ -93,6 +93,16 @@ router.put(
   requirePolicy(quotationPolicy.canEditCost, 'تعديل التكاليف متاح لدور المصنع فقط'),
   quotationsController.saveCosts,
 );
+// التسعير التجاري: الأدمن ومدير الحسابات فقط، والمنع من الخادم.
+router.post(
+  '/:id/commercial-pricing',
+  authenticate,
+  requirePolicy(
+    quotationPolicy.canCommercialPricing,
+    'التسعير التجاري متاح للأدمن ومدير الحسابات فقط',
+  ),
+  quotationsController.applyCommercialPricing,
+);
 router.post(
   '/:id/request-pricing',
   authenticate,

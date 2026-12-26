@@ -27,6 +27,7 @@ function capabilities(auth) {
     canViewSalePrices: policy.quotations.canViewSalePrices(auth),
     canConvert: policy.quotations.canConvert(auth),
     canApproveDiscount: policy.quotations.canApproveDiscount(auth),
+    canCommercialPricing: policy.quotations.canCommercialPricing(auth),
     canExport: policy.quotations.canExport(auth),
     isCostOnlyViewer: policy.quotations.isCostOnlyViewer(auth),
   };
@@ -87,6 +88,11 @@ function scopeQuotation(quotation, auth) {
   const canCost = policy.quotations.canViewCost(auth);
   const canSale = policy.quotations.canViewSalePrices(auth);
   scoped.PricesMasked = !canSale;
+  // نسبة التسعير التجاري للأدمن ومدير الحسابات فقط — تُحذف من
+  // الاستجابة نفسها لغيرهما (مبيعات وغيرها) لا تُخفى في الواجهة فقط.
+  if (!policy.quotations.canCommercialPricing(auth)) {
+    delete scoped.CommercialPricingPercent;
+  }
   scoped.capabilities = capabilities(auth);
   scoped.publicUrl = buildPublicUrl(quotation);
 
@@ -129,6 +135,7 @@ function scopeListRow(row, auth) {
   const canCost = policy.quotations.canViewCost(auth);
   const canSale = policy.quotations.canViewSalePrices(auth);
   scoped.PricesMasked = !canSale;
+  delete scoped.CommercialPricingPercent;
   if (!canCost) delete scoped.TotalCost;
   if (!canSale) {
     scoped.TotalAmount = 0;
@@ -410,6 +417,42 @@ async function saveCosts(req, res) {
   }
 }
 
+async function applyCommercialPricing(req, res) {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const quotation = await assertQuotationAccess(id, req.auth);
+    const result = await quotationsQueries.applyCommercialPricing(
+      id,
+      req.body?.percent,
+      req.auth,
+    );
+    let message = `تم تطبيق التسعير التجاري بنسبة ${result.percent}%`;
+    if (result.acceptanceVoided) {
+      message += '. تنبيه: كان العرض «مقبولًا» فأُعيد إلى «مسودة» وأُلغي قبول العميل السابق — أعد إرساله وانتظر قبولًا جديدًا قبل التحويل لفاتورة.';
+      const creator = quotation.CreatedBy;
+      if (creator && String(creator).toLowerCase() !== String(req.auth.username).toLowerCase()) {
+        try {
+          await notificationsQueries.createNotification({
+            title: '↩️ أُلغي قبول عرض سعر — تسعير تجاري',
+            message: `تم تطبيق تسعير تجاري على عرض السعر ${quotation.ReferenceNumber || `#${id}`} وهو بحالة «مقبول» بواسطة ${req.auth.username}، فأُعيد تلقائيًا إلى «مسودة» وأُلغي قبول العميل السابق. يلزم إعادة الإرسال وقبول العميل من جديد قبل التحويل لفاتورة.`,
+            recipientUser: creator,
+            createdBy: req.auth.username,
+            formName: 'quotations',
+            relatedTable: 'Quotations',
+            relatedId: id,
+          });
+        } catch (notifyError) {
+          console.error('commercial pricing void-accept notify:', notifyError.message);
+        }
+      }
+    }
+    return res.json({ success: true, data: result, message });
+  } catch (error) {
+    console.error('quotations.applyCommercialPricing:', error);
+    return errorResponse(res, error.message || 'فشل تطبيق التسعير التجاري', error.statusCode || 500, error.message);
+  }
+}
+
 async function requestPricing(req, res) {
   try {
     const quotation = await assertQuotationAccess(
@@ -631,6 +674,7 @@ module.exports = {
   changeStatus,
   remove,
   saveCosts,
+  applyCommercialPricing,
   requestPricing,
   requestDiscount,
   convertToInvoice,

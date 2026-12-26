@@ -224,6 +224,10 @@ const quotations = {
   canApproveDiscount: (a) => roles.admin(a)
     || roles.accountManager(a)
     || roles.salesManager(a),
+  // التسعير التجاري (بند بيومى 4): الأدمن ومدير الحسابات فقط — لا
+  // مبيعات ولا مدير مبيعات ولا محاسب، ولا مطالبة شاشة تعوّض الدور.
+  // النسبة نفسها لا تصل إلا لهذين الدورين (تُحذف من الاستجابة لغيرهما).
+  canCommercialPricing: (a) => roles.admin(a) || roles.accountManager(a),
   canExport: (a) => quotations.canView(a) && !quotations.isCostOnlyViewer(a),
 };
 
