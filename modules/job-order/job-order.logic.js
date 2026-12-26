@@ -448,24 +448,32 @@ function clientChangeNotice({ partyId, invoiceId, partyName, text, recipients })
 }
 
 // ─── تعيين/تغيير مهندس التنفيذ (بند بيومى 2) ─────────────────
-// قبل اعتماد العميل: مهندس التصميم صاحب المقعد يضيف أو يغيّر.
-// بعد اعتماد العميل: التغيير لمدير المصنع أو الأدمن فقط، ويبقى
-// التعيين الأول ممكنًا إن لم يوجد مهندس تنفيذ أصلًا (لصاحب مقعد
-// التصميم أو مدير المصنع أو الأدمن). السبب إلزامي في الحالتين،
-// والفرض هنا في الخادم لا بإخفاء زر في الواجهة.
+// الأدمن ومدير المصنع يعيّنان ويغيّران دائمًا، قبل اعتماد
+// العميل وبعده. قبل الاعتماد أيضًا: مهندس التصميم المسند
+// يعيّن/يغيّر، ومهندس التنفيذ الحالي يحوّل لغيره. بعد الاعتماد:
+// التغيير للأدمن ومدير المصنع فقط، ويبقى التعيين الأول ممكنًا
+// لمهندس التصميم المسند إن لم يوجد مهندس تنفيذ أصلًا. السبب
+// إلزامي في كل الحالات، والفرض هنا في الخادم لا بإخفاء زر.
 function isDesignSeat(auth, seats = {}) {
   return auth?.employeeId != null
     && seats.designEmployeeId != null
     && Number(auth.employeeId) === Number(seats.designEmployeeId);
 }
 
+function isExecutionSeat(auth, seats = {}) {
+  return auth?.employeeId != null
+    && seats.executionEmployeeId != null
+    && Number(auth.employeeId) === Number(seats.executionEmployeeId);
+}
+
 function canAssignExecution({ auth, seats = {}, clientApproved }) {
+  const managerOrAdmin = policy.jobOrder.canAssignExecutionByRole(auth);
+  if (managerOrAdmin) return true;
   const designSeat = isDesignSeat(auth, seats);
-  const managerOrAdmin = policy.jobOrder.canChangeExecutionAfterClientApproval(auth);
   const hasExecution = seats.executionEmployeeId != null;
-  if (!clientApproved) return designSeat;
-  if (!hasExecution) return designSeat || managerOrAdmin;
-  return managerOrAdmin;
+  if (!clientApproved) return designSeat || isExecutionSeat(auth, seats);
+  if (!hasExecution) return designSeat;
+  return false;
 }
 
 function assignExecutionVerdict({
@@ -485,7 +493,12 @@ function assignExecutionVerdict({
       return fail(
         'بعد اعتماد العميل، تغيير مهندس التنفيذ لمدير المصنع أو الأدمن فقط.', 403);
     }
-    return fail('تعيين مهندس التنفيذ لمهندس التصميم صاحب المقعد.', 403);
+    if (clientApproved) {
+      return fail(
+        'التعيين الأول لمهندس التنفيذ بعد اعتماد العميل للأدمن أو مدير المصنع أو مهندس التصميم المسند فقط.', 403);
+    }
+    return fail(
+      'تعيين أو تغيير مهندس التنفيذ قبل اعتماد العميل للأدمن أو مدير المصنع أو مهندس التصميم المسند أو مهندس التنفيذ الحالي فقط.', 403);
   }
   return { ok: true, isChange, reason: text.slice(0, 1000) };
 }
@@ -1046,6 +1059,7 @@ module.exports = {
   clientChangeNotice,
   concernedNotice,
   isDesignSeat,
+  isExecutionSeat,
   canAssignExecution,
   assignExecutionVerdict,
   executionAssignNotice,

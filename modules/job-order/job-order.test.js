@@ -330,7 +330,7 @@ test('صور العينة: نوع وحجم ومحتوى', () => {
 });
 
 // ─── تعيين/تغيير مهندس التنفيذ (بند بيومى 2) ─────────────────
-test('قبل اعتماد العميل التعيين والتغيير لصاحب مقعد التصميم فقط', () => {
+test('قبل اعتماد العميل: التصميم المسند والتنفيذ الحالي والأدمن ومدير المصنع', () => {
   const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
   const design = auth('DesignEngineer', 10);
   assert.equal(logic.canAssignExecution(
@@ -338,16 +338,46 @@ test('قبل اعتماد العميل التعيين والتغيير لصاح�
   assert.equal(logic.assignExecutionVerdict({
     auth: design, seats, clientApproved: false, employeeId: 21, reason: 'ضغط شغل',
   }).ok, true);
-  // مهندس تصميم آخر ليس صاحب المقعد
+  // مهندس التنفيذ الحالي يحوّل لغيره قبل الاعتماد
   assert.equal(logic.assignExecutionVerdict({
-    auth: auth('DesignEngineer', 11), seats, clientApproved: false,
-    employeeId: 21, reason: 'سبب',
-  }).status, 403);
-  // مدير المصنع والأدمن لا يغيّران قبل الاعتماد من هذا المسار
-  for (const role of ['FactoryManager', 'Admin', 'Sales']) {
-    assert.equal(logic.canAssignExecution(
-      { auth: auth(role), seats, clientApproved: false }), false, role);
+    auth: auth('ExecutionEngineer', 20), seats, clientApproved: false,
+    employeeId: 21, reason: 'تحويل لضغط شغل',
+  }).ok, true);
+  // مهندسا تصميم/تنفيذ آخران ليسا صاحبي المقعدين
+  for (const actor of [auth('DesignEngineer', 11), auth('ExecutionEngineer', 21)]) {
+    assert.equal(logic.assignExecutionVerdict({
+      auth: actor, seats, clientApproved: false, employeeId: 22, reason: 'سبب',
+    }).status, 403, actor.role);
   }
+  // الأدمن ومدير المصنع يعيّنان ويغيّران دائمًا ولو قبل الاعتماد
+  for (const role of ['FactoryManager', 'Admin']) {
+    assert.equal(logic.canAssignExecution(
+      { auth: auth(role), seats, clientApproved: false }), true, role);
+    assert.equal(logic.assignExecutionVerdict({
+      auth: auth(role), seats, clientApproved: false,
+      employeeId: 21, reason: 'إعادة توزيع',
+    }).ok, true, role);
+    // والتعيين الأول قبل الاعتماد عند خلو المقعد أيضًا
+    assert.equal(logic.canAssignExecution({
+      auth: auth(role),
+      seats: { designEmployeeId: 10, executionEmployeeId: null },
+      clientApproved: false,
+    }), true, role);
+  }
+  assert.equal(logic.canAssignExecution(
+    { auth: auth('Sales'), seats, clientApproved: false }), false);
+  assert.equal(logic.canAssignExecution(
+    { auth: auth('ProductionManager'), seats, clientApproved: false }), false);
+});
+
+test('بعد اعتماد العميل مهندس التنفيذ الحالي لا يحوّل بنفسه', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  const verdict = logic.assignExecutionVerdict({
+    auth: auth('ExecutionEngineer', 20), seats, clientApproved: true,
+    employeeId: 21, reason: 'تحويل',
+  });
+  assert.equal(verdict.status, 403);
+  assert.match(verdict.message, /مدير المصنع أو الأدمن/);
 });
 
 test('بعد اعتماد العميل التغيير لمدير المصنع أو الأدمن فقط', () => {

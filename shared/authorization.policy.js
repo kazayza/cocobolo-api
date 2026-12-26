@@ -339,12 +339,14 @@ const jobOrder = {
   // على الخادم قبل أي استعلام بحث أو بناء ورقة.
   canSelectSheetProducts: (a) => roles.admin(a)
     || roles.accountManager(a),
-  // تغيير مهندس التنفيذ بعد اعتماد العميل: مدير المصنع أو
-  // الأدمن فقط (بند بيومى 2). قبل الاعتماد لصاحب مقعد التصميم،
-  // والتعيين الأول بعد الاعتماد يبقى ممكنًا — الفحص الصفي
-  // والحالة في job-order.logic/المتحكم.
-  canChangeExecutionAfterClientApproval: (a) => roles.admin(a)
+  // تعيين/تغيير مهندس التنفيذ بالأدوار (بند بيومى 2): الأدمن
+  // ومدير المصنع دائمًا، قبل اعتماد العميل وبعده. مهندس التصميم
+  // المسند ومهندس التنفيذ الحالي فحصان صفيان بحالة الاعتماد في
+  // job-order.logic/المتحكم.
+  canAssignExecutionByRole: (a) => roles.admin(a)
     || roles.factoryManager(a),
+  // الاسم القديم باقٍ مرادفًا حتى لا ينكسر أي مستدعٍ خارجي.
+  canChangeExecutionAfterClientApproval: (a) => jobOrder.canAssignExecutionByRole(a),
   // إرسال دفعة القشرة والدهان وقرارها: _canPlan في صفحة الخطة.
   canPlanSample: (a) => roles.admin(a) || roles.productionManager(a),
   // تسليم العينة بالأدوار (صفحة الخطة) — والمسؤول فحص صفي.
