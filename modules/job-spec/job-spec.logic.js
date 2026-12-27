@@ -49,6 +49,7 @@ function permissionsFor(auth) {
     canAsk: policy.canAsk(auth),
     canAnswer: policy.canAnswer(auth),
     canPrice: policy.canPrice(auth),
+    canProposeAlternative: policy.canProposeAlternative(auth),
     canSeeCost: policy.canSeeCost(auth),
     canSeeInvoices: policy.canSeeInvoices(auth),
     canOpenExecution: policy.canOpenExecution(auth),
@@ -164,7 +165,7 @@ function canFactoryReply({ pricingStatusId, hasOpenChangeRequest: open }) {
 function factoryReplyError(state) {
   return canFactoryReply(state)
     ? null
-    : 'التسعير والبديل ولا يمكن التسعير عند انتظار رد المصنع أو طلب تعديل مفتوح فقط.';
+    : 'التسعير ولا يمكن التسعير عند انتظار رد المصنع أو طلب تعديل مفتوح فقط.';
 }
 
 function canKeepCost(card) {

@@ -306,7 +306,8 @@ async function proposeAlternative(req, res) {
   try {
     const productId = positiveInt(req.params.productId);
     if (!productId) return errorResponse(res, 'رقم المنتج غير صالح', 400);
-    if (!(await factoryReplyGate(res, productId))) return undefined;
+    // اقتراح البديل متاح دائمًا لأدواره حتى بعد التسعير — لا بوابة
+    // حالة تسعير هنا (قاعدة بيومى)؛ الفرض بالأدوار في المسار.
     const body = {
       alternativeName: req.body?.alternativeName,
       specificationSummary: req.body?.specificationSummary,

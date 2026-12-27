@@ -1047,3 +1047,35 @@ test('بند 6: حركات الصور في رد المراجعة من أحداث
   // بوابة دخول المراجعة كما هي قبل أي بيانات
   assert.match(getReview, /canViewReview\(auth, pool\)/);
 });
+
+
+test('قص قيم المعرض لأطوال أعمدة الويب الحرفية قبل الحفظ', () => {
+  const long = 'x'.repeat(2000);
+  const row = gallery.clipImageRow({
+    kind: long, status: long, source: long, sourcePath: long,
+    fileName: long, mimeType: long, note: long,
+    actor: long, uploadedBy: long, approvedBy: long,
+  });
+  assert.equal(row.kind.length, 20);
+  assert.equal(row.status.length, 20);
+  assert.equal(row.source.length, 30);
+  assert.equal(row.sourcePath.length, 500);
+  assert.equal(row.fileName.length, 260);
+  assert.equal(row.mimeType.length, 100);
+  assert.equal(row.note.length, 1000);
+  assert.equal(row.actor.length, 100);
+  assert.equal(row.uploadedBy.length, 100);
+  assert.equal(row.approvedBy.length, 100);
+  const event = gallery.clipImageEvent({
+    kind: long, action: long, fromStatus: long, toStatus: long,
+    note: long, actor: long,
+  });
+  assert.equal(event.kind.length, 20);
+  assert.equal(event.action.length, 30);
+  assert.equal(event.fromStatus.length, 20);
+  assert.equal(event.toStatus.length, 20);
+  assert.equal(event.note.length, 1000);
+  assert.equal(event.actor.length, 100);
+  assert.equal(gallery.clip(null, 20), null);
+  assert.equal(gallery.clip('قصير', 20), 'قصير');
+});

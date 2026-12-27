@@ -22,6 +22,51 @@
 // وتُقرأ راجعًا حقل dimensions منفصلًا مع بقاء باقي الملاحظة.
 // ============================================================
 
+// أطوال أعمدة الويب الحرفية (بيومى): كل قيمة تُقصّ لطول
+// عمودها قبل الحفظ حتى لا يرفض SQL Server الصف كله.
+const COLUMN_LENGTHS = {
+  imageKind: 20, status: 20, source: 30, sourcePath: 500,
+  fileName: 260, mimeType: 100, note: 1000,
+  uploadedBy: 100, approvedBy: 100,
+  eventImageKind: 20, eventAction: 30,
+  eventFromStatus: 20, eventToStatus: 20,
+  eventNote: 1000, eventCreatedBy: 100,
+};
+
+function clip(value, max) {
+  if (value == null) return null;
+  const text = String(value);
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+function clipImageRow(row = {}) {
+  return {
+    ...row,
+    kind: clip(row.kind, COLUMN_LENGTHS.imageKind),
+    status: clip(row.status, COLUMN_LENGTHS.status),
+    source: clip(row.source, COLUMN_LENGTHS.source),
+    sourcePath: clip(row.sourcePath, COLUMN_LENGTHS.sourcePath),
+    fileName: clip(row.fileName, COLUMN_LENGTHS.fileName),
+    mimeType: clip(row.mimeType, COLUMN_LENGTHS.mimeType),
+    note: clip(row.note, COLUMN_LENGTHS.note),
+    actor: clip(row.actor, COLUMN_LENGTHS.uploadedBy),
+    uploadedBy: clip(row.uploadedBy, COLUMN_LENGTHS.uploadedBy),
+    approvedBy: clip(row.approvedBy, COLUMN_LENGTHS.approvedBy),
+  };
+}
+
+function clipImageEvent(event = {}) {
+  return {
+    ...event,
+    kind: clip(event.kind, COLUMN_LENGTHS.eventImageKind),
+    action: clip(event.action, COLUMN_LENGTHS.eventAction),
+    fromStatus: clip(event.fromStatus, COLUMN_LENGTHS.eventFromStatus),
+    toStatus: clip(event.toStatus, COLUMN_LENGTHS.eventToStatus),
+    note: clip(event.note, COLUMN_LENGTHS.eventNote),
+    actor: clip(event.actor, COLUMN_LENGTHS.eventCreatedBy),
+  };
+}
+
 const KIND = {
   Model3D: 'Model3D',
   Gallery: 'Gallery',
@@ -614,6 +659,10 @@ function planMigration({
 }
 
 module.exports = {
+  COLUMN_LENGTHS,
+  clip,
+  clipImageRow,
+  clipImageEvent,
   KIND,
   KIND_LABELS,
   STATUS,

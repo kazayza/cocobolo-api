@@ -188,7 +188,10 @@ const products = {
   // العرض هنا لأدوار ShowCost؛ الإدارة (إضافة/تعديل/حذف) factory | Account
   // (+ Admin)؛ الاعتماد/الرفض AccountManager | SalesManager (+ Admin)
   canSeeAlternatives: (a) => roles.admin(a) || roles.accountManager(a) || roles.account(a) || roles.factory(a),
-  canManageAlternatives: (a) => roles.admin(a) || roles.account(a) || roles.factory(a),
+  // قاعدة بيومى الجديدة: اقتراح/إضافة بديل دائمًا للمصنع والأدمن
+  // والمحاسب ومدير الحسابات حتى بعد التسعير؛ مدير المصنع خارجها قصدًا.
+  canManageAlternatives: (a) => roles.admin(a) || roles.accountManager(a)
+    || roles.account(a) || roles.factory(a),
   canApproveAlternatives: (a) => roles.admin(a) || roles.accountManager(a) || roles.salesManager(a),
   // إجراءات عمل التسعير — بوابة ProductService.EnsureProductWorkflow
   // في بلازور لمسارات الخدمة الخاصة (طلب تعديل بيع/تكلفة واعتماداهما):
@@ -1064,6 +1067,13 @@ const jobSpec = {
     || roles.generalManager(a),
   canPrice: (a) => roles.admin(a)
     || roles.accountManager(a)
+    || roles.factory(a),
+  // اقتراح بديل في الجوب أوردر: المصنع والأدمن والمحاسب ومدير
+  // الحسابات دائمًا حتى بعد التسعير؛ مدير المصنع خارجها قصدًا،
+  // والمحاسب يحتاج canView لفتح الشاشة (يُفرض في المسار).
+  canProposeAlternative: (a) => roles.admin(a)
+    || roles.accountManager(a)
+    || roles.account(a)
     || roles.factory(a),
   canSeeCost: (a) => roles.admin(a)
     || roles.accountManager(a)

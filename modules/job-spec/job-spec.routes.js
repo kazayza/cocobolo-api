@@ -14,6 +14,9 @@ const canView = requirePolicy(jobSpec.canView, 'ليس لديك صلاحية ع�
 const canPrice = requirePolicy(jobSpec.canPrice, 'التسعير متاح للمدير ومدير الحسابات والمصنع فقط');
 const canSeeCost = requirePolicy(jobSpec.canSeeCost, 'ورقة التكلفة غير متاحة لهذا المستخدم');
 const canAnswer = requirePolicy(jobSpec.canAnswer, 'غير مصرح لك بهذا الإجراء');
+const canProposeAlternative = requirePolicy(
+  jobSpec.canProposeAlternative,
+  'اقتراح البديل متاح للمصنع والأدمن والمحاسب ومدير الحسابات فقط');
 
 // GET /api/job-spec/customers?search=
 router.get('/customers', canView, controller.searchCustomers);
@@ -32,10 +35,13 @@ router.post('/products/:productId/pricing/no-price', canPrice, controller.saveNo
 router.post('/products/:productId/inquiries', canView, controller.addInquiry);
 router.post('/products/:productId/change-request', canAnswer, controller.requestChange);
 
-// بدائل المصنع: اقتراح بأدوار التسعير، واعتماد بالمبيعات
+// بدائل المصنع: اقتراح دائمًا للمصنع والأدمن والمحاسب ومدير
+// الحسابات حتى بعد التسعير (المحاسب يحتاج عرض الجوب أوردر)،
+// واعتماد بالمبيعات
 router.post(
   '/products/:productId/alternatives',
-  canPrice,
+  canView,
+  canProposeAlternative,
   controller.uploadAlternativeImages,
   controller.proposeAlternative
 );

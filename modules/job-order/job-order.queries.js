@@ -1074,21 +1074,22 @@ async function componentCatalogImages(pool, componentIds) {
 
 // حدث صورة واحد داخل معاملة قائمة. Action من قائمة بيومى
 // الحرفية فقط (يتحقق منها المستدعي بثوابت gallery.EVENT).
-async function insertImageEvent(transaction, {
-  jobOrderImageId = null, partyId, invoiceId, detailId,
-  componentId = null, kind, action,
-  fromStatus = null, toStatus = null, note = null, actor,
-}) {
+async function insertImageEvent(transaction, event) {
+  const {
+    jobOrderImageId = null, partyId, invoiceId, detailId,
+    componentId = null, kind, action,
+    fromStatus = null, toStatus = null, note = null, actor,
+  } = gallery.clipImageEvent(event);
   await transaction.request()
     .input('jobOrderImageId', sql.Int, jobOrderImageId)
     .input('partyId', sql.Int, partyId)
     .input('invoiceId', sql.Int, invoiceId)
     .input('detailId', sql.Int, detailId)
     .input('componentId', sql.Int, componentId)
-    .input('kind', sql.NVarChar(30), kind)
+    .input('kind', sql.NVarChar(20), kind)
     .input('action', sql.NVarChar(30), action)
-    .input('fromStatus', sql.NVarChar(30), fromStatus)
-    .input('toStatus', sql.NVarChar(30), toStatus)
+    .input('fromStatus', sql.NVarChar(20), fromStatus)
+    .input('toStatus', sql.NVarChar(20), toStatus)
     .input('note', sql.NVarChar(1000), note)
     .input('actor', sql.NVarChar(100), actor || 'System')
     .query(`
@@ -1122,6 +1123,7 @@ async function lockSlot(transaction, row) {
 // الحذف أيضًا هنا بمعناه: supersedeGalleryImage أدناه،
 // لا حذف فيزيائي يكسر السجل.
 async function insertGalleryImage(pool, row) {
+  row = gallery.clipImageRow(row);
   await requireWebGallery(pool);
   await ensureGalleryMigrated(pool, { strict: true });
   // صفوف الويب القديمة Main/Reference هي نفس خانتي
@@ -1190,16 +1192,16 @@ async function insertGalleryImage(pool, row) {
       .input('detailId', sql.Int, row.detailId)
       .input('productId', sql.Int, row.productId)
       .input('componentId', sql.Int, row.componentId ?? null)
-      .input('kind', sql.NVarChar(30), row.kind)
-      .input('status', sql.NVarChar(30), row.status || gallery.STATUS.Ready)
+      .input('kind', sql.NVarChar(20), row.kind)
+      .input('status', sql.NVarChar(20), row.status || gallery.STATUS.Ready)
       .input('versionNo', sql.Int, versionNo)
       .input('source', sql.NVarChar(30), row.source || gallery.SOURCE.Upload)
       .input('sourceRefId', sql.Int, row.sourceRefId ?? null)
-      .input('sourcePath', sql.NVarChar(1000), row.sourcePath ?? null)
-      .input('fileName', sql.NVarChar(300), row.fileName ?? null)
+      .input('sourcePath', sql.NVarChar(500), row.sourcePath ?? null)
+      .input('fileName', sql.NVarChar(260), row.fileName ?? null)
       .input('mimeType', sql.NVarChar(100), row.mimeType ?? null)
       .input('content', sql.VarBinary(sql.MAX), row.content ?? null)
-      .input('note', sql.NVarChar(2000), row.note ?? null)
+      .input('note', sql.NVarChar(1000), row.note ?? null)
       .input('actor', sql.NVarChar(100), row.actor || 'System')
       .input('approvedBy', sql.NVarChar(100), row.approvedBy ?? null)
       .query(`
@@ -1351,7 +1353,8 @@ async function approveGalleryImage(pool, invoiceId, jobOrderImageId, actor) {
     }
     await transaction.request()
       .input('jobOrderImageId', sql.Int, jobOrderImageId)
-      .input('actor', sql.NVarChar(100), actor || 'System')
+      .input('actor', sql.NVarChar(100),
+        gallery.clip(actor || 'System', gallery.COLUMN_LENGTHS.approvedBy))
       .query(`
         UPDATE dbo.JobOrderImages
         SET Status = N'Approved', ApprovedBy = @actor,
@@ -1555,29 +1558,35 @@ async function migrateLegacyGallery(pool) {
       }
       // علامة الترحيل في Note إن وُجد مسار كتالوج يُنسخ،
       // وإلا في SourcePath الفارغ؛ لا تظهر للمستخدم.
-      const noteWithMarker = insert.sourcePath
-        ? [insert.note, insert.marker].filter(Boolean).join('\n')
-        : insert.note;
+      // قصّ لأطوال أعمدة الويب مع حفظ علامة الترحيل كاملة في
+      // آخر Note حتى لا يتكرر الترحيل عند إعادة التشغيل.
+      const clippedInsert = gallery.clipImageRow(insert);
+      const markerSuffix = insert.sourcePath && insert.marker
+        ? `\n${insert.marker}` : '';
+      const noteWithMarker = markerSuffix
+        ? `${gallery.clip(insert.note || '',
+            gallery.COLUMN_LENGTHS.note - markerSuffix.length)}${markerSuffix}`
+        : clippedInsert.note;
       const result = await transaction.request()
         .input('partyId', sql.Int, insert.partyId)
         .input('invoiceId', sql.Int, insert.invoiceId)
         .input('detailId', sql.Int, insert.detailId)
         .input('productId', sql.Int, insert.productId)
         .input('componentId', sql.Int, insert.componentId)
-        .input('kind', sql.NVarChar(30), insert.kind)
-        .input('status', sql.NVarChar(30), insert.status)
+        .input('kind', sql.NVarChar(20), clippedInsert.kind)
+        .input('status', sql.NVarChar(20), clippedInsert.status)
         .input('versionNo', sql.Int, insert.versionNo)
-        .input('source', sql.NVarChar(30), insert.source)
+        .input('source', sql.NVarChar(30), clippedInsert.source)
         .input('sourceRefId', sql.Int, insert.sourceRefId)
-        .input('sourcePath', sql.NVarChar(1000),
-          insert.sourcePath || insert.marker)
-        .input('fileName', sql.NVarChar(300), insert.fileName)
-        .input('mimeType', sql.NVarChar(100), insert.mimeType)
+        .input('sourcePath', sql.NVarChar(500),
+          clippedInsert.sourcePath || insert.marker)
+        .input('fileName', sql.NVarChar(260), clippedInsert.fileName)
+        .input('mimeType', sql.NVarChar(100), clippedInsert.mimeType)
         .input('content', sql.VarBinary(sql.MAX), content)
-        .input('note', sql.NVarChar(2000), noteWithMarker)
-        .input('uploadedBy', sql.NVarChar(100), insert.uploadedBy)
+        .input('note', sql.NVarChar(1000), noteWithMarker)
+        .input('uploadedBy', sql.NVarChar(100), clippedInsert.uploadedBy)
         .input('uploadedAt', sql.DateTime2, insert.uploadedAt)
-        .input('approvedBy', sql.NVarChar(100), insert.approvedBy)
+        .input('approvedBy', sql.NVarChar(100), clippedInsert.approvedBy)
         .input('approvedAt', sql.DateTime2, insert.approvedAt)
         .input('superseded', sql.Bit, insert.superseded ? 1 : 0)
         .query(`

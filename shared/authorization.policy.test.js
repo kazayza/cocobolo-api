@@ -72,3 +72,18 @@ test('employeePenalties: لا توسيع — المحاسب و AccountsManager �
   assert.equal(policies.employeePenalties.canCreateByRole(auth('SalesManager')), false);
   assert.equal(policies.employeePenalties.canCreateByRole(auth('ProductionManager')), true);
 });
+
+
+test('alternatives: اقتراح/إضافة بديل للمصنع والأدمن والمحاسب ومدير الحسابات، ومدير المصنع خارجها', () => {
+  for (const role of ['factory', 'Admin', 'Account', 'Accountant', 'AccountManager']) {
+    assert.equal(policies.products.canManageAlternatives(auth(role)), true, role);
+    assert.equal(policies.jobSpec.canProposeAlternative(auth(role)), true, role);
+  }
+  for (const role of ['FactoryManager', 'Sales', 'SalesManager', 'ProductionManager']) {
+    assert.equal(policies.products.canManageAlternatives(auth(role)), false, role);
+    assert.equal(policies.jobSpec.canProposeAlternative(auth(role)), false, role);
+  }
+  // المحاسب لا يفتح الجوب أوردر بالدور وحده — يحتاج صلاحية العرض
+  assert.equal(policies.jobSpec.canView(auth('Accountant')), false);
+  assert.equal(policies.jobSpec.canView(auth('Accountant', ['frm_JobOrders:View'])), true);
+});
