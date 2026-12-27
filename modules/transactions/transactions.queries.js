@@ -1345,10 +1345,11 @@ async function addPayment(data) {
       .input('amount', sql.Decimal(18, 2), amount)
       .input('notes', sql.NVarChar(500), `${isSale ? 'تحصيل' : 'سداد'} فاتورة ${invoice.ReferenceNumber || ''}`)
       .input('createdBy', sql.NVarChar(50), data.createdBy)
+      .input('paymentDate', sql.DateTime, data.paymentDate || new Date())
       .query(`
         INSERT INTO CashboxTransactions
           (CashBoxID, PaymentID, ReferenceID, ReferenceType, TransactionType, Amount, TransactionDate, Notes, CreatedBy, CreatedAt)
-        VALUES (@cashBoxId, @paymentId, @transactionId, '${isSale ? 'SaleInvoice' : 'PurchaseInvoice'}', N'${isSale ? 'قبض' : 'صرف'}', @amount, GETDATE(), @notes, @createdBy, GETDATE())
+        VALUES (@cashBoxId, @paymentId, @transactionId, '${isSale ? 'SaleInvoice' : 'PurchaseInvoice'}', N'${isSale ? 'قبض' : 'صرف'}', @amount, @paymentDate, @notes, @createdBy, GETDATE())
       `);
 
     const newPaid = money(num(invoice.PaidAmount) + amount);

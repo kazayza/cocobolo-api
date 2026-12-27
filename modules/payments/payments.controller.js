@@ -143,6 +143,11 @@ async function remove(req, res) {
     if (!id) return errorResponse(res, 'معرّف دفعة غير صالح', 400);
     const reason = String(req.body?.reason || '').trim();
     if (!reason) return errorResponse(res, 'سبب إلغاء الدفعة مطلوب', 400);
+    const linked = await q.getPaymentInvoiceType(id);
+    if (!linked) return notFoundResponse(res, 'الدفعة غير موجودة.');
+    if (await isProtectedFrom(req.auth, linked)) {
+      return errorResponse(res, DENIED, 403);
+    }
     const result = await q.cancelPayment(id, reason, req.auth.username);
     try {
       await notificationsQueries.createNotificationSmart({
@@ -174,6 +179,9 @@ async function update(req, res) {
     if (!policies.payments.canEdit(req.auth, q.isPurchaseType(linked.TransactionType))) {
       return errorResponse(res, DENIED, 403);
     }
+    if (await isProtectedFrom(req.auth, linked)) {
+      return errorResponse(res, DENIED, 403);
+    }
     const result = await q.updatePayment(id, req.body || {}, req.auth.username);
     return res.json({ success: true, message: 'تم تعديل الدفعة بنجاح.', data: result });
   } catch (err) {
@@ -193,7 +201,11 @@ async function receipt(req, res) {
     const payment = data.Payment;
     const isCreator = payment.CreatedBy
       && payment.CreatedBy === req.auth.username;
-    if (!policies.payments.canView(req.auth) && !isCreator) {
+    const isPurchase = q.isPurchaseType(payment.TransactionType);
+    const canSee = isCreator
+      || (policies.payments.canView(req.auth)
+        && (!isPurchase || policies.payments.canViewPurchaseTab(req.auth)));
+    if (!canSee) {
       return errorResponse(res, DENIED, 403);
     }
     if (await isProtectedFrom(req.auth, {
@@ -219,7 +231,8 @@ async function analysis(req, res) {
     const invoice = await q.getTransactionType(id);
     if (!invoice) return notFoundResponse(res, 'الفاتورة غير موجودة.');
     const isPurchase = isPurchaseOf(invoice);
-    const allowed = policies.payments.canView(req.auth)
+    const allowed = (policies.payments.canView(req.auth)
+        && (!isPurchase || policies.payments.canViewPurchaseTab(req.auth)))
       || policies.payments.canCreate(req.auth, isPurchase)
       || policies.payments.canEdit(req.auth, isPurchase)
       || (!isPurchase && policies.invoices.canAddPayment(req.auth, false));

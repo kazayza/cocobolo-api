@@ -67,4 +67,19 @@ assert.strictEqual(q.generateReceiptNumber(7, 'Sale', '2026-01-02'), 'RCV-2026-0
 assert.strictEqual(q.generateReceiptNumber(7, 'Purchase', '2026-01-02'), 'PMT-2026-00007');
 assert.ok(q.convertNumberToArabicWords(1500).includes('فقط لا غير'));
 
+// فلاتر غير صالحة تُرفض بـ400 لا خطأ خادم
+for (const bad of [
+  { from: 'not-a-date' },
+  { to: '2026-99-99' },
+  { from: '2026-12-10', to: '2026-12-01' },
+  { method: 'Advance' },
+  { method: 'Hacked' },
+  { cashBoxId: 'abc' },
+  { partyId: -3 },
+]) {
+  assert.throws(() => q.buildScope(bad, auth('Admin')), (e) => e.statusCode === 400);
+}
+// Advance مسموحة كفلتر داخل سجل فاتورة فقط
+assert.ok(q.buildScope({ transactionId: 5, method: 'Advance' }, auth('Admin')));
+
 console.log('payments tests passed');
