@@ -1387,9 +1387,11 @@ async function addPayment(data) {
             + `بقيمة ${formatN2(amount)} ج لفاتورة ${invoice.ReferenceNumber || ''}`
             + `${invoice.PartyName ? ` — ${invoice.PartyName}` : ''} بواسطة ${data.createdBy}`,
           createdBy: data.createdBy,
-          formName: 'sales/invoices',
-          relatedTable: 'Transactions',
-          relatedId: invoice.TransactionID,
+          // إشعار دفعة: النموذج والجدول والرقم للدفعة نفسها حتى
+          // يفتح ضغط الإشعار سندها لا الفاتورة
+          formName: 'frm_Payments',
+          relatedTable: 'Payments',
+          relatedId: paymentId,
         }, role);
       } catch (err) {
         console.error('payment notify:', err.message);

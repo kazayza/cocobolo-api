@@ -155,7 +155,8 @@ async function remove(req, res) {
         message: `تم إلغاء دفعة بقيمة ${result.amount} ج من فاتورة `
           + `${result.referenceNumber || ''} بواسطة ${req.auth.username} — السبب: ${reason}`,
         createdBy: req.auth.username,
-        formName: 'sales/invoices',
+        // الدفعة الملغاة لا سند لها: يفتح الإشعار سجل مدفوعات فاتورتها
+        formName: 'frm_Payments',
         relatedTable: 'Transactions',
         relatedId: result.transactionId,
       }, 'Admin');
