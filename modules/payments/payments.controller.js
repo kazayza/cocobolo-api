@@ -1,5 +1,6 @@
 const q = require('./payments.queries');
 const transactionsQueries = require('../transactions/transactions.queries');
+const notificationsQueries = require('../notifications/notifications.queries');
 const policies = require('../../shared/authorization.policy');
 const { errorResponse, notFoundResponse } = require('../../shared/response.helper');
 
@@ -10,21 +11,44 @@ function sendError(res, err, fallback) {
   return errorResponse(res, status === 500 ? fallback : err.message, status);
 }
 
+function isPurchaseOf(invoice) {
+  return q.isPurchaseType(invoice.TransactionType);
+}
+
+// فاتورة محمية (بيع أنشأها AccountManager) خارج نطاق هذا المستخدم؟
+async function isProtectedFrom(auth, invoice) {
+  if (!invoice || invoice.TransactionType !== 'Sale') return false;
+  if (policies.invoices.canSeeProtectedAccountManagerInvoices(auth)) return false;
+  return transactionsQueries.isAccountManagerCreator(invoice.CreatedBy);
+}
+
 // GET /api/payments — قائمة بيع/شراء (بوابة العرض في المسارات)
 async function list(req, res) {
   try {
-    const data = await q.getPayments(req.query);
-    return res.json({ success: true, data });
+    // تبويب الشراء بعد دخول القائمة: Admin وAccountManager وAccount فقط
+    if (req.query.type === 'Purchase'
+      && !policies.payments.canViewPurchaseTab(req.auth)) {
+      return errorResponse(res, DENIED, 403);
+    }
+    const data = await q.getPayments(req.query, req.auth);
+    return res.json({
+      success: true,
+      data: { ...data, capabilities: policies.payments.capabilities(req.auth) },
+    });
   } catch (err) {
     console.error('payments.list:', err);
     return sendError(res, err, 'فشل تحميل المدفوعات');
   }
 }
 
-// GET /api/payments/stats
+// GET /api/payments/stats — بنفس نطاق القائمة حرفيًا
 async function stats(req, res) {
   try {
-    const data = await q.getStats(req.query);
+    if (req.query.type === 'Purchase'
+      && !policies.payments.canViewPurchaseTab(req.auth)) {
+      return errorResponse(res, DENIED, 403);
+    }
+    const data = await q.getStats(req.query, req.auth);
     return res.json({ success: true, data });
   } catch (err) {
     console.error('payments.stats:', err);
@@ -32,18 +56,64 @@ async function stats(req, res) {
   }
 }
 
-// POST /api/payments — إنشاء مستقل يفوَّض لنواة transactions.addPayment
-// نفسها؛ البوابة payments.canCreate تُحسم بنوع الفاتورة الهدف.
+// GET /api/payments/cashboxes?type=Sale|Purchase — منتقي ضيق
+async function cashboxes(req, res) {
+  try {
+    const isPurchase = req.query.type === 'Purchase';
+    if (!policies.payments.canPickCashbox(req.auth, isPurchase)) {
+      return errorResponse(res, DENIED, 403);
+    }
+    const data = await q.getCashboxPicker();
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('payments.cashboxes:', err);
+    return sendError(res, err, 'فشل تحميل الخزائن');
+  }
+}
+
+// GET /api/payments/invoices?type=&search= — بحث نموذج الإضافة
+async function invoices(req, res) {
+  try {
+    const isPurchase = req.query.type === 'Purchase';
+    if (!policies.payments.canCreate(req.auth, isPurchase)) {
+      return errorResponse(res, DENIED, 403);
+    }
+    const data = await q.searchInvoicesForPayment(req.query, req.auth);
+    return res.json({ success: true, data });
+  } catch (err) {
+    console.error('payments.invoices:', err);
+    return sendError(res, err, 'فشل بحث الفواتير');
+  }
+}
+
+// POST /api/payments — إنشاء من شاشة المدفوعات ببوابة payments.canCreate
+// بحسب نوع الفاتورة؛ ومن تفاصيل فاتورة بيع يُضاف صاحب
+// frm_SalesInvoiveNew:Edit (نفس الإجراء، بوابة اتحادية خادميًا).
 async function create(req, res) {
   try {
     const transactionId = parseInt(req.body?.transactionId, 10);
     if (!transactionId) return errorResponse(res, 'يرجى اختيار الفاتورة.', 400);
     const invoice = await q.getTransactionType(transactionId);
     if (!invoice) return notFoundResponse(res, 'الفاتورة غير موجودة.');
-    // نفس بوابة إضافة الدفعة من تفاصيل الفاتورة حتى لا يتجاوزها
-    // المسار المستقل: بيع frm_SalesInvoiveNew:Edit أو أدمن
-    if (!policies.invoices.canAddPayment(req.auth, q.isPurchaseType(invoice.TransactionType))) {
+    const isPurchase = isPurchaseOf(invoice);
+    // نوع الدفعة يطابق نوع الفاتورة إن أرسلته الواجهة
+    if (req.body?.type && (req.body.type === 'Purchase') !== isPurchase) {
+      return errorResponse(res, 'نوع الدفعة لا يطابق نوع الفاتورة المختارة.', 400);
+    }
+    const allowed = policies.payments.canCreate(req.auth, isPurchase)
+      || (!isPurchase && policies.invoices.canAddPayment(req.auth, false));
+    if (!allowed) return errorResponse(res, DENIED, 403);
+    if (await isProtectedFrom(req.auth, invoice)) {
       return errorResponse(res, DENIED, 403);
+    }
+    if (req.body?.paymentDate) {
+      const when = new Date(req.body.paymentDate);
+      if (Number.isNaN(when.getTime())) {
+        return errorResponse(res, 'تاريخ الدفعة غير صالح.', 400);
+      }
+      if (when.getTime() > Date.now() + 60000) {
+        return errorResponse(res, 'تاريخ ووقت الدفعة لا يتجاوزان اليوم.', 400);
+      }
     }
     const result = await transactionsQueries.addPayment({
       transactionId,
@@ -66,8 +136,7 @@ async function create(req, res) {
   }
 }
 
-// DELETE /api/payments/:id — السبب إلزامي (واجهة بلازور) ويُحفظ في
-// سجل التدقيق داخل queries.cancelPayment.
+// DELETE /api/payments/:id — السبب إلزامي خادميًا، وإشعار الأدمن به
 async function remove(req, res) {
   try {
     const id = parseInt(req.params.id, 10);
@@ -75,6 +144,19 @@ async function remove(req, res) {
     const reason = String(req.body?.reason || '').trim();
     if (!reason) return errorResponse(res, 'سبب إلغاء الدفعة مطلوب', 400);
     const result = await q.cancelPayment(id, reason, req.auth.username);
+    try {
+      await notificationsQueries.createNotificationSmart({
+        title: 'إشعار مدفوعات',
+        message: `تم إلغاء دفعة بقيمة ${result.amount} ج من فاتورة `
+          + `${result.referenceNumber || ''} بواسطة ${req.auth.username} — السبب: ${reason}`,
+        createdBy: req.auth.username,
+        formName: 'sales/invoices',
+        relatedTable: 'Transactions',
+        relatedId: result.transactionId,
+      }, 'Admin');
+    } catch (err) {
+      console.error('payments.cancel notify:', err.message);
+    }
     return res.json({ success: true, message: 'تم إلغاء الدفعة وردت قيمتها للخزينة.', data: result });
   } catch (err) {
     console.error('payments.remove:', err);
@@ -100,13 +182,26 @@ async function update(req, res) {
   }
 }
 
-// GET /api/payments/:id/receipt
+// GET /api/payments/:id/receipt — بوابة العرض، أو منشئ الدفعة نفسه
+// حتى يرى سند دفعته بعد الحفظ من تفاصيل الفاتورة بلا صلاحية عرض
 async function receipt(req, res) {
   try {
     const id = parseInt(req.params.id, 10);
     if (!id) return errorResponse(res, 'معرّف دفعة غير صالح', 400);
     const data = await q.getReceipt(id);
     if (!data) return notFoundResponse(res, 'الدفعة غير موجودة.');
+    const payment = data.Payment;
+    const isCreator = payment.CreatedBy
+      && payment.CreatedBy === req.auth.username;
+    if (!policies.payments.canView(req.auth) && !isCreator) {
+      return errorResponse(res, DENIED, 403);
+    }
+    if (await isProtectedFrom(req.auth, {
+      TransactionType: payment.TransactionType,
+      CreatedBy: payment.InvoiceCreatedBy,
+    })) {
+      return errorResponse(res, DENIED, 403);
+    }
     return res.json({ success: true, data });
   } catch (err) {
     console.error('payments.receipt:', err);
@@ -114,18 +209,41 @@ async function receipt(req, res) {
   }
 }
 
-// GET /api/payments/analysis/:transactionId?amount=
+// GET /api/payments/analysis/:transactionId?amount=&excludePaymentId=
+// بوابته عرض أو إضافة أو تعديل بحسب نوع الفاتورة (نموذج الإضافة
+// يعمل بلا صلاحية عرض القائمة)
 async function analysis(req, res) {
   try {
     const id = parseInt(req.params.transactionId, 10);
     if (!id) return errorResponse(res, 'معرّف فاتورة غير صالح', 400);
-    const data = await q.getAnalysis(id, req.query.amount);
+    const invoice = await q.getTransactionType(id);
+    if (!invoice) return notFoundResponse(res, 'الفاتورة غير موجودة.');
+    const isPurchase = isPurchaseOf(invoice);
+    const allowed = policies.payments.canView(req.auth)
+      || policies.payments.canCreate(req.auth, isPurchase)
+      || policies.payments.canEdit(req.auth, isPurchase)
+      || (!isPurchase && policies.invoices.canAddPayment(req.auth, false));
+    if (!allowed) return errorResponse(res, DENIED, 403);
+    if (await isProtectedFrom(req.auth, invoice)) {
+      return errorResponse(res, DENIED, 403);
+    }
+    const data = await q.getAnalysis(id, req.query.amount, {
+      excludePaymentId: req.query.excludePaymentId,
+    });
     if (!data) return notFoundResponse(res, 'الفاتورة غير موجودة.');
-    return res.json({ success: true, data });
+    let duplicate = null;
+    if (req.query.amount && Number(req.query.amount) > 0) {
+      duplicate = await q.findSameDayDuplicate(
+        id, req.query.amount, req.query.date, req.query.excludePaymentId,
+      );
+    }
+    return res.json({ success: true, data: { ...data, DuplicateSameDay: duplicate } });
   } catch (err) {
     console.error('payments.analysis:', err);
     return sendError(res, err, 'فشل تحليل الدفعة');
   }
 }
 
-module.exports = { list, stats, create, remove, update, receipt, analysis };
+module.exports = {
+  list, stats, cashboxes, invoices, create, remove, update, receipt, analysis,
+};

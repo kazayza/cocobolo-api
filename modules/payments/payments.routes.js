@@ -4,18 +4,20 @@ const ctrl = require('./payments.controller');
 const { authenticate, requirePolicy } = require('../../core/auth.middleware');
 const { payments } = require('../../shared/authorization.policy');
 
-// وحدة المدفوعات — بوابات بلازور (PaymentService.CanMutatePayment):
-// العرض والسند: frm_Payments:View أو Admin؛ الحذف: frm_Payments:Delete
-// أو Admin حصرًا (بلا بديل أدوار)؛ الإنشاء/التعديل تُحسمان داخل
-// المتحكم بنوع الفاتورة (بيع/شراء) عبر payments.canCreate/canEdit.
+// وحدة المدفوعات — بوابات الويب حرفيًا (قائمة بيومى 2026-12-27):
+// القائمة والإحصاءات والسجل: frm_Payments:View أو Admin فقط؛
+// الحذف: frm_Payments:Delete أو Admin حصرًا؛ الإنشاء/التعديل/
+// السند/التحليل/منتقي الخزينة تُحسم داخل المتحكم بنوع الفاتورة.
 const canView = requirePolicy(payments.canView, 'غير مصرح لك بعرض المدفوعات');
 const canDelete = requirePolicy(payments.canDelete, 'غير مصرح لك بإلغاء المدفوعات');
 
 router.use(authenticate);
 
 router.get('/stats', canView, ctrl.stats);
-router.get('/analysis/:transactionId', canView, ctrl.analysis);
-router.get('/:id/receipt', canView, ctrl.receipt);
+router.get('/cashboxes', ctrl.cashboxes);
+router.get('/invoices', ctrl.invoices);
+router.get('/analysis/:transactionId', ctrl.analysis);
+router.get('/:id/receipt', ctrl.receipt);
 router.get('/', canView, ctrl.list);
 router.post('/', ctrl.create);
 router.put('/:id', ctrl.update);

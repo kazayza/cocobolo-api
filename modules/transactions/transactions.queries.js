@@ -1194,6 +1194,32 @@ async function applyInstantPaymentTx(transaction, { transactionId, referenceNumb
     throw badRequest('الخزينة المختارة غير نشطة. اختر خزينة نشطة.');
   }
   if (data.cashBoxId) {
+    // ملاحظة تحصيل/سداد تلقائية مع الشريحة والنسبة ثم ملاحظة المستخدم
+    const grand = money(invoice.GrandTotal);
+    const paidBefore = money(invoice.PaidAmount);
+    const tierAmounts = [money(grand * 0.7), money(grand * 0.2)];
+    tierAmounts.push(money(grand - tierAmounts[0] - tierAmounts[1]));
+    let tierStart = 0;
+    const tierParts = [];
+    let toAllocate = amount;
+    for (let i = 0; i < 3 && toAllocate > 0; i++) {
+      const tierPaidBefore = Math.max(0, Math.min(tierAmounts[i], money(paidBefore - tierStart)));
+      const tierRemaining = money(tierAmounts[i] - tierPaidBefore);
+      if (tierRemaining > 0) {
+        const allocated = Math.min(tierRemaining, toAllocate);
+        tierParts.push(`الشريحة ${['الأولى 70%', 'الثانية 20%', 'الثالثة 10%'][i]}: ${formatN2(allocated)} ج`);
+        toAllocate = money(toAllocate - allocated);
+      }
+      tierStart = money(tierStart + tierAmounts[i]);
+    }
+    const pct = grand === 0 ? 0 : Math.round((amount / grand) * 1000) / 10;
+    const autoNote = `${invoice.TransactionType === 'Sale' ? 'تحصيل' : 'سداد'} `
+      + `${formatN2(amount)} ج (${pct}% من إجمالي الفاتورة)`
+      + (tierParts.length ? ` — ${tierParts.join('، ')}` : '');
+    const finalNotes = data.notes && String(data.notes).trim()
+      ? `${autoNote}\n${String(data.notes).trim()}`
+      : autoNote;
+
     const payRes = await transaction.request()
       .input('transactionId', sql.Int, transactionId)
       .input('amount', sql.Decimal(18, 2), paidIn)
@@ -1249,8 +1275,11 @@ async function addPayment(data) {
 
     const cur = await transaction.request()
       .input('id', sql.Int, data.transactionId)
-      .query(`SELECT TransactionID, ReferenceNumber, TransactionType, GrandTotal, PaidAmount, InvoiceStatus
-              FROM Transactions WITH (UPDLOCK, HOLDLOCK) WHERE TransactionID = @id`);
+      .query(`SELECT t.TransactionID, t.ReferenceNumber, t.TransactionType,
+                     t.GrandTotal, t.PaidAmount, t.InvoiceStatus, party.PartyName
+              FROM Transactions t WITH (UPDLOCK, HOLDLOCK)
+              LEFT JOIN Parties party ON t.PartyID = party.PartyID
+              WHERE t.TransactionID = @id`);
     const invoice = cur.recordset[0];
     if (!invoice) throw notFoundError('الفاتورة غير موجودة.');
     if (invoice.InvoiceStatus === 'Cancelled') throw badRequest('لا يمكن إضافة دفعة لفاتورة ملغية.');
@@ -1268,12 +1297,38 @@ async function addPayment(data) {
       throw badRequest('الخزينة المختارة غير نشطة. اختر خزينة نشطة.');
     }
 
+    // ملاحظة تحصيل/سداد تلقائية مع الشريحة والنسبة ثم ملاحظة المستخدم
+    const grand = money(invoice.GrandTotal);
+    const paidBefore = money(invoice.PaidAmount);
+    const tierAmounts = [money(grand * 0.7), money(grand * 0.2)];
+    tierAmounts.push(money(grand - tierAmounts[0] - tierAmounts[1]));
+    let tierStart = 0;
+    const tierParts = [];
+    let toAllocate = amount;
+    for (let i = 0; i < 3 && toAllocate > 0; i++) {
+      const tierPaidBefore = Math.max(0, Math.min(tierAmounts[i], money(paidBefore - tierStart)));
+      const tierRemaining = money(tierAmounts[i] - tierPaidBefore);
+      if (tierRemaining > 0) {
+        const allocated = Math.min(tierRemaining, toAllocate);
+        tierParts.push(`الشريحة ${['الأولى 70%', 'الثانية 20%', 'الثالثة 10%'][i]}: ${formatN2(allocated)} ج`);
+        toAllocate = money(toAllocate - allocated);
+      }
+      tierStart = money(tierStart + tierAmounts[i]);
+    }
+    const pct = grand === 0 ? 0 : Math.round((amount / grand) * 1000) / 10;
+    const autoNote = `${invoice.TransactionType === 'Sale' ? 'تحصيل' : 'سداد'} `
+      + `${formatN2(amount)} ج (${pct}% من إجمالي الفاتورة)`
+      + (tierParts.length ? ` — ${tierParts.join('، ')}` : '');
+    const finalNotes = data.notes && String(data.notes).trim()
+      ? `${autoNote}\n${String(data.notes).trim()}`
+      : autoNote;
+
     const payRes = await transaction.request()
       .input('transactionId', sql.Int, data.transactionId)
       .input('paymentDate', sql.DateTime, data.paymentDate || new Date())
       .input('amount', sql.Decimal(18, 2), amount)
       .input('paymentMethod', sql.NVarChar(50), paymentMethod)
-      .input('notes', sql.NVarChar(sql.MAX), data.notes || null)
+      .input('notes', sql.NVarChar(sql.MAX), finalNotes)
       .input('createdBy', sql.NVarChar(50), data.createdBy)
       .query(`
         INSERT INTO Payments (TransactionID, PaymentDate, Amount, PaymentMethod, Notes, CreatedBy, CreatedAt)
@@ -1303,7 +1358,42 @@ async function addPayment(data) {
       .input('status', sql.NVarChar(20), computeInvoiceStatus(num(invoice.GrandTotal), newPaid))
       .query(`UPDATE Transactions SET PaidAmount = @paidAmount, InvoiceStatus = @status WHERE TransactionID = @transactionId`);
 
+    await transaction.request()
+      .input('primaryKey', sql.NVarChar(100), String(paymentId))
+      .input('newData', sql.NVarChar(sql.MAX), JSON.stringify({
+        TransactionID: invoice.TransactionID,
+        ReferenceNumber: invoice.ReferenceNumber,
+        Amount: amount, PaymentMethod: paymentMethod,
+        CashBoxID: data.cashBoxId, Notes: finalNotes,
+      }))
+      .input('username', sql.NVarChar(100), data.createdBy)
+      .query(`
+        INSERT INTO [dbo].[Audit_Log]
+          (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
+           ActionDate, LoginName, AppName, AccessUserName)
+        VALUES ('Payments', 'Insert', @primaryKey, NULL, @newData,
+                GETDATE(), @username, N'COCOBOLO Flutter', @username)
+      `);
+
     await transaction.commit();
+
+    // إشعار الأدمن وAccountManager — فشله لا يكسر الدفعة
+    for (const role of ['Admin', 'AccountManager']) {
+      try {
+        await notificationsQueries.createNotificationSmart({
+          title: 'إشعار مدفوعات',
+          message: `تم تسجيل ${invoice.TransactionType === 'Sale' ? 'تحصيل' : 'سداد'} `
+            + `بقيمة ${formatN2(amount)} ج لفاتورة ${invoice.ReferenceNumber || ''}`
+            + `${invoice.PartyName ? ` — ${invoice.PartyName}` : ''} بواسطة ${data.createdBy}`,
+          createdBy: data.createdBy,
+          formName: 'sales/invoices',
+          relatedTable: 'Transactions',
+          relatedId: invoice.TransactionID,
+        }, role);
+      } catch (err) {
+        console.error('payment notify:', err.message);
+      }
+    }
     return {
       paymentId,
       paidAmount: newPaid,

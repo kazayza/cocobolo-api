@@ -1,5 +1,6 @@
 const { sql, connectDB } = require('../../core/database');
 const { normSql, likePattern } = require('../../shared/arabic-search');
+const policies = require('../../shared/authorization.policy');
 
 // ═══════════════════════════════════════════════════════════════════
 // وحدة المدفوعات — مرآة Services/PaymentService.cs في بلازور:
@@ -140,7 +141,7 @@ async function getTransactionType(transactionId) {
   const pool = await connectDB();
   const result = await pool.request()
     .input('id', sql.Int, transactionId)
-    .query(`SELECT TransactionID, TransactionType, InvoiceStatus FROM Transactions WHERE TransactionID = @id`);
+    .query(`SELECT TransactionID, TransactionType, InvoiceStatus, CreatedBy FROM Transactions WHERE TransactionID = @id`);
   return result.recordset[0] || null;
 }
 
@@ -162,27 +163,25 @@ function isPurchaseType(type) {
   return type === 'Purchase' || type === 'PurchaseReturn';
 }
 
-// ── قائمة المدفوعات — GetPaymentsAsync:60 ──────────────────────────
-// تبويب بيع/شراء بنوع المعاملة، بحث (اسم الطرف/هاتفه/المرجع، وللشراء
-// اسم الطرف المرتبط بالموظف)، فلاتر التاريخ والطريقة والخزينة والطرف،
-// استبعاد Advance، وترقيم صفحات. النسبة تراكمية داخل فاتورة الدفعة:
-// بلازور يجمعها على شريحة الصفحة؛ هنا تُحسب على كامل دفعات الفاتورة
-// (نفس النتيجة متى وقعت دفعات الفاتورة في صفحة واحدة).
-async function getPayments(filter = {}) {
+
+// ── نطاق موحّد للقائمة والإحصاءات وملخص الطرف ─────────────────────
+// نفس الفلاتر حرفيًا في الثلاثة: النوع والبحث والتاريخ والطريقة
+// والخزينة والطرف والفاتورة، مع حماية فواتير بيع AccountManager.
+// القائمة العامة والإحصاءات تستبعد Advance؛ سجل فاتورة مفلتر
+// بـtransactionId يشملها مميزة حتى يفسر مجموع الدفعات المدفوع.
+function buildScope(filter = {}, auth = null) {
   const transactionType = filter.type === 'Purchase' ? 'Purchase' : 'Sale';
-  const page = Math.max(parseInt(filter.page, 10) || 1, 1);
-  const pageSize = Math.min(Math.max(parseInt(filter.pageSize || filter.limit, 10) || 25, 1), 100);
-  const offset = (page - 1) * pageSize;
-  const sortByAmount = String(filter.sortBy || '') === 'Amount';
-  const sortDesc = filter.sortDescending !== 'false' && filter.sortDescending !== false;
-
-  const pool = await connectDB();
-  const request = pool.request();
-  request.input('type', sql.VarChar(20), transactionType);
-
-  const clauses = [`t.TransactionType = @type`, `p.PaymentMethod <> 'Advance'`];
+  const transactionId = parseInt(filter.transactionId, 10) || null;
+  const includeAdvance = Boolean(transactionId);
+  const inputs = [['type', sql.VarChar(20), transactionType]];
+  const clauses = [`t.TransactionType = @type`];
+  if (!includeAdvance) clauses.push(`p.PaymentMethod <> 'Advance'`);
+  if (transactionId) {
+    inputs.push(['transactionId', sql.Int, transactionId]);
+    clauses.push('p.TransactionID = @transactionId');
+  }
   if (filter.search && String(filter.search).trim()) {
-    request.input('search', sql.NVarChar(200), likePattern(String(filter.search).trim()));
+    inputs.push(['search', sql.NVarChar(200), likePattern(String(filter.search).trim())]);
     clauses.push(`(
       ${normSql('t.ReferenceNumber')} LIKE @search
       OR ${normSql('party.PartyName')} LIKE @search OR ${normSql('party.Phone')} LIKE @search OR ${normSql('party.Phone2')} LIKE @search
@@ -190,52 +189,107 @@ async function getPayments(filter = {}) {
     )`);
   }
   if (filter.from) {
-    request.input('from', sql.DateTime, new Date(filter.from));
+    inputs.push(['from', sql.DateTime, new Date(filter.from)]);
     clauses.push('p.PaymentDate >= @from');
   }
   if (filter.to) {
     const to = new Date(filter.to);
     to.setDate(to.getDate() + 1);
-    request.input('to', sql.DateTime, to);
+    inputs.push(['to', sql.DateTime, to]);
     clauses.push('p.PaymentDate < @to');
   }
   if (filter.method) {
-    request.input('method', sql.NVarChar(50), String(filter.method));
+    inputs.push(['method', sql.NVarChar(50), String(filter.method)]);
     clauses.push('p.PaymentMethod = @method');
   }
   if (filter.cashBoxId) {
-    request.input('cashBoxId', sql.Int, parseInt(filter.cashBoxId, 10));
+    inputs.push(['cashBoxId', sql.Int, parseInt(filter.cashBoxId, 10)]);
     clauses.push('EXISTS (SELECT 1 FROM CashboxTransactions ct WHERE ct.PaymentID = p.PaymentID AND ct.CashBoxID = @cashBoxId)');
   }
   if (filter.partyId) {
-    request.input('partyId', sql.Int, parseInt(filter.partyId, 10));
+    inputs.push(['partyId', sql.Int, parseInt(filter.partyId, 10)]);
     clauses.push('t.PartyID = @partyId');
   }
   if (filter.empId && transactionType === 'Purchase') {
-    request.input('empId', sql.Int, parseInt(filter.empId, 10));
+    inputs.push(['empId', sql.Int, parseInt(filter.empId, 10)]);
     clauses.push('t.EmpId = @empId');
   }
-  const where = clauses.join(' AND ');
-  const order = sortByAmount
-    ? `p.Amount ${sortDesc ? 'DESC' : 'ASC'}`
-    : `p.PaymentDate ${sortDesc ? 'DESC' : 'ASC'}, p.PaymentID ${sortDesc ? 'DESC' : 'ASC'}`;
+  // حماية فواتير البيع التي أنشأها AccountManager عن غير
+  // Admin وAccountManager وAccount — نفس نطاق عرض الفاتورة
+  if (!policies.invoices.canSeeProtectedAccountManagerInvoices(auth)) {
+    clauses.push(`NOT (t.TransactionType = 'Sale' AND t.CreatedBy IN
+      (SELECT Username FROM Users WHERE Role = N'AccountManager'))`);
+  }
+  return { transactionType, transactionId, includeAdvance, inputs, where: clauses.join(' AND ') };
+}
 
+function applyInputs(request, inputs) {
+  for (const [name, type, value] of inputs) request.input(name, type, value);
+  return request;
+}
+
+const SCOPE_JOINS = `
+    FROM Payments p
+    INNER JOIN Transactions t ON p.TransactionID = t.TransactionID
+    LEFT JOIN Parties party ON t.PartyID = party.PartyID
+    LEFT JOIN Parties empParty ON t.EmpId = empParty.PartyID
+    LEFT JOIN Employees emp ON t.EmpId = emp.EmployeeID`;
+
+// ملخص الطرف عند البحث — من كل النتائج لا الصفحة الحالية
+async function getPartySummary(pool, scope) {
+  const request = applyInputs(pool.request(), scope.inputs);
+  const result = await request.query(`
+    SELECT DISTINCT t.TransactionID, t.ReferenceNumber, t.GrandTotal,
+      t.PaidAmount, t.InvoiceStatus, t.PartyID, party.PartyName, party.Phone AS PartyPhone
+    ${SCOPE_JOINS}
+    WHERE ${scope.where}
+    ORDER BY t.TransactionID DESC
+  `);
+  const invoices = result.recordset.map((r) => ({
+    TransactionID: r.TransactionID,
+    ReferenceNumber: r.ReferenceNumber,
+    PartyID: r.PartyID,
+    PartyName: r.PartyName,
+    PartyPhone: r.PartyPhone,
+    GrandTotal: money(r.GrandTotal),
+    PaidAmount: money(r.PaidAmount),
+    Remaining: money(num(r.GrandTotal) - num(r.PaidAmount)),
+    InvoiceStatus: r.InvoiceStatus,
+  }));
+  return {
+    invoiceCount: invoices.length,
+    grandTotal: money(invoices.reduce((sum, i) => sum + i.GrandTotal, 0)),
+    paidAmount: money(invoices.reduce((sum, i) => sum + i.PaidAmount, 0)),
+    remaining: money(invoices.reduce((sum, i) => sum + i.Remaining, 0)),
+    invoices,
+  };
+}
+
+// ── قائمة المدفوعات — GetPaymentsAsync:60 ──────────────────────────
+// تبويب بيع/شراء بنوع المعاملة، بحث (اسم الطرف/هاتفه/المرجع، وللشراء
+// اسم الطرف المرتبط بالموظف)، فلاتر التاريخ والطريقة والخزينة والطرف،
+// استبعاد Advance، وترقيم صفحات. النسبة تراكمية داخل فاتورة الدفعة:
+// بلازور يجمعها على شريحة الصفحة؛ هنا تُحسب على كامل دفعات الفاتورة
+// (نفس النتيجة متى وقعت دفعات الفاتورة في صفحة واحدة).
+async function getPayments(filter = {}, auth = null) {
+  const scope = buildScope(filter, auth);
+  const page = Math.max(parseInt(filter.page, 10) || 1, 1);
+  const pageSize = Math.min(Math.max(parseInt(filter.pageSize || filter.limit, 10) || 25, 1), 100);
+  const offset = (page - 1) * pageSize;
+  const pool = await connectDB();
+  const request = applyInputs(pool.request(), scope.inputs);
   const result = await request.query(`
     SELECT
       p.PaymentID, p.PaymentDate, p.Amount, p.PaymentMethod, p.Notes,
       p.CreatedBy, p.CreatedAt,
       t.TransactionID, t.ReferenceNumber AS InvoiceReferenceNumber,
       t.TransactionType, t.GrandTotal AS InvoiceGrandTotal,
-      t.PaidAmount AS InvoicePaidAmount, t.PartyID, t.EmpId,
+      t.PaidAmount AS InvoicePaidAmount, t.InvoiceStatus, t.PartyID, t.EmpId,
       party.PartyName, party.Phone AS PartyPhone,
       CASE WHEN t.TransactionType = 'Purchase' THEN empParty.PartyName ELSE emp.FullName END AS EmpName,
       cash.CashBoxID, cash.CashBoxName,
       COUNT(*) OVER() AS TotalRows
-    FROM Payments p
-    INNER JOIN Transactions t ON p.TransactionID = t.TransactionID
-    LEFT JOIN Parties party ON t.PartyID = party.PartyID
-    LEFT JOIN Parties empParty ON t.EmpId = empParty.PartyID
-    LEFT JOIN Employees emp ON t.EmpId = emp.EmployeeID
+    ${SCOPE_JOINS}
     OUTER APPLY (
       SELECT TOP 1 ct.CashBoxID, cb.CashBoxName
       FROM CashboxTransactions ct
@@ -243,21 +297,21 @@ async function getPayments(filter = {}) {
       WHERE ct.PaymentID = p.PaymentID
       ORDER BY ct.CashboxTransactionID
     ) cash
-    WHERE ${where}
-    ORDER BY ${order}
+    WHERE ${scope.where}
+    ORDER BY p.PaymentDate DESC, p.PaymentID DESC
     OFFSET ${offset} ROWS FETCH NEXT ${pageSize} ROWS ONLY
   `);
   const rows = result.recordset;
   const totalCount = rows.length ? Number(rows[0].TotalRows || 0) : 0;
 
-  // النسبة التراكمية: مجموع كل دفعات الفاتورة (غير Advance) حتى هذه
-  // الدفعة بترتيب التاريخ/المعرّف، مقسومًا على إجمالي الفاتورة.
+  // النسبة التراكمية من كل دفعات الفاتورة شاملة السلفة، بترتيب
+  // التاريخ/المعرّف — لا من الصفحة الحالية
   const txIds = [...new Set(rows.map((r) => Number(r.TransactionID)).filter((x) => x > 0))];
   const cumulative = new Map();
   if (txIds.length) {
     const hist = await pool.request().query(`
       SELECT PaymentID, TransactionID, Amount FROM Payments
-      WHERE TransactionID IN (${txIds.join(',')}) AND PaymentMethod <> 'Advance'
+      WHERE TransactionID IN (${txIds.join(',')})
       ORDER BY PaymentDate ASC, PaymentID ASC
     `);
     const running = new Map();
@@ -272,40 +326,41 @@ async function getPayments(filter = {}) {
   const items = rows.map((r) => {
     const { TotalRows, ...row } = r;
     const cumPaid = cumulative.get(Number(r.PaymentID)) ?? num(r.Amount);
+    const isAdvance = r.PaymentMethod === 'Advance';
     return {
       ...row,
       ReceiptNumber: generateReceiptNumber(r.PaymentID, r.TransactionType, r.PaymentDate),
       Percentage: num(r.InvoiceGrandTotal) === 0 ? 0 : round1(cumPaid / num(r.InvoiceGrandTotal) * 100),
+      CumulativePaid: cumPaid,
       InvoiceRemaining: money(num(r.InvoiceGrandTotal) - num(r.InvoicePaidAmount)),
-      PaymentMethodAr: METHOD_AR[r.PaymentMethod] || r.PaymentMethod || '',
+      PaymentMethodAr: isAdvance ? 'سلفة مطبقة على الفاتورة' : (METHOD_AR[r.PaymentMethod] || r.PaymentMethod || ''),
+      IsAdvance: isAdvance,
       IsCancelled: false,
     };
   });
-  return { items, totalCount, page, pageSize };
+  const partySummary = filter.search && String(filter.search).trim()
+    ? await getPartySummary(pool, scope)
+    : null;
+  return { items, totalCount, page, pageSize, partySummary };
 }
 
 // ── الإحصائيات — GetStatsAsync:355 ─────────────────────────────────
-async function getStats(filter = {}) {
-  const transactionType = filter.type === 'Purchase' ? 'Purchase' : 'Sale';
+async function getStats(filter = {}, auth = null) {
+  const scope = buildScope(filter, auth);
   const pool = await connectDB();
-  const request = pool.request();
-  request.input('type', sql.VarChar(20), transactionType);
-  const clauses = [`t.TransactionType = @type`, `p.PaymentMethod <> 'Advance'`];
-  if (filter.from) {
-    request.input('from', sql.DateTime, new Date(filter.from));
-    clauses.push('p.PaymentDate >= @from');
-  }
-  if (filter.to) {
-    const to = new Date(filter.to);
-    to.setDate(to.getDate() + 1);
-    request.input('to', sql.DateTime, to);
-    clauses.push('p.PaymentDate < @to');
-  }
+  const request = applyInputs(pool.request(), scope.inputs);
   const result = await request.query(`
-    SELECT p.PaymentID, p.Amount, p.PaymentDate, p.PaymentMethod
-    FROM Payments p
-    INNER JOIN Transactions t ON p.TransactionID = t.TransactionID
-    WHERE ${clauses.join(' AND ')}
+    SELECT p.PaymentID, p.Amount, p.PaymentDate, p.PaymentMethod,
+      cash.CashBoxID, cash.CashBoxName
+    ${SCOPE_JOINS}
+    OUTER APPLY (
+      SELECT TOP 1 ct.CashBoxID, cb.CashBoxName
+      FROM CashboxTransactions ct
+      LEFT JOIN CashBoxes cb ON ct.CashBoxID = cb.CashBoxID
+      WHERE ct.PaymentID = p.PaymentID
+      ORDER BY ct.CashboxTransactionID
+    ) cash
+    WHERE ${scope.where}
   `);
   const rows = result.recordset;
   const today = new Date();
@@ -316,32 +371,21 @@ async function getStats(filter = {}) {
   };
   const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
   const sum = (list) => money(list.reduce((s, r) => s + num(r.Amount), 0));
-
   const methodMap = new Map();
+  const boxMap = new Map();
   for (const r of rows) {
     const key = r.PaymentMethod || 'Other';
     const entry = methodMap.get(key) || { PaymentMethod: key, PaymentMethodAr: METHOD_AR[key] || key, Count: 0, Total: 0 };
     entry.Count += 1;
     entry.Total = money(entry.Total + num(r.Amount));
     methodMap.set(key, entry);
+    if (r.CashBoxID != null) {
+      const box = boxMap.get(r.CashBoxID) || { CashBoxId: r.CashBoxID, CashBoxName: r.CashBoxName, Count: 0, Total: 0 };
+      box.Count += 1;
+      box.Total = money(box.Total + num(r.Amount));
+      boxMap.set(r.CashBoxID, box);
+    }
   }
-
-  const boxResult = await pool.request()
-    .input('type', sql.VarChar(20), transactionType)
-    .query(`
-      SELECT ct.CashBoxID, cb.CashBoxName, COUNT(*) AS Count, SUM(ct.Amount) AS Total
-      FROM CashboxTransactions ct
-      INNER JOIN CashBoxes cb ON ct.CashBoxID = cb.CashBoxID
-      INNER JOIN Payments p ON ct.PaymentID = p.PaymentID
-      INNER JOIN Transactions t ON p.TransactionID = t.TransactionID
-      WHERE t.TransactionType = @type AND p.PaymentMethod <> 'Advance'
-      GROUP BY ct.CashBoxID, cb.CashBoxName
-    `);
-  const cashBoxBreakdown = boxResult.recordset.map((r) => ({
-    CashBoxId: r.CashBoxID, CashBoxName: r.CashBoxName,
-    Count: Number(r.Count || 0), Total: money(r.Total),
-  }));
-
   const todayRows = rows.filter((r) => isToday(r.PaymentDate));
   const monthRows = rows.filter((r) => new Date(r.PaymentDate) >= monthStart);
   return {
@@ -351,8 +395,8 @@ async function getStats(filter = {}) {
     TodayAmount: sum(todayRows),
     MonthCount: monthRows.length,
     MonthAmount: sum(monthRows),
-    CashBoxesCount: cashBoxBreakdown.length,
-    CashBoxBreakdown: cashBoxBreakdown,
+    CashBoxesCount: boxMap.size,
+    CashBoxBreakdown: [...boxMap.values()],
     MethodBreakdown: [...methodMap.values()],
   };
 }
@@ -371,7 +415,7 @@ async function getPaymentById(paymentId) {
         t.PaidAmount AS InvoicePaidAmount, t.PartyID, t.EmpId,
         party.PartyName, party.Phone AS PartyPhone,
         party.Address AS CustomerAddress, party.City AS CustomerCity,
-        party.Email AS CustomerEmail, party.NationalID AS CustomerNationalId,
+        party.Email AS CustomerEmail,
         CASE WHEN t.TransactionType = 'Purchase' THEN empParty.PartyName ELSE emp.FullName END AS EmpName,
         cash.CashBoxID, cash.CashBoxName
       FROM Payments p
@@ -426,7 +470,6 @@ async function getReceipt(paymentId) {
     CustomerAddress: payment.CustomerAddress || null,
     CustomerCity: payment.CustomerCity || null,
     CustomerEmail: payment.CustomerEmail || null,
-    CustomerNationalId: payment.CustomerNationalId || null,
     AmountInWords: convertNumberToArabicWords(payment.Amount),
   };
 }
@@ -435,22 +478,42 @@ async function getReceipt(paymentId) {
 const TIER_PERCENTAGES = [70, 20, 10];
 const TIER_NAMES = { 1: 'الدفعة الأولى (70%)', 2: 'الدفعة الثانية (20%)', 3: 'الدفعة الثالثة (10%)' };
 
-async function getAnalysis(transactionId, proposedAmount) {
+async function getAnalysis(transactionId, proposedAmount, options = {}) {
   const pool = await connectDB();
   const result = await pool.request()
     .input('id', sql.Int, transactionId)
-    .query(`SELECT TransactionID, ReferenceNumber, GrandTotal, PaidAmount FROM Transactions WHERE TransactionID = @id`);
+    .query(`SELECT t.TransactionID, t.ReferenceNumber, t.TransactionType, t.GrandTotal,
+              t.PaidAmount, t.InvoiceStatus, t.PartyID, t.EmpId, t.CreatedBy,
+              party.PartyName, party.Phone AS PartyPhone,
+              CASE WHEN t.TransactionType = 'Purchase' THEN empParty.PartyName ELSE emp.FullName END AS EmpName
+            FROM Transactions t
+            LEFT JOIN Parties party ON t.PartyID = party.PartyID
+            LEFT JOIN Parties empParty ON t.EmpId = empParty.PartyID
+            LEFT JOIN Employees emp ON t.EmpId = emp.EmployeeID
+            WHERE t.TransactionID = @id`);
   const t = result.recordset[0];
   if (!t) return null;
   const grand = money(t.GrandTotal);
-  const paidBefore = money(t.PaidAmount);
+  // في التعديل يُستبعد مبلغ الدفعة المعدَّلة من المدفوع السابق
+  let excludedAmount = 0;
+  if (options.excludePaymentId) {
+    const ex = await pool.request()
+      .input('pid', sql.Int, parseInt(options.excludePaymentId, 10))
+      .input('tid', sql.Int, transactionId)
+      .query(`SELECT Amount FROM Payments WHERE PaymentID = @pid AND TransactionID = @tid`);
+    excludedAmount = money(ex.recordset[0]?.Amount || 0);
+  }
+  const paidBefore = Math.max(0, money(t.PaidAmount - excludedAmount));
   const remaining = money(grand - paidBefore);
 
   const tiers = [];
   let cumulativePaid = 0;
   for (let i = 0; i < TIER_PERCENTAGES.length; i++) {
     const pct = TIER_PERCENTAGES[i];
-    const tierAmount = money(grand * (pct / 100));
+    // مجموع الشرائح يساوي الإجمالي بلا فرق قروش: الأخيرة هي الباقي
+    const tierAmount = i === TIER_PERCENTAGES.length - 1
+      ? money(grand - tiers.reduce((sum, tier) => sum + tier.Amount, 0))
+      : money(grand * (pct / 100));
     const tierPaid = Math.max(0, Math.min(tierAmount, money(paidBefore - cumulativePaid)));
     cumulativePaid = money(cumulativePaid + tierPaid);
     tiers.push({
@@ -497,13 +560,13 @@ async function getAnalysis(transactionId, proposedAmount) {
         AmountAllocated: money(allocated),
         RemainingInTier: newRemaining,
         Note: newRemaining === 0
-          ? '✅ ستكتمل هذه الدفعة'
-          : `⏳ سيتبقى ${formatN2(newRemaining)} ج من هذه الدفعة`,
+          ? 'ستكتمل هذه الشريحة'
+          : `سيتبقى ${formatN2(newRemaining)} ج من هذه الشريحة`,
       });
       remainingToAllocate = money(remainingToAllocate - allocated);
     }
     if (amount > remaining) {
-      analysis.Description = `⚠️ المبلغ (${formatN2(amount)}) أكبر من المتبقي (${formatN2(remaining)})`;
+      analysis.Description = `المبلغ (${formatN2(amount)}) أكبر من المتبقي (${formatN2(remaining)})`;
     } else if (amount === remaining) {
       analysis.Description = ' ستسدد الفاتورة بالكامل بهذه الدفعة';
     } else {
@@ -514,7 +577,132 @@ async function getAnalysis(transactionId, proposedAmount) {
     }
     dto.CurrentPaymentAnalysis = analysis;
   }
+  // سياق نموذج الإضافة/التعديل: ملخص الفاتورة والطرف ورصيده
+  // وسجل الدفعات السابقة مستبعدًا Advance كما في الويب
+  dto.TransactionType = t.TransactionType;
+  dto.InvoiceStatus = t.InvoiceStatus;
+  dto.PartyID = t.PartyID;
+  dto.PartyName = t.PartyName;
+  dto.PartyPhone = t.PartyPhone;
+  dto.EmpName = t.EmpName;
+  dto.CreatedBy = t.CreatedBy;
+  const balanceRes = await pool.request()
+    .input('partyId', sql.Int, t.PartyID)
+    .input('type', sql.VarChar(20), t.TransactionType)
+    .query(`SELECT ISNULL(SUM(GrandTotal - PaidAmount), 0) AS Balance
+            FROM Transactions
+            WHERE PartyID = @partyId AND TransactionType = @type
+              AND InvoiceStatus <> 'Cancelled' AND GrandTotal > PaidAmount`);
+  dto.PartyBalance = money(balanceRes.recordset[0]?.Balance || 0);
+  const prevRes = await pool.request()
+    .input('id', sql.Int, transactionId)
+    .query(`SELECT p.PaymentID, p.PaymentDate, p.Amount, p.PaymentMethod,
+              p.Notes, p.CreatedBy, cash.CashBoxName
+            FROM Payments p
+            OUTER APPLY (
+              SELECT TOP 1 cb.CashBoxName FROM CashboxTransactions ct
+              LEFT JOIN CashBoxes cb ON ct.CashBoxID = cb.CashBoxID
+              WHERE ct.PaymentID = p.PaymentID ORDER BY ct.CashboxTransactionID
+            ) cash
+            WHERE p.TransactionID = @id AND p.PaymentMethod <> 'Advance'
+            ORDER BY p.PaymentDate DESC, p.PaymentID DESC`);
+  dto.PreviousPayments = prevRes.recordset.map((r) => ({
+    ...r,
+    ReceiptNumber: generateReceiptNumber(r.PaymentID, t.TransactionType, r.PaymentDate),
+    PaymentMethodAr: METHOD_AR[r.PaymentMethod] || r.PaymentMethod || '',
+  }));
   return dto;
+}
+
+
+// ── منتقي خزينة المدفوعات الضيق ────────────────────────────────────
+// نشطة فقط: المعرف والاسم والفرع وعلامة الافتراضية — بلا أرصدة
+// أو إجماليات قبض وصرف. البوابة في المسارات.
+async function getCashboxPicker() {
+  const pool = await connectDB();
+  const result = await pool.request().query(`
+    SELECT c.CashBoxID, c.CashBoxName, c.BranchID,
+      b.BranchNameAr AS BranchName, c.IsDefault
+    FROM CashBoxes c
+    LEFT JOIN Branches b ON b.BranchID = c.BranchID
+    WHERE ISNULL(c.IsActive, 1) = 1
+    ORDER BY ISNULL(c.IsDefault, 0) DESC, ISNULL(b.BranchNameAr, ''), c.CashBoxName
+  `);
+  return result.recordset.map((r) => ({
+    CashBoxID: r.CashBoxID,
+    CashBoxName: r.CashBoxName,
+    BranchID: r.BranchID,
+    BranchName: r.BranchName,
+    IsDefault: r.IsDefault === true || r.IsDefault === 1,
+  }));
+}
+
+// ── بحث فواتير نموذج الإضافة ───────────────────────────────────────
+// نوع التبويب فقط، غير ملغاة وبها متبقٍ، بحث برقم الفاتورة أو
+// الطرف أو هاتفه أو العميل المرتبط في الشراء، 20 نتيجة كحد أقصى،
+// وبنطاق حماية فواتير AccountManager نفسه.
+async function searchInvoicesForPayment(filter = {}, auth = null) {
+  const transactionType = filter.type === 'Purchase' ? 'Purchase' : 'Sale';
+  const pool = await connectDB();
+  const request = pool.request();
+  request.input('type', sql.VarChar(20), transactionType);
+  const clauses = [
+    `t.TransactionType = @type`,
+    `t.InvoiceStatus <> 'Cancelled'`,
+    `t.GrandTotal > t.PaidAmount`,
+  ];
+  if (filter.search && String(filter.search).trim()) {
+    request.input('search', sql.NVarChar(200), likePattern(String(filter.search).trim()));
+    clauses.push(`(
+      ${normSql('t.ReferenceNumber')} LIKE @search
+      OR ${normSql('party.PartyName')} LIKE @search OR ${normSql('party.Phone')} LIKE @search OR ${normSql('party.Phone2')} LIKE @search
+      OR (t.TransactionType = 'Purchase' AND ${normSql('empParty.PartyName')} LIKE @search)
+    )`);
+  }
+  if (!policies.invoices.canSeeProtectedAccountManagerInvoices(auth)) {
+    clauses.push(`NOT (t.TransactionType = 'Sale' AND t.CreatedBy IN
+      (SELECT Username FROM Users WHERE Role = N'AccountManager'))`);
+  }
+  const result = await request.query(`
+    SELECT TOP 20
+      t.TransactionID, t.ReferenceNumber, t.TransactionType,
+      t.GrandTotal, t.PaidAmount, t.InvoiceStatus, t.PartyID, t.EmpId,
+      party.PartyName, party.Phone AS PartyPhone,
+      CASE WHEN t.TransactionType = 'Purchase' THEN empParty.PartyName ELSE emp.FullName END AS EmpName
+    FROM Transactions t
+    LEFT JOIN Parties party ON t.PartyID = party.PartyID
+    LEFT JOIN Parties empParty ON t.EmpId = empParty.PartyID
+    LEFT JOIN Employees emp ON t.EmpId = emp.EmployeeID
+    WHERE ${clauses.join(' AND ')}
+    ORDER BY t.TransactionID DESC
+  `);
+  return result.recordset.map((r) => ({
+    ...r,
+    Remaining: money(num(r.GrandTotal) - num(r.PaidAmount)),
+  }));
+}
+
+// تحذير غير مانع: دفعة بنفس المبلغ للفاتورة في اليوم نفسه
+async function findSameDayDuplicate(transactionId, amount, date, excludePaymentId) {
+  const pool = await connectDB();
+  const request = pool.request()
+    .input('tid', sql.Int, transactionId)
+    .input('amount', sql.Decimal(18, 2), money(amount))
+    .input('day', sql.Date, date ? new Date(date) : new Date());
+  let exclude = '';
+  if (excludePaymentId) {
+    request.input('excludeId', sql.Int, parseInt(excludePaymentId, 10));
+    exclude = 'AND PaymentID <> @excludeId';
+  }
+  const result = await request.query(`
+    SELECT TOP 1 PaymentID, PaymentDate, Amount, PaymentMethod, CreatedBy
+    FROM Payments
+    WHERE TransactionID = @tid AND Amount = @amount
+      AND CAST(PaymentDate AS DATE) = @day
+      AND PaymentMethod <> 'Advance' ${exclude}
+    ORDER BY PaymentID DESC
+  `);
+  return result.recordset[0] || null;
 }
 
 // ── إلغاء دفعة — CancelPaymentAsync:796 ────────────────────────────
@@ -569,7 +757,12 @@ async function cancelPayment(paymentId, reason, username) {
       username,
     });
     await transaction.commit();
-    return { paymentId, newPaidAmount: newPaid };
+    return {
+      paymentId, newPaidAmount: newPaid,
+      transactionId: invoice.TransactionID,
+      referenceNumber: invoice.ReferenceNumber,
+      amount: money(payment.Amount),
+    };
   } catch (err) {
     try { await transaction.rollback(); } catch (_) { /* تجاهل */ }
     throw err;
@@ -585,6 +778,14 @@ async function updatePayment(paymentId, data, username) {
   if (!data.cashBoxId) throw badRequest('يرجى اختيار الخزينة.');
   const method = data.paymentMethod == null || data.paymentMethod === ''
     ? null : String(data.paymentMethod);
+  let paymentDate = null;
+  if (data.paymentDate) {
+    paymentDate = new Date(data.paymentDate);
+    if (Number.isNaN(paymentDate.getTime())) throw badRequest('تاريخ الدفعة غير صالح.');
+    if (paymentDate.getTime() > Date.now() + 60000) {
+      throw badRequest('تاريخ ووقت الدفعة لا يتجاوزان اليوم.');
+    }
+  }
   if (method != null && !SELECTABLE_METHODS.includes(method)) {
     throw badRequest('طريقة الدفع غير صالحة.');
   }
@@ -595,7 +796,7 @@ async function updatePayment(paymentId, data, username) {
     await transaction.begin();
     const payRes = await transaction.request()
       .input('id', sql.Int, paymentId)
-      .query(`SELECT PaymentID, TransactionID, Amount, PaymentMethod, Notes
+      .query(`SELECT PaymentID, TransactionID, Amount, PaymentMethod, PaymentDate, Notes
               FROM Payments WITH (UPDLOCK, HOLDLOCK) WHERE PaymentID = @id`);
     const payment = payRes.recordset[0];
     if (!payment) throw notFoundError('الدفعة غير موجودة.');
@@ -618,7 +819,25 @@ async function updatePayment(paymentId, data, username) {
       throw badRequest(`المبلغ (${formatN2(amount)}) أكبر من المسموح (${formatN2(maxAmount)}).`);
     }
 
+    // الخزينة نشطة وداخل النطاق — تحقق خادمي عند الحفظ
+    const boxRes = await transaction.request()
+      .input('cashBoxId', sql.Int, data.cashBoxId)
+      .query(`SELECT CashBoxID, IsActive FROM CashBoxes WHERE CashBoxID = @cashBoxId`);
+    const box = boxRes.recordset[0];
+    if (!box) throw badRequest('الخزينة المختارة غير موجودة.');
+    if (box.IsActive === false || box.IsActive === 0) {
+      throw badRequest('الخزينة المختارة غير نشطة. اختر خزينة نشطة.');
+    }
+    // حركة الخزينة المرتبطة بالدفعة نفسها يجب أن توجد — لا تعديل صامت
+    const moveRes = await transaction.request()
+      .input('paymentId', sql.Int, paymentId)
+      .query(`SELECT CashboxTransactionID, CashBoxID FROM CashboxTransactions
+              WHERE PaymentID = @paymentId ORDER BY CashboxTransactionID`);
+    if (!moveRes.recordset.length) {
+      throw badRequest('لا توجد حركة خزينة مرتبطة بهذه الدفعة، فلا يمكن تعديلها. راجع مدير النظام.');
+    }
     const finalMethod = method != null ? method : (payment.PaymentMethod || 'Cash');
+    const finalDate = paymentDate || payment.PaymentDate;
     const finalNotes = data.notes !== undefined ? (data.notes || null) : payment.Notes;
 
     await transaction.request()
@@ -626,10 +845,12 @@ async function updatePayment(paymentId, data, username) {
       .input('amount', sql.Decimal(18, 2), amount)
       .input('paymentMethod', sql.NVarChar(50), finalMethod)
       .input('notes', sql.NVarChar(sql.MAX), finalNotes)
+      .input('paymentDate', sql.DateTime, finalDate)
       .input('username', sql.NVarChar(50), username)
       .query(`
         UPDATE Payments
         SET Amount = @amount, PaymentMethod = @paymentMethod, Notes = @notes,
+            PaymentDate = @paymentDate,
             LastModifiedBy = @username, LastModifiedAt = GETDATE()
         WHERE PaymentID = @paymentId
       `);
@@ -641,10 +862,12 @@ async function updatePayment(paymentId, data, username) {
       .input('cashBoxId', sql.Int, data.cashBoxId)
       .input('amount', sql.Decimal(18, 2), amount)
       .input('notes', sql.NVarChar(500), finalNotes)
+      .input('paymentDate', sql.DateTime, finalDate)
       .input('username', sql.NVarChar(50), username)
       .query(`
         UPDATE CashboxTransactions
         SET CashBoxID = @cashBoxId, Amount = @amount, Notes = @notes,
+            TransactionDate = @paymentDate,
             CreatedBy = @username, CreatedAt = GETDATE()
         WHERE PaymentID = @paymentId
       `);
@@ -660,8 +883,8 @@ async function updatePayment(paymentId, data, username) {
       tableName: 'Payments',
       actionType: 'Update',
       primaryKey: paymentId,
-      oldData: { Amount: payment.Amount, PaymentMethod: payment.PaymentMethod, Notes: payment.Notes },
-      newData: { Amount: amount, PaymentMethod: finalMethod, Notes: finalNotes },
+      oldData: { Amount: payment.Amount, PaymentMethod: payment.PaymentMethod, PaymentDate: payment.PaymentDate, Notes: payment.Notes },
+      newData: { Amount: amount, PaymentMethod: finalMethod, PaymentDate: finalDate, CashBoxID: data.cashBoxId, Notes: finalNotes },
       username,
     });
     await transaction.commit();
@@ -686,6 +909,12 @@ module.exports = {
   getPaymentById,
   getReceipt,
   getAnalysis,
+  getCashboxPicker,
+  searchInvoicesForPayment,
+  findSameDayDuplicate,
   cancelPayment,
   updatePayment,
+  // للاختبارات النقية
+  buildScope,
+  money,
 };

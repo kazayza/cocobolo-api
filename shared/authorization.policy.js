@@ -20,6 +20,8 @@ const roles = {
   generalManager: (a) => isRole(a, 'GeneralManager'),
   accountManager: (a) => isRole(a, 'AccountManager'),
   account: (a) => isRole(a, 'Account', 'Accountant'),
+  // دور Account حرفيًا — بوابات المدفوعات في الويب لا تقبل Accountant
+  accountExact: (a) => isRole(a, 'Account'),
   salesManager: (a) => isRole(a, 'SalesManager'),
   sales: (a) => isRole(a, 'Sales'),
   customerService: (a) => isRole(a, 'CustomerService'),
@@ -85,22 +87,41 @@ const invoices = {
 };
 
 const payments = {
-  // مرآة PaymentService.CanMutatePayment في بلازور (PaymentService.cs:44-58):
-  // مستخدم داخلي + (Admin أو ادعاء الإجراء frm_Payments:{Action})؛ الإضافة
-  // والتعديل يقبلان أيضًا AccountManager/Account، وSales للبيع فقط (لا شراء)؛
-  // الحذف بلا أي بديل أدوار — Admin أو frm_Payments:Delete حصرًا.
+  // بوابات الويب حرفيًا (قائمة بيومى 2026-12-27): العرض/السجل/السند
+  // frm_Payments:View أو Admin فقط — AccountManager وAccount وSales
+  // لا يدخلون بالدور وحده. الإضافة والتعديل يقبلان AccountManager
+  // بهذا الاسم الحرفي وحده (لا AccountsManager) وAccount حرفيًا،
+  // وSales للبيع فقط. الحذف Admin أو frm_Payments:Delete حصرًا.
   canView: (a) => roles.admin(a) || hasClaim(a, 'frm_Payments:View'),
   canCreate: (a, isPurchase) => !roles.b2b(a) && (roles.admin(a)
     || hasClaim(a, 'frm_Payments:Add')
     || roles.accountManager(a)
-    || roles.account(a)
+    || roles.accountExact(a)
     || (!isPurchase && roles.sales(a))),
   canEdit: (a, isPurchase) => !roles.b2b(a) && (roles.admin(a)
     || hasClaim(a, 'frm_Payments:Edit')
     || roles.accountManager(a)
-    || roles.account(a)
+    || roles.accountExact(a)
     || (!isPurchase && roles.sales(a))),
   canDelete: (a) => roles.admin(a) || hasClaim(a, 'frm_Payments:Delete'),
+  // تبويب صرف الشراء داخل القائمة: Admin وAccountManager وAccount فقط
+  canViewPurchaseTab: (a) => roles.admin(a)
+    || roles.accountManager(a) || roles.accountExact(a),
+  // منتقي خزينة المدفوعات الضيق: عرض أو إضافة أو تعديل بحسب النوع
+  canPickCashbox: (a, isPurchase) => payments.canView(a)
+    || payments.canCreate(a, isPurchase)
+    || payments.canEdit(a, isPurchase)
+    || (!isPurchase && hasClaim(a, 'frm_SalesInvoiveNew:Edit')),
+  // أعلام قدرة للواجهة — الفرض خادمي في كل مسار رغم ذلك
+  capabilities: (a) => ({
+    canView: payments.canView(a),
+    canViewPurchaseTab: payments.canViewPurchaseTab(a),
+    canCreateSale: payments.canCreate(a, false),
+    canCreatePurchase: payments.canCreate(a, true),
+    canEditSale: payments.canEdit(a, false),
+    canEditPurchase: payments.canEdit(a, true),
+    canDelete: payments.canDelete(a),
+  }),
 };
 
 const recovery = {
