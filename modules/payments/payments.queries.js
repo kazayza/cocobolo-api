@@ -531,6 +531,11 @@ async function cancelPayment(paymentId, reason, username) {
               FROM Payments WITH (UPDLOCK, HOLDLOCK) WHERE PaymentID = @id`);
     const payment = payRes.recordset[0];
     if (!payment) throw notFoundError('الدفعة غير موجودة.');
+    // دفعة السلفة لا تُلغى من مسار الدفعات — فكّها يكون بإلغاء
+    // الفاتورة أو من إدارة سلف العميل قبل تطبيقها
+    if (payment.PaymentMethod === 'Advance') {
+      throw badRequest('لا يمكن إلغاء دفعة سلفة مطبقة على فاتورة من مسار الدفعات.');
+    }
 
     const invRes = await transaction.request()
       .input('id', sql.Int, payment.TransactionID)
@@ -538,6 +543,9 @@ async function cancelPayment(paymentId, reason, username) {
               FROM Transactions WITH (UPDLOCK, HOLDLOCK) WHERE TransactionID = @id`);
     const invoice = invRes.recordset[0];
     if (!invoice) throw notFoundError('الفاتورة المرتبطة غير موجودة.');
+    if (invoice.InvoiceStatus === 'Cancelled') {
+      throw badRequest('لا يمكن إلغاء دفعة لفاتورة ملغية.');
+    }
 
     const newPaid = Math.max(0, money(num(invoice.PaidAmount) - num(payment.Amount)));
     await transaction.request()
@@ -591,6 +599,9 @@ async function updatePayment(paymentId, data, username) {
               FROM Payments WITH (UPDLOCK, HOLDLOCK) WHERE PaymentID = @id`);
     const payment = payRes.recordset[0];
     if (!payment) throw notFoundError('الدفعة غير موجودة.');
+    if (payment.PaymentMethod === 'Advance') {
+      throw badRequest('لا يمكن تعديل دفعة سلفة مطبقة على فاتورة من مسار الدفعات.');
+    }
 
     const invRes = await transaction.request()
       .input('id', sql.Int, payment.TransactionID)

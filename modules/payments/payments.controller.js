@@ -7,7 +7,7 @@ const DENIED = 'غير مصرح لك بتنفيذ هذا الإجراء على �
 
 function sendError(res, err, fallback) {
   const status = err.statusCode || 500;
-  return errorResponse(res, status === 500 ? fallback : err.message, status, err.message);
+  return errorResponse(res, status === 500 ? fallback : err.message, status);
 }
 
 // GET /api/payments — قائمة بيع/شراء (بوابة العرض في المسارات)
@@ -40,10 +40,12 @@ async function create(req, res) {
     if (!transactionId) return errorResponse(res, 'يرجى اختيار الفاتورة.', 400);
     const invoice = await q.getTransactionType(transactionId);
     if (!invoice) return notFoundResponse(res, 'الفاتورة غير موجودة.');
-    if (!policies.payments.canCreate(req.auth, q.isPurchaseType(invoice.TransactionType))) {
+    // نفس بوابة إضافة الدفعة من تفاصيل الفاتورة حتى لا يتجاوزها
+    // المسار المستقل: بيع frm_SalesInvoiveNew:Edit أو أدمن
+    if (!policies.invoices.canAddPayment(req.auth, q.isPurchaseType(invoice.TransactionType))) {
       return errorResponse(res, DENIED, 403);
     }
-    const paymentId = await transactionsQueries.addPayment({
+    const result = await transactionsQueries.addPayment({
       transactionId,
       amount: req.body.amount,
       cashBoxId: req.body.cashBoxId,
@@ -54,9 +56,9 @@ async function create(req, res) {
     });
     return res.status(201).json({
       success: true,
-      paymentId,
+      paymentId: result.paymentId,
       message: 'تم تسجيل الدفعة بنجاح.',
-      data: { paymentId },
+      data: result,
     });
   } catch (err) {
     console.error('payments.create:', err);

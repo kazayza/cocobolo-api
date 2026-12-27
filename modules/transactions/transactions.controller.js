@@ -16,6 +16,14 @@ function sendOperationResult(res, result) {
 }
 
 // جلب كل الفواتير
+// رسائل عربية عامة فقط: أخطاء التحقق ذات statusCode تحمل رسالتها
+// العربية، وأي خطأ آخر (قاعدة بيانات/استثناء) لا يصل العميل خامًا.
+function sendSafeError(res, err, fallback) {
+  const status = err?.statusCode || 500;
+  const message = status !== 500 && err?.message ? err.message : fallback;
+  return errorResponse(res, message, status);
+}
+
 async function getAll(req, res) {
   try {
     const {
@@ -76,7 +84,7 @@ async function getAll(req, res) {
     });
   } catch (err) {
     console.error('خطأ في جلب الفواتير:', err);
-    return errorResponse(res, 'فشل تحميل الفواتير', 500, err.message);
+    return sendSafeError(res, err, 'فشل تحميل الفواتير');
   }
 }
 
@@ -98,7 +106,7 @@ async function getById(req, res) {
     });
   } catch (err) {
     console.error('خطأ في جلب الفاتورة:', err);
-    return errorResponse(res, 'فشل تحميل الفاتورة', 500, err.message);
+    return sendSafeError(res, err, 'فشل تحميل الفاتورة');
   }
 }
 
@@ -124,7 +132,7 @@ async function getSummary(req, res) {
     return res.json(summary);
   } catch (err) {
     console.error('خطأ في جلب الملخص:', err);
-    return errorResponse(res, 'فشل تحميل الملخص', 500, err.message);
+    return sendSafeError(res, err, 'فشل تحميل الملخص');
   }
 }
 
@@ -133,8 +141,8 @@ async function create(req, res) {
   try {
     const { partyId, transactionType, warehouseId } = req.body;
 
-    if (!partyId || !transactionType || !warehouseId) {
-      return errorResponse(res, 'البيانات غير مكتملة', 400);
+    if (!transactionType || !warehouseId || (transactionType !== 'Purchase' && !partyId)) {
+      return errorResponse(res, 'البيانات غير مكتملة: العميل ونوع الفاتورة والمخزن مطلوبة.', 400);
     }
     const canCreate = transactionType === 'Purchase'
       ? invoicePolicy.canCreatePurchase(req.auth)
@@ -150,12 +158,16 @@ async function create(req, res) {
       success: true,
       transactionId: created.transactionId,
       mirrorTransactionId: created.mirrorTransactionId ?? null,
+      referenceNumber: created.referenceNumber ?? null,
+      grandTotal: created.grandTotal ?? null,
+      paidAmount: created.paidAmount ?? null,
+      remainingAmount: created.remainingAmount ?? null,
+      invoiceStatus: created.invoiceStatus ?? null,
       message: 'تم إنشاء الفاتورة بنجاح'
     });
   } catch (err) {
     console.error('خطأ في إنشاء الفاتورة:', err);
-    const status = err.statusCode || 500;
-    return errorResponse(res, status === 500 ? 'فشل إنشاء الفاتورة' : err.message, status, err.message);
+    return sendSafeError(res, err, 'فشل إنشاء الفاتورة');
   }
 }
 
@@ -174,8 +186,7 @@ async function cancel(req, res) {
     return successResponse(res, null, result.message);
   } catch (err) {
     console.error('❌ cancel:', err.message);
-    const status = err.statusCode || 500;
-    return errorResponse(res, status === 500 ? 'فشل إلغاء الفاتورة' : err.message, status, err.message);
+    return sendSafeError(res, err, 'فشل إلغاء الفاتورة');
   }
 }
 
@@ -189,21 +200,27 @@ async function addPayment(req, res) {
       return errorResponse(res, 'المبلغ مطلوب ويجب أن يكون أكبر من صفر', 400);
     }
 
-    const paymentId = await transactionsQueries.addPayment({
+    const result = await transactionsQueries.addPayment({
       transactionId: id,
-      ...req.body,
+      amount: req.body.amount,
+      cashBoxId: req.body.cashBoxId,
+      paymentMethod: req.body.paymentMethod,
+      paymentDate: req.body.paymentDate,
+      notes: req.body.notes,
       createdBy: req.auth.username,
     });
 
     return res.json({
       success: true,
-      paymentId: paymentId,
+      paymentId: result.paymentId,
+      paidAmount: result.paidAmount,
+      remainingAmount: result.remainingAmount,
+      invoiceStatus: result.invoiceStatus,
       message: 'تم إضافة الدفعة بنجاح'
     });
   } catch (err) {
     console.error('خطأ في إضافة الدفعة:', err);
-    const status = err.statusCode || 500;
-    return errorResponse(res, status === 500 ? 'فشل إضافة الدفعة' : err.message, status, err.message);
+    return sendSafeError(res, err, 'فشل إضافة الدفعة');
   }
 }
 
@@ -217,7 +234,7 @@ async function getPayments(req, res) {
     return res.json(payments);
   } catch (err) {
     console.error('خطأ في جلب المدفوعات:', err);
-    return errorResponse(res, 'فشل تحميل المدفوعات', 500, err.message);
+    return sendSafeError(res, err, 'فشل تحميل المدفوعات');
   }
 }
 
@@ -236,11 +253,11 @@ async function requestEdit(req, res) {
     const { reason } = req.body || {};
     if (!String(reason || '').trim()) return errorResponse(res, 'سبب التعديل مطلوب', 400);
 
-    await transactionsQueries.requestEdit(id, req.auth.username, reason);
+    await transactionsQueries.requestEdit(id, req.auth.username, reason, req.auth);
     return successResponse(res, null, 'تم إرسال طلب التعديل بنجاح');
   } catch (err) {
     console.error('❌ requestEdit:', err.message);
-    return errorResponse(res, 'فشل إرسال طلب التعديل', 500, err.message);
+    return sendSafeError(res, err, 'فشل إرسال طلب التعديل');
   }
 }
 
@@ -252,7 +269,7 @@ async function getPendingEditRequests(req, res) {
     return successResponse(res, requests, 'تم جلب الطلبات بنجاح');
   } catch (err) {
     console.error('❌ getPendingEditRequests:', err.message);
-    return errorResponse(res, 'فشل جلب الطلبات', 500, err.message);
+    return sendSafeError(res, err, 'فشل جلب الطلبات');
   }
 }
 
@@ -272,7 +289,7 @@ async function approveEdit(req, res) {
     return successResponse(res, null, 'تمت الموافقة على طلب التعديل');
   } catch (err) {
     console.error('❌ approveEdit:', err.message);
-    return errorResponse(res, 'فشل الموافقة', 500, err.message);
+    return sendSafeError(res, err, 'فشل الموافقة');
   }
 }
 
@@ -289,7 +306,7 @@ async function rejectEdit(req, res) {
     return successResponse(res, null, 'تم رفض طلب التعديل');
   } catch (err) {
     console.error('❌ rejectEdit:', err.message);
-    return errorResponse(res, 'فشل الرفض', 500, err.message);
+    return sendSafeError(res, err, 'فشل الرفض');
   }
 }
 
@@ -301,19 +318,23 @@ async function applyEdit(req, res) {
     const id = parseInt(req.params.id, 10);
     if (!id) return errorResponse(res, 'معرّف فاتورة غير صالح', 400);
 
-    const { dueDate, discountPercentage, discountAmount } = req.body || {};
+    const { dueDate, discountPercentage, discountAmount, discountEntryMode } = req.body || {};
+    const reason = req.body?.reason || req.body?.fullEditReason || req.body?.changeReason;
+    if (!String(reason || '').trim()) return errorResponse(res, 'سبب التعديل إلزامي.', 400);
 
-    await transactionsQueries.applyInvoiceEdit({
+    const result = await transactionsQueries.applyInvoiceEdit({
       transactionId: id,
       dueDate,
       discountPercentage,
       discountAmount,
+      discountEntryMode,
+      reason,
       editedBy: req.auth.username,
     });
-    return successResponse(res, null, 'تم تطبيق التعديل بنجاح');
+    return successResponse(res, result, 'تم تطبيق التعديل بنجاح');
   } catch (err) {
     console.error('❌ applyEdit:', err.message);
-    return errorResponse(res, 'فشل تطبيق التعديل', 500, err.message);
+    return sendSafeError(res, err, 'فشل تطبيق التعديل');
   }
 }
 
@@ -338,11 +359,15 @@ async function updateDetailPrice(req, res) {
       req.auth.username, changeReason,
     );
 
-    if (!result.success) return errorResponse(res, result.message, 400);
-    return successResponse(res, null, 'تم تعديل سعر الصنف وتسجيله في سجل التسعير');
+    if (!result.success) return errorResponse(res, result.message, result.status || 400);
+    return successResponse(res, {
+      grandTotal: result.grandTotal,
+      remainingAmount: result.remainingAmount,
+      invoiceStatus: result.invoiceStatus,
+    }, 'تم تعديل سعر الصنف وتسجيله في سجل التسعير');
   } catch (err) {
     console.error('❌ updateDetailPrice:', err.message);
-    return errorResponse(res, 'فشل تعديل السعر', 500, err.message);
+    return sendSafeError(res, err, 'فشل تعديل السعر');
   }
 }
 
@@ -369,7 +394,7 @@ async function getFullInvoice(req, res) {
     return successResponse(res, data, 'تم جلب بيانات الفاتورة');
   } catch (err) {
     console.error('❌ getFullInvoice:', err.message);
-    return errorResponse(res, 'فشل جلب بيانات الفاتورة', 500, err.message);
+    return sendSafeError(res, err, 'فشل جلب بيانات الفاتورة');
   }
 }
 
@@ -384,11 +409,11 @@ async function update(req, res) {
       ...req.body,
       editedBy: req.auth.username,
     });
-    if (!result.success) return errorResponse(res, result.message, 400);
-    return successResponse(res, null, 'تم تحديث الفاتورة بنجاح - تم إعادة حساب الإجماليات');
+    if (!result.success) return errorResponse(res, result.message, result.status || 400);
+    return successResponse(res, null, 'تم حفظ التعديل المحدود بنجاح');
   } catch (err) {
     console.error('❌ update:', err.message);
-    return errorResponse(res, 'فشل تحديث الفاتورة', 500, err.message);
+    return sendSafeError(res, err, 'فشل تحديث الفاتورة');
   }
 }
 
@@ -401,7 +426,7 @@ async function getEditModel(req, res) {
     return sendOperationResult(res, result);
   } catch (err) {
     console.error('getEditModel:', err);
-    return errorResponse(res, 'فشل تحميل نموذج تعديل الفاتورة', 500, err.message);
+    return sendSafeError(res, err, 'فشل تحميل نموذج تعديل الفاتورة');
   }
 }
 
@@ -415,7 +440,7 @@ async function fullEdit(req, res) {
     return sendOperationResult(res, result);
   } catch (err) {
     console.error('fullEdit invoice:', err);
-    return errorResponse(res, 'فشل حفظ التعديل الكامل', 500, err.message);
+    return sendSafeError(res, err, 'فشل حفظ التعديل الكامل');
   }
 }
 
@@ -428,7 +453,7 @@ async function getEditHistory(req, res) {
     return sendOperationResult(res, result);
   } catch (err) {
     console.error('getEditHistory:', err);
-    return errorResponse(res, 'فشل تحميل سجل التعديلات', 500, err.message);
+    return sendSafeError(res, err, 'فشل تحميل سجل التعديلات');
   }
 }
 
@@ -443,7 +468,7 @@ async function restoreSnapshot(req, res) {
     return sendOperationResult(res, result);
   } catch (err) {
     console.error('restoreSnapshot:', err);
-    return errorResponse(res, 'فشل استرجاع نسخة الفاتورة', 500, err.message);
+    return sendSafeError(res, err, 'فشل استرجاع نسخة الفاتورة');
   }
 }
 
@@ -456,7 +481,58 @@ async function syncMirror(req, res) {
     return sendOperationResult(res, result);
   } catch (err) {
     console.error('syncMirror:', err);
-    return errorResponse(res, 'فشل مزامنة فاتورة الشراء المرآة', 500, err.message);
+    return sendSafeError(res, err, 'فشل مزامنة فاتورة الشراء المرآة');
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// نموذج الفاتورة: رقم مقترح + مخازن + منتجات
+// ═══════════════════════════════════════════════════════════
+async function getNextNumber(req, res) {
+  try {
+    const type = req.query.type === 'Purchase' ? 'Purchase' : 'Sale';
+    const canCreate = type === 'Purchase'
+      ? invoicePolicy.canCreatePurchase(req.auth)
+      : invoicePolicy.canCreateSales(req.auth);
+    if (!canCreate && !invoicePolicy.canFullEdit(req.auth)) {
+      return errorResponse(res, 'ليس لديك صلاحية إنشاء هذه الفاتورة', 403);
+    }
+    const data = await transactionsQueries.getNextInvoiceNumber(type);
+    return successResponse(res, data, 'تم جلب رقم الفاتورة المقترح');
+  } catch (err) {
+    console.error('getNextNumber:', err);
+    return sendSafeError(res, err, 'فشل جلب رقم الفاتورة المقترح');
+  }
+}
+
+async function getFormWarehouses(req, res) {
+  try {
+    const warehouses = await transactionsQueries.getFormWarehouses(req.auth.username);
+    return res.json(warehouses);
+  } catch (err) {
+    console.error('getFormWarehouses:', err);
+    return sendSafeError(res, err, 'فشل تحميل المخازن');
+  }
+}
+
+async function getFormProducts(req, res) {
+  try {
+    const canUse = invoicePolicy.canCreateSales(req.auth)
+      || invoicePolicy.canFullEdit(req.auth)
+      || invoicePolicy.canViewSales(req.auth)
+      || invoicePolicy.canCreatePurchase(req.auth);
+    if (!canUse) return errorResponse(res, 'ليس لديك صلاحية عرض منتجات الفاتورة', 403);
+    const products = await transactionsQueries.getFormProducts({
+      partyId: req.query.partyId || req.query.customerId || null,
+      warehouseId: req.query.warehouseId || null,
+      search: req.query.search || req.query.q || '',
+      source: req.query.source || 'all',
+      limit: req.query.limit || 50,
+    });
+    return res.json(products);
+  } catch (err) {
+    console.error('getFormProducts:', err);
+    return sendSafeError(res, err, 'فشل تحميل منتجات الفاتورة');
   }
 }
 
@@ -482,4 +558,7 @@ module.exports = {
   getEditHistory,
   restoreSnapshot,
   syncMirror,
+  getNextNumber,
+  getFormWarehouses,
+  getFormProducts,
 };

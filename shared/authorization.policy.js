@@ -66,6 +66,17 @@ const invoices = {
   canCancel: (a) => roles.admin(a)
     || hasAnyClaim(a, 'frm_PartiesInvoices:Cancel', 'frm_PartiesInvoices:Cancel:View'),
   canFullEdit: (a) => roles.admin(a) || roles.accountManager(a),
+  // إضافة دفعة لاحقة من تفاصيل فاتورة البيع (قائمة بيومى لشاشة
+  // الفاتورة): frm_SalesInvoiveNew:Edit بهذا الإملاء أو الأدمن فقط —
+  // لا بدائل أدوار (AccountManager/Sales بلا الادعاء لا يضيفان).
+  // فاتورة الشراء تبقى على بوابة المدفوعات القائمة (payments.canCreate)
+  // كما هي في الويب، وتُحسم هنا حتى لا يتجاوزها أي مسار بديل.
+  canAddPayment: (a, isPurchase) => (isPurchase
+    ? payments.canCreate(a, true)
+    : roles.admin(a) || hasClaim(a, 'frm_SalesInvoiveNew:Edit')),
+  // طلب تعديل بيع: حق عرض فواتير البيع شرط، والقيود الحالية
+  // (غير ملغاة/غير مسددة/بلا طلب معلق أو معتمد) في الاستعلام.
+  canRequestEdit: (a) => roles.admin(a) || hasClaim(a, 'frm_PartiesInvoices:View'),
   canApproveEdit: (a) => roles.admin(a) || roles.accountManager(a),
   canViewProfit: (a) => roles.admin(a) || roles.accountManager(a),
   canViewHistory: (a) => roles.admin(a) || roles.accountManager(a),

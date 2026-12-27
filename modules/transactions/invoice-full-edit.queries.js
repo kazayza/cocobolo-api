@@ -54,11 +54,49 @@ function normalizeItem(raw) {
 function normalizeNewCharge(raw) {
   const type = String(pick(raw, 'chargeType', 'ChargeType') || 'Other');
   return {
-    chargeType: VALID_NEW_CHARGES.has(type) ? type : 'Other',
+    // النوع الخام يُحفظ هنا ليُرفض غير المسموح صراحة في الحفظ
+    // بدل تحويله بصمت إلى «أخرى»
+    chargeType: type,
     chargeDescription: String(pick(raw, 'chargeDescription', 'description', 'ChargeDescription') || '').trim(),
     chargeAmount: money(pick(raw, 'chargeAmount', 'amount', 'ChargeAmount')),
     notes: String(pick(raw, 'notes', 'Notes') || '').trim(),
   };
+}
+
+// ملاحظة البند بلا بادئة الفئة [Tier] للعرض وإعادة الحفظ
+function stripTierNote(notes) {
+  return String(notes || '').replace(/^\[(CClass|Premium|Elite)\]\s*-?\s*/, '').trim();
+}
+
+function isFullyPaid(grandTotal, paidAmount) {
+  return num(grandTotal) > 0 && num(paidAmount) >= num(grandTotal);
+}
+
+// تحقق صريح من الخصم كما أُدخل: نسبة 0..100 أو قيمة لا تتجاوز
+// إجمالي الأصناف، بلا تطبيق على الرسوم وبلا تقريب لأقرب 100.
+// يعيد رسالة عربية عند الرفض أو null عند القبول.
+function validateDiscountInput(data, totalAmount) {
+  const entryMode = String(pick(data, 'discountEntryMode', 'DiscountEntryMode') || '').toLowerCase();
+  if (entryMode && entryMode !== 'amount' && entryMode !== 'percent') {
+    return 'صيغة إدخال الخصم غير صالحة.';
+  }
+  const amountRaw = pick(data, 'discountAmount', 'DiscountAmount');
+  const pctRaw = pick(data, 'discountPercentage', 'DiscountPercentage');
+  const amountIn = (amountRaw == null || amountRaw === '') ? null : Number(amountRaw);
+  const pctIn = (pctRaw == null || pctRaw === '') ? null : Number(pctRaw);
+  if (amountIn != null && !Number.isFinite(amountIn)) return 'قيمة الخصم غير صالحة.';
+  if (pctIn != null && !Number.isFinite(pctIn)) return 'نسبة الخصم غير صالحة.';
+  const amountEntered = entryMode === 'amount'
+    || (!entryMode && amountIn != null && amountIn > 0 && !(pctIn != null && pctIn > 0));
+  if (amountEntered) {
+    if (amountIn != null && amountIn < 0) return 'قيمة الخصم لا يمكن أن تكون سالبة.';
+    if (amountIn != null && money(amountIn) > money(totalAmount)) {
+      return 'قيمة الخصم لا يمكن أن تتجاوز إجمالي الأصناف.';
+    }
+  } else if (pctIn != null && pctIn !== 0 && (pctIn < 0 || pctIn > 100)) {
+    return 'نسبة الخصم يجب أن تكون بين صفر و100%.';
+  }
+  return null;
 }
 
 function calculateTotals(data, items, oldChargesTotal, newCharges) {
@@ -150,7 +188,7 @@ async function getDetails(poolOrTransaction, transactionId) {
       WHERE td.TransactionID = @id
       ORDER BY td.DetailID
     `);
-  return result.recordset;
+  return result.recordset.map((row) => ({ ...row, ItemNotes: stripTierNote(row.Notes) }));
 }
 
 async function getCharges(poolOrTransaction, transactionId) {
@@ -299,8 +337,22 @@ async function getEditModel(transactionId, auth) {
         canViewHistory: policy.invoices.canViewHistory(auth),
         canRestore: policy.invoices.canRestore(auth),
         canViewProfit: canProfit,
-        // إلغاء الفاتورة بصلاحية الحذف frm_PartiesInvoices:Delete (Item 14)
         canCancel: policy.invoices.canCancel(auth),
+        // إضافة دفعة لاحقة: بيع frm_SalesInvoiveNew:Edit أو أدمن،
+        // وشراء ببوابة المدفوعات القائمة — مع متبقٍ فعلي وغير ملغاة
+        canAddPayment: policy.invoices.canAddPayment(auth, header.TransactionType === 'Purchase')
+          && header.InvoiceStatus !== 'Cancelled'
+          && money(num(header.GrandTotal) - num(header.PaidAmount)) > 0,
+        canRequestEdit: header.TransactionType === 'Sale'
+          && policy.invoices.canRequestEdit(auth)
+          && header.InvoiceStatus !== 'Cancelled'
+          && !isFullyPaid(header.GrandTotal, header.PaidAmount)
+          && ![1, 2].includes(Number(header.EditStatus)),
+        canApplyEdit: policy.invoices.canFullEdit(auth),
+        canEditDetailPrice: policy.invoices.canFullEdit(auth),
+        remainingAmount: money(num(header.GrandTotal) - num(header.PaidAmount)),
+        isFullyPaid: isFullyPaid(header.GrandTotal, header.PaidAmount),
+        isCancelled: header.InvoiceStatus === 'Cancelled',
       },
     },
   };
@@ -478,11 +530,21 @@ async function fullEditInvoice(transactionId, rawData, auth) {
   }
 
   const newCharges = (pick(rawData, 'newCharges', 'NewCharges') || [])
-    .map(normalizeNewCharge)
-    .filter((charge) => charge.chargeAmount > 0);
+    .map(normalizeNewCharge);
+  if (newCharges.some((charge) => !VALID_NEW_CHARGES.has(charge.chargeType))) {
+    return { ok: false, status: 400, message: 'نوع الرسم الإضافي الجديد يجب أن يكون شحنًا أو تركيبًا أو أخرى.' };
+  }
   if (newCharges.some((charge) => !charge.chargeDescription)) {
     return { ok: false, status: 400, message: 'وصف الرسم الإضافي الجديد إلزامي.' };
   }
+  if (newCharges.some((charge) => !(charge.chargeAmount > 0))) {
+    return { ok: false, status: 400, message: 'مبلغ الرسم الإضافي الجديد يجب أن يكون أكبر من صفر.' };
+  }
+  // خصم صريح قبل فتح المعاملة: إجمالي الأصناف من البنود نفسها
+  const itemsTotalForDiscount = money(items.reduce(
+    (sum, item) => sum + money(item.quantity * item.unitPrice), 0));
+  const discountError = validateDiscountInput(rawData, itemsTotalForDiscount);
+  if (discountError) return { ok: false, status: 400, message: discountError };
 
   const pool = await connectDB();
   const dbTransaction = new sql.Transaction(pool);
@@ -503,9 +565,21 @@ async function fullEditInvoice(transactionId, rawData, auth) {
       await dbTransaction.rollback();
       return { ok: false, status: 400, message: 'لا يمكن تعديل فاتورة ملغية.' };
     }
-    if (header.InvoiceStatus === 'Paid') {
+    if (header.InvoiceStatus === 'Paid' || isFullyPaid(header.GrandTotal, header.PaidAmount)) {
       await dbTransaction.rollback();
       return { ok: false, status: 400, message: 'لا يمكن تعديل فاتورة مسددة بالكامل.' };
+    }
+    // العميل ورقم الفاتورة قراءة فقط عند التعديل
+    const partyIn = pick(rawData, 'partyId', 'PartyID', 'PartyId');
+    if (partyIn != null && partyIn !== '' && Number(partyIn) !== Number(header.PartyID)) {
+      await dbTransaction.rollback();
+      return { ok: false, status: 400, message: 'لا يمكن تغيير عميل الفاتورة عند التعديل.' };
+    }
+    const referenceIn = pick(rawData, 'referenceNumber', 'ReferenceNumber');
+    if (referenceIn != null && String(referenceIn).trim() !== ''
+      && String(referenceIn).trim() !== String(header.ReferenceNumber || '')) {
+      await dbTransaction.rollback();
+      return { ok: false, status: 400, message: 'رقم الفاتورة للقراءة فقط عند التعديل ولا يمكن تغييره.' };
     }
 
     const oldDetails = await getDetails(dbTransaction, transactionId);
@@ -528,6 +602,36 @@ async function fullEditInvoice(transactionId, rawData, auth) {
     if (items.some((i) => !productMap.has(i.productId))) {
       await dbTransaction.rollback();
       return { ok: false, status: 400, message: 'يوجد صنف غير موجود أو تم حذفه.' };
+    }
+    // منع تكرار المنتج: بنود قائمة مكررة تاريخيًا تبقى كما هي،
+    // لكن لا يُضاف بند جديد لمنتج موجود في الفاتورة ولا يُستبدل
+    // بند بمنتج يكرر بندًا آخر
+    {
+      const oldProductByDetail = new Map(oldDetails.map((d) => [Number(d.DetailID), Number(d.ProductID)]));
+      const keptProducts = new Map();
+      for (const item of items) {
+        const isUnchangedProduct = item.detailId > 0
+          && oldProductByDetail.get(item.detailId) === item.productId;
+        if (!isUnchangedProduct && keptProducts.has(item.productId)) {
+          await dbTransaction.rollback();
+          return { ok: false, status: 400, message: 'لا يمكن تكرار نفس المنتج في بنود الفاتورة. عدّل كمية البند القائم بدل إضافته مرة أخرى.' };
+        }
+        if (isUnchangedProduct && keptProducts.has(item.productId)
+          && items.some((other) => other !== item && other.productId === item.productId
+            && !(other.detailId > 0 && oldProductByDetail.get(other.detailId) === other.productId))) {
+          await dbTransaction.rollback();
+          return { ok: false, status: 400, message: 'لا يمكن تكرار نفس المنتج في بنود الفاتورة. عدّل كمية البند القائم بدل إضافته مرة أخرى.' };
+        }
+        keptProducts.set(item.productId, item);
+        // منتج عميل آخر لا يدخل ببند جديد أو مستبدل
+        const product = productMap.get(item.productId);
+        if (header.TransactionType === 'Sale' && !isUnchangedProduct
+          && product?.Customer != null
+          && Number(product.Customer) !== Number(header.PartyID)) {
+          await dbTransaction.rollback();
+          return { ok: false, status: 400, message: `المنتج «${product.ProductName || item.productId}» مخصص لعميل آخر ولا يمكن إضافته لهذه الفاتورة.` };
+        }
+      }
     }
 
     // حارس البنود المسلَّمة — مرآة CheckDeliveredLinesGuardAsync في بلازور
@@ -596,7 +700,10 @@ async function fullEditInvoice(transactionId, rawData, auth) {
       }
     }
 
-    const totals = calculateTotals(rawData, items, header.TotalChargesAmount, newCharges);
+    const existingCharges = await getCharges(dbTransaction, transactionId);
+    const existingChargesTotal = money(existingCharges.reduce(
+      (sum, charge) => sum + num(charge.ChargeAmount), 0));
+    const totals = calculateTotals(rawData, items, existingChargesTotal, newCharges);
     if (totals.grandTotal < num(header.PaidAmount)) {
       await dbTransaction.rollback();
       return {
@@ -608,6 +715,24 @@ async function fullEditInvoice(transactionId, rawData, auth) {
 
     const oldWarehouse = Number(header.WarehouseID);
     const newWarehouse = Number(pick(rawData, 'warehouseId', 'WarehouseID', 'WarehouseId') || oldWarehouse);
+    if (!newWarehouse) {
+      await dbTransaction.rollback();
+      return { ok: false, status: 400, message: 'يرجى اختيار المخزن.' };
+    }
+    if (newWarehouse !== oldWarehouse) {
+      const warehouseRes = await dbTransaction.request()
+        .input('warehouseId', sql.Int, newWarehouse)
+        .query(`SELECT WarehouseID, IsActive FROM Warehouses WHERE WarehouseID = @warehouseId`);
+      const warehouseRow = warehouseRes.recordset[0];
+      if (!warehouseRow) {
+        await dbTransaction.rollback();
+        return { ok: false, status: 400, message: 'المخزن المختار غير موجود.' };
+      }
+      if (warehouseRow.IsActive === false || warehouseRow.IsActive === 0) {
+        await dbTransaction.rollback();
+        return { ok: false, status: 400, message: 'المخزن المختار غير نشط. اختر مخزنًا نشطًا.' };
+      }
+    }
     const oldById = new Map(oldDetails.map((d) => [Number(d.DetailID), d]));
     const unchanged = (item, old) => Boolean(old)
       && item.productId === Number(old.ProductID)
@@ -725,7 +850,8 @@ async function fullEditInvoice(transactionId, rawData, auth) {
 
     const keepIds = [];
     for (const item of items) {
-      const notes = item.notes ? `[${item.pricingTier}] ${item.notes}` : `[${item.pricingTier}]`;
+      const cleanNotes = stripTierNote(item.notes);
+      const notes = cleanNotes ? `[${item.pricingTier}] ${cleanNotes}` : `[${item.pricingTier}]`;
       // موعد البند الفعّال للكتابة: المُدخل مطبَّعًا، أو المخزون إن لم
       // يرسل العميل حقول الموعد أصلًا (حتى لا تُمحى مواعيد قائمة بصمت)
       const oldForDates = item.detailId > 0 ? oldById.get(item.detailId) : null;
@@ -939,7 +1065,12 @@ async function fullEditInvoice(transactionId, rawData, auth) {
       message: `تم حفظ التعديل الكامل للفاتورة ${header.ReferenceNumber || transactionId} بنجاح.`,
       data: {
         transactionId,
-        totals,
+        totals: {
+          ...totals,
+          paidAmount: money(header.PaidAmount),
+          remainingAmount: money(totals.grandTotal - num(header.PaidAmount)),
+          invoiceStatus: computeStatus(totals.grandTotal, num(header.PaidAmount)),
+        },
         mirrorSyncNeeded: mirror,
       },
     };
@@ -1128,4 +1259,9 @@ module.exports = {
   syncMirrorWithSale,
   assertCanView,
   computeProfit,
+  calculateTotals,
+  validateDiscountInput,
+  stripTierNote,
+  isFullyPaid,
+  normalizeNewCharge,
 };

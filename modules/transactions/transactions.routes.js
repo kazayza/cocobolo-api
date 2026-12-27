@@ -2,24 +2,25 @@ const express = require('express');
 const router = express.Router();
 const transactionsController = require('./transactions.controller');
 const { authenticate, requirePolicy } = require('../../core/auth.middleware');
-const { invoices: invoicePolicy, payments: paymentsPolicy } = require('../../shared/authorization.policy');
+const { invoices: invoicePolicy } = require('../../shared/authorization.policy');
 const paymentsQueries = require('../payments/payments.queries');
 const transactionsQueries = require('./transactions.queries');
 const { errorResponse } = require('../../shared/response.helper');
 
-// بوابة إضافة دفعة: payments.canCreate تُحسم بنوع الفاتورة الهدف
-// (بيع/شراء) — تُحمَّل من قاعدة البيانات قبل أي كتابة.
+// بوابة إضافة دفعة لاحقة من التفاصيل: بيع بصلاحية
+// frm_SalesInvoiveNew:Edit أو الأدمن، وشراء ببوابة المدفوعات
+// القائمة — تُحسم بنوع الفاتورة المحمَّل قبل أي كتابة.
 async function paymentsCreateGate(req, res, next) {
   try {
     const invoice = await paymentsQueries.getTransactionType(parseInt(req.params.id, 10));
     if (!invoice) return errorResponse(res, 'الفاتورة غير موجودة.', 404);
-    if (!paymentsPolicy.canCreate(req.auth, paymentsQueries.isPurchaseType(invoice.TransactionType))) {
-      return errorResponse(res, 'غير مصرح لك بتنفيذ هذا الإجراء على المدفوعات.', 403);
+    if (!invoicePolicy.canAddPayment(req.auth, paymentsQueries.isPurchaseType(invoice.TransactionType))) {
+      return errorResponse(res, 'غير مصرح لك بإضافة دفعة لهذه الفاتورة.', 403);
     }
     return next();
   } catch (err) {
     console.error('paymentsCreateGate:', err);
-    return errorResponse(res, 'فشل التحقق من صلاحية الدفع', 500, err.message);
+    return errorResponse(res, 'فشل التحقق من صلاحية الدفع', 500);
   }
 }
 
@@ -40,7 +41,7 @@ async function fullInvoiceGate(req, res, next) {
     return next();
   } catch (err) {
     console.error('fullInvoiceGate:', err);
-    return errorResponse(res, 'فشل التحقق من صلاحية عرض الفاتورة', 500, err.message);
+    return errorResponse(res, 'فشل التحقق من صلاحية عرض الفاتورة', 500);
   }
 }
 
@@ -53,6 +54,12 @@ router.use(authenticate);
 
 // ملخص الفواتير
 router.get('/summary', transactionsController.getSummary);
+
+// نموذج الإنشاء/التعديل: رقم مقترح ومخازن نشطة باسم الفرع
+// ومنتجات عميل/معرض — قبل مسارات /:id حتى لا تُبتلع
+router.get('/next-number', transactionsController.getNextNumber);
+router.get('/form-warehouses', transactionsController.getFormWarehouses);
+router.get('/form-products', transactionsController.getFormProducts);
 
 // قائمة طلبات التعديل المعلقة (Admin/AccountManager)
 router.get(
@@ -99,8 +106,8 @@ router.get('/:id', transactionsController.getById);
 // إنشاء فاتورة جديدة
 router.post('/', transactionsController.create);
 
-// إضافة دفعة لفاتورة — بوابة المدفوعات (PaymentService.CanMutatePayment)
-// لا بوابة تعديل الفواتير: تُحسم بنوع الفاتورة داخل paymentsCreateGate.
+// إضافة دفعة لفاتورة — تُحسم بنوع الفاتورة داخل paymentsCreateGate
+// (بيع: frm_SalesInvoiveNew:Edit أو أدمن — شراء: بوابة المدفوعات)
 router.post(
   '/:id/payments',
   paymentsCreateGate,
@@ -129,7 +136,8 @@ router.post(
   transactionsController.rejectEdit,
 );
 
-// تطبيق التعديل الفعلي (تاريخ تسليم + خصم) - مصحح 100% لحساب الإجماليات
+// تطبيق تعديل سريع (موعد تسليم + خصم) — مستخدم من الفرونت فلا
+// يُحذف، ومغلق بقيود التعديل الكامل وسبب إلزامي
 router.put(
   '/:id/apply-edit',
   requirePolicy(invoicePolicy.canFullEdit),
@@ -143,7 +151,8 @@ router.put(
   transactionsController.updateDetailPrice,
 );
 
-// التعديل المحدود (ملاحظات/تسليم...) للأدوار المسموحة
+// التعديل المحدود فقط: ملاحظات/موعد تسليم/حالة تسليم/طريقة
+// دفع/فرصة مرتبطة — الخصم والأصناف من التعديل الكامل فقط
 router.put(
   '/:id',
   requirePolicy(invoicePolicy.canLimitedEdit),

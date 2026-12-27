@@ -146,6 +146,22 @@ function executeQuery(rawText, p) {
       })),
     };
   }
+  if (text.includes('FROM Warehouses WHERE WarehouseID = @warehouseId')) {
+    return { recordset: [{ WarehouseID: p.warehouseId, IsActive: 1, BranchId: 3 }] };
+  }
+  if (text.includes('SELECT employeeID FROM Users')) {
+    return { recordset: [{ employeeID: 5 }] };
+  }
+  if (text.includes('SELECT DefaultBranchID AS DefaultBranchId, employeeID AS EmployeeId FROM Users')) {
+    return { recordset: [{ DefaultBranchId: 3, EmployeeId: 5 }] };
+  }
+  if (text.includes('SELECT BranchID AS BranchId FROM Employees')) {
+    return { recordset: [{ BranchId: 3 }] };
+  }
+  if (text.includes('SELECT BranchID AS BranchId FROM Warehouses')) {
+    return { recordset: [{ BranchId: 3 }] };
+  }
+  if (text.includes('INSERT INTO AdditionalCharges')) return { recordset: [] };
   if (text.includes('SELECT 1 AS X FROM Transactions')) return { recordset: [] };
   if (text.includes('SELECT TOP 1 ReferenceNumber FROM Transactions')) return { recordset: [] };
   if (text.includes('SELECT ProductID, Quantity FROM StockLevels')) {
@@ -218,6 +234,7 @@ const fakeSql = {
   Int: typeFn, Date: typeFn, DateTime: typeFn, Bit: typeFn,
   NVarChar: typeFn, VarChar: typeFn, Decimal: typeFn, MAX: 'MAX',
   Transaction: FakeTransaction,
+  ISOLATION_LEVEL: { SERIALIZABLE: 'SERIALIZABLE' },
 };
 const fakePool = { request: () => new FakeRequest() };
 

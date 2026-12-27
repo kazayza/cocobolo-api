@@ -95,6 +95,10 @@ function executeQuery(rawText, p) {
     const e = s.employees.find((x) => x.EmployeeID === p.employeeId);
     return { recordset: e ? [{ BranchId: e.BranchId }] : [] };
   }
+  if (text.includes('FROM Warehouses WHERE WarehouseID = @warehouseId')) {
+    const w = s.warehouses.find((x) => x.WarehouseID === p.warehouseId);
+    return { recordset: w ? [{ WarehouseID: w.WarehouseID, IsActive: 1, BranchId: w.BranchId }] : [] };
+  }
   if (text.includes('SELECT BranchID AS BranchId FROM Warehouses')) {
     const w = s.warehouses.find((x) => x.WarehouseID === p.warehouseId);
     return { recordset: w ? [{ BranchId: w.BranchId }] : [] };
@@ -260,6 +264,7 @@ const fakeSql = {
   Int: typeFn, Date: typeFn, DateTime: typeFn, Bit: typeFn,
   NVarChar: typeFn, VarChar: typeFn, Decimal: typeFn, MAX: 'MAX',
   Transaction: FakeTransaction,
+  ISOLATION_LEVEL: { SERIALIZABLE: 'SERIALIZABLE' },
 };
 const fakePool = { request: () => new FakeRequest() };
 const fakeDb = { sql: fakeSql, connectDB: async () => fakePool };
