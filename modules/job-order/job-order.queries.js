@@ -492,7 +492,7 @@ async function invoiceDetails(pool, invoiceId) {
              pr.ProductName AS productName, pr.Period AS productPeriod,
              pr.ProductDescription AS productDescription,
              pr.ManufacturingDescription AS manufacturingDescription,
-             pr.Qty AS productQty, pr.CreatedAt AS productCreatedAt,
+             pr.QTY AS productQty, pr.CreatedAt AS productCreatedAt,
              a.AlternativeName AS alternativeName, a.Period AS alternativePeriod
       FROM TransactionDetails d
       INNER JOIN Products pr ON pr.ProductID = d.ProductID
