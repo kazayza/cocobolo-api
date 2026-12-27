@@ -14,6 +14,11 @@ const canDelete = requirePolicy(payments.canDelete, 'غير مصرح لك بإل
 router.use(authenticate);
 
 router.get('/stats', canView, ctrl.stats);
+router.get('/due', canView, ctrl.due);
+router.get('/promises', canView, ctrl.promises);
+router.post('/promises', ctrl.createPromise);
+router.put('/promises/:id', ctrl.updatePromise);
+router.get('/party-statement', canView, ctrl.partyStatement);
 router.get('/cashboxes', ctrl.cashboxes);
 router.get('/invoices', ctrl.invoices);
 router.get('/analysis/:transactionId', ctrl.analysis);

@@ -184,6 +184,10 @@ function buildScope(filter = {}, auth = null) {
     inputs.push(['search', sql.NVarChar(200), likePattern(String(filter.search).trim())]);
     clauses.push(`(
       ${normSql('t.ReferenceNumber')} LIKE @search
+      OR LOWER((CASE WHEN t.TransactionType = 'Sale' THEN 'RCV-' ELSE 'PMT-' END)
+        + CAST(YEAR(p.PaymentDate) AS NVARCHAR(4)) + '-'
+        + RIGHT('00000' + CAST(p.PaymentID AS NVARCHAR(20)), 5)) LIKE @search
+      OR CAST(p.PaymentID AS NVARCHAR(20)) LIKE @search
       OR ${normSql('party.PartyName')} LIKE @search OR ${normSql('party.Phone')} LIKE @search OR ${normSql('party.Phone2')} LIKE @search
       OR (t.TransactionType = 'Purchase' AND ${normSql('empParty.PartyName')} LIKE @search)
     )`);
@@ -932,6 +936,274 @@ async function updatePayment(paymentId, data, username) {
   }
 }
 
+// ── تحصيلات مستحقة — فواتير عليها متبقٍ مرتبة بالأقرب استحقاقًا ──
+async function getDueCollections(filter = {}, auth = null) {
+  const type = filter.type === 'Purchase' ? 'Purchase' : 'Sale';
+  const pool = await connectDB();
+  const request = pool.request();
+  request.input('type', sql.VarChar(20), type);
+  const clauses = [
+    `t.TransactionType = @type`,
+    `t.InvoiceStatus <> 'Cancelled'`,
+    `t.GrandTotal > t.PaidAmount`,
+  ];
+  if (filter.search && String(filter.search).trim()) {
+    request.input('search', sql.NVarChar(200), likePattern(String(filter.search).trim()));
+    clauses.push(`(${normSql('t.ReferenceNumber')} LIKE @search
+      OR ${normSql('party.PartyName')} LIKE @search
+      OR ${normSql('party.Phone')} LIKE @search)`);
+  }
+  if (!policies.invoices.canSeeProtectedAccountManagerInvoices(auth)) {
+    clauses.push(`NOT (t.TransactionType = 'Sale' AND t.CreatedBy IN
+      (SELECT Username FROM Users WHERE Role = N'AccountManager'))`);
+  }
+  const result = await request.query(`
+    SELECT TOP 100
+      t.TransactionID, t.ReferenceNumber, t.TransactionType,
+      t.TransactionDate, t.DueDate, t.GrandTotal, t.PaidAmount,
+      t.InvoiceStatus, t.PartyID,
+      party.PartyName, party.Phone AS PartyPhone, party.Phone2 AS PartyPhone2,
+      DATEDIFF(DAY, CAST(GETDATE() AS DATE), CAST(t.DueDate AS DATE)) AS DaysToDue
+    FROM Transactions t
+    LEFT JOIN Parties party ON t.PartyID = party.PartyID
+    WHERE ${clauses.join(' AND ')}
+    ORDER BY CASE WHEN t.DueDate IS NULL THEN 1 ELSE 0 END,
+      t.DueDate ASC, t.TransactionDate ASC, t.TransactionID ASC
+  `);
+  const items = result.recordset.map((r) => ({
+    ...r,
+    GrandTotal: money(r.GrandTotal),
+    PaidAmount: money(r.PaidAmount),
+    Remaining: money(num(r.GrandTotal) - num(r.PaidAmount)),
+    IsOverdue: r.DaysToDue != null && Number(r.DaysToDue) < 0,
+  }));
+  return {
+    items,
+    totalRemaining: money(items.reduce((a, i) => a + i.Remaining, 0)),
+    overdueCount: items.filter((i) => i.IsOverdue).length,
+  };
+}
+
+// ── وعود الدفع — جدول جديد بسكريبت scripts/payment-promises.sql ──
+// لا إنشاء وقت التشغيل (قاعدة بيومى): غياب الجدول رد عام بلا اسم جدول.
+const PROMISE_STATUSES = ['Pending', 'Fulfilled', 'Cancelled'];
+async function promisesTableExists(pool) {
+  const r = await pool.request().query(
+    `SELECT CASE WHEN OBJECT_ID(N'dbo.PaymentPromises', N'U') IS NULL THEN 0 ELSE 1 END AS ok`,
+  );
+  return Number(r.recordset[0]?.ok || 0) === 1;
+}
+function promiseNotEnabled() {
+  return Object.assign(new Error('وعود الدفع غير مفعّلة بعد.'), { statusCode: 503 });
+}
+function mapPromise(r) {
+  const due = r.PromiseDate ? new Date(r.PromiseDate) : null;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const dueDay = due ? new Date(due) : null;
+  if (dueDay) dueDay.setHours(0, 0, 0, 0);
+  const days = dueDay ? Math.round((dueDay - today) / 86400000) : null;
+  return {
+    ...r,
+    Amount: money(r.Amount),
+    Remaining: money(num(r.GrandTotal) - num(r.PaidAmount)),
+    DaysToPromise: days,
+    IsOverdue: r.Status === 'Pending' && days != null && days < 0,
+    IsDueToday: r.Status === 'Pending' && days === 0,
+  };
+}
+async function getPromises(filter = {}, auth = null) {
+  const pool = await connectDB();
+  if (!(await promisesTableExists(pool))) throw promiseNotEnabled();
+  const type = filter.type === 'Purchase' ? 'Purchase' : 'Sale';
+  const request = pool.request();
+  request.input('type', sql.VarChar(20), type);
+  const clauses = [`t.TransactionType = @type`];
+  if (filter.status && PROMISE_STATUSES.includes(String(filter.status))) {
+    request.input('status', sql.VarChar(20), String(filter.status));
+    clauses.push('pp.Status = @status');
+  } else if (filter.status) {
+    throw badRequest('حالة الوعد غير صالحة.');
+  }
+  if (filter.transactionId) {
+    const tid = parseInt(filter.transactionId, 10);
+    if (!tid) throw badRequest('قيمة فلتر غير صالحة.');
+    request.input('transactionId', sql.Int, tid);
+    clauses.push('pp.TransactionID = @transactionId');
+  }
+  if (!policies.invoices.canSeeProtectedAccountManagerInvoices(auth)) {
+    clauses.push(`NOT (t.TransactionType = 'Sale' AND t.CreatedBy IN
+      (SELECT Username FROM Users WHERE Role = N'AccountManager'))`);
+  }
+  const result = await request.query(`
+    SELECT TOP 200
+      pp.PromiseID, pp.TransactionID, pp.PromiseDate, pp.Amount,
+      pp.Status, pp.Notes, pp.CreatedBy, pp.CreatedAt,
+      pp.UpdatedBy, pp.UpdatedAt,
+      t.ReferenceNumber, t.TransactionType, t.GrandTotal, t.PaidAmount,
+      t.PartyID, party.PartyName, party.Phone AS PartyPhone
+    FROM dbo.PaymentPromises pp
+    INNER JOIN Transactions t ON pp.TransactionID = t.TransactionID
+    LEFT JOIN Parties party ON t.PartyID = party.PartyID
+    WHERE ${clauses.join(' AND ')}
+    ORDER BY CASE WHEN pp.Status = 'Pending' THEN 0 ELSE 1 END,
+      pp.PromiseDate ASC, pp.PromiseID DESC
+  `);
+  const items = result.recordset.map(mapPromise);
+  return {
+    items,
+    overdueCount: items.filter((i) => i.IsOverdue).length,
+    dueTodayCount: items.filter((i) => i.IsDueToday).length,
+  };
+}
+async function createPromise(body = {}, username) {
+  const pool = await connectDB();
+  if (!(await promisesTableExists(pool))) throw promiseNotEnabled();
+  const transactionId = parseInt(body.transactionId, 10);
+  const amount = money(body.amount);
+  const when = body.promiseDate ? new Date(body.promiseDate) : null;
+  if (!transactionId) throw badRequest('يرجى اختيار الفاتورة.');
+  if (!(amount > 0)) throw badRequest('مبلغ الوعد يجب أن يكون أكبر من صفر.');
+  if (!when || Number.isNaN(when.getTime())) throw badRequest('تاريخ الوعد غير صالح.');
+  const inv = await pool.request().input('id', sql.Int, transactionId).query(
+    `SELECT TransactionType, InvoiceStatus, GrandTotal, PaidAmount, CreatedBy
+     FROM Transactions WHERE TransactionID = @id`,
+  );
+  const invoice = inv.recordset[0];
+  if (!invoice) throw notFoundError('الفاتورة غير موجودة.');
+  if (invoice.InvoiceStatus === 'Cancelled') throw badRequest('لا وعد دفع على فاتورة ملغاة.');
+  const remaining = money(num(invoice.GrandTotal) - num(invoice.PaidAmount));
+  if (remaining <= 0) throw badRequest('الفاتورة مسددة بالكامل.');
+  if (amount > remaining) throw badRequest('مبلغ الوعد أكبر من المتبقي على الفاتورة.');
+  const result = await pool.request()
+    .input('transactionId', sql.Int, transactionId)
+    .input('promiseDate', sql.Date, when)
+    .input('amount', sql.Decimal(18, 2), amount)
+    .input('notes', sql.NVarChar(500), body.notes ? String(body.notes).slice(0, 500) : null)
+    .input('createdBy', sql.NVarChar(100), username || null)
+    .query(`
+      INSERT INTO dbo.PaymentPromises
+        (TransactionID, PromiseDate, Amount, Status, Notes, CreatedBy)
+      OUTPUT INSERTED.PromiseID
+      VALUES (@transactionId, @promiseDate, @amount, 'Pending', @notes, @createdBy)
+    `);
+  return { promiseId: result.recordset[0].PromiseID, invoice };
+}
+async function getPromiseInvoiceType(promiseId) {
+  const pool = await connectDB();
+  if (!(await promisesTableExists(pool))) throw promiseNotEnabled();
+  const result = await pool.request().input('id', sql.Int, promiseId).query(`
+    SELECT t.TransactionType, t.CreatedBy
+    FROM dbo.PaymentPromises pp
+    INNER JOIN Transactions t ON pp.TransactionID = t.TransactionID
+    WHERE pp.PromiseID = @id
+  `);
+  return result.recordset[0] || null;
+}
+async function updatePromise(promiseId, body = {}, username) {
+  const pool = await connectDB();
+  if (!(await promisesTableExists(pool))) throw promiseNotEnabled();
+  const sets = ['UpdatedBy = @updatedBy', 'UpdatedAt = GETDATE()'];
+  const request = pool.request()
+    .input('id', sql.Int, promiseId)
+    .input('updatedBy', sql.NVarChar(100), username || null);
+  if (body.status != null) {
+    if (!PROMISE_STATUSES.includes(String(body.status))) throw badRequest('حالة الوعد غير صالحة.');
+    request.input('status', sql.VarChar(20), String(body.status));
+    sets.push('Status = @status');
+  }
+  if (body.promiseDate != null) {
+    const when = new Date(body.promiseDate);
+    if (Number.isNaN(when.getTime())) throw badRequest('تاريخ الوعد غير صالح.');
+    request.input('promiseDate', sql.Date, when);
+    sets.push('PromiseDate = @promiseDate');
+  }
+  if (body.amount != null) {
+    const amount = money(body.amount);
+    if (!(amount > 0)) throw badRequest('مبلغ الوعد يجب أن يكون أكبر من صفر.');
+    request.input('amount', sql.Decimal(18, 2), amount);
+    sets.push('Amount = @amount');
+  }
+  if (body.notes !== undefined) {
+    request.input('notes', sql.NVarChar(500), body.notes ? String(body.notes).slice(0, 500) : null);
+    sets.push('Notes = @notes');
+  }
+  const result = await request.query(
+    `UPDATE dbo.PaymentPromises SET ${sets.join(', ')} WHERE PromiseID = @id`,
+  );
+  if (!result.rowsAffected[0]) throw notFoundError('الوعد غير موجود.');
+  return { promiseId };
+}
+
+// ── كشف حساب طرف — فواتيره ودفعاته ومتبقيه لنوع واحد ─────────────
+async function getPartyStatement(filter = {}, auth = null) {
+  const partyId = parseInt(filter.partyId, 10);
+  if (!partyId) throw badRequest('يرجى اختيار الطرف.');
+  const type = filter.type === 'Purchase' ? 'Purchase' : 'Sale';
+  const pool = await connectDB();
+  const partyRes = await pool.request().input('partyId', sql.Int, partyId).query(
+    `SELECT PartyID, PartyName, Phone, Phone2, City, Email
+     FROM Parties WHERE PartyID = @partyId`,
+  );
+  const party = partyRes.recordset[0];
+  if (!party) throw notFoundError('الطرف غير موجود.');
+  const protectedClause = policies.invoices.canSeeProtectedAccountManagerInvoices(auth)
+    ? ''
+    : `AND NOT (t.TransactionType = 'Sale' AND t.CreatedBy IN
+        (SELECT Username FROM Users WHERE Role = N'AccountManager'))`;
+  const invRes = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .input('type', sql.VarChar(20), type)
+    .query(`
+      SELECT t.TransactionID, t.ReferenceNumber, t.TransactionDate, t.DueDate,
+        t.GrandTotal, t.PaidAmount, t.InvoiceStatus
+      FROM Transactions t
+      WHERE t.PartyID = @partyId AND t.TransactionType = @type
+        AND t.InvoiceStatus <> 'Cancelled' ${protectedClause}
+      ORDER BY t.TransactionDate ASC, t.TransactionID ASC
+    `);
+  const payRes = await pool.request()
+    .input('partyId', sql.Int, partyId)
+    .input('type', sql.VarChar(20), type)
+    .query(`
+      SELECT p.PaymentID, p.PaymentDate, p.Amount, p.PaymentMethod,
+        p.CreatedBy, t.TransactionID, t.ReferenceNumber, t.TransactionType
+      FROM Payments p
+      INNER JOIN Transactions t ON p.TransactionID = t.TransactionID
+      WHERE t.PartyID = @partyId AND t.TransactionType = @type
+        AND t.InvoiceStatus <> 'Cancelled' ${protectedClause}
+      ORDER BY p.PaymentDate ASC, p.PaymentID ASC
+    `);
+  const invoices = invRes.recordset.map((r) => ({
+    ...r,
+    GrandTotal: money(r.GrandTotal),
+    PaidAmount: money(r.PaidAmount),
+    Remaining: money(num(r.GrandTotal) - num(r.PaidAmount)),
+  }));
+  const payments = payRes.recordset.map((r) => ({
+    ...r,
+    Amount: money(r.Amount),
+    ReceiptNumber: generateReceiptNumber(r.PaymentID, r.TransactionType, r.PaymentDate),
+    PaymentMethodAr: r.PaymentMethod === 'Advance'
+      ? 'سلفة مطبقة على الفاتورة' : (METHOD_AR[r.PaymentMethod] || r.PaymentMethod || ''),
+  }));
+  const grandTotal = money(invoices.reduce((a, i) => a + i.GrandTotal, 0));
+  const paidAmount = money(invoices.reduce((a, i) => a + i.PaidAmount, 0));
+  return {
+    party,
+    type,
+    invoices,
+    payments,
+    totals: {
+      invoiceCount: invoices.length,
+      paymentCount: payments.length,
+      grandTotal,
+      paidAmount,
+      remaining: money(grandTotal - paidAmount),
+    },
+  };
+}
+
+
 module.exports = {
   SELECTABLE_METHODS,
   METHOD_AR,
@@ -951,6 +1223,12 @@ module.exports = {
   findSameDayDuplicate,
   cancelPayment,
   updatePayment,
+  getDueCollections,
+  getPromises,
+  createPromise,
+  getPromiseInvoiceType,
+  updatePromise,
+  getPartyStatement,
   // للاختبارات النقية
   buildScope,
   money,

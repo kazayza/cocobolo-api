@@ -82,4 +82,8 @@ for (const bad of [
 // Advance مسموحة كفلتر داخل سجل فاتورة فقط
 assert.ok(q.buildScope({ transactionId: 5, method: 'Advance' }, auth('Admin')));
 
+// بحث رقم السند داخل نطاق القائمة
+assert.ok(q.buildScope({ search: 'RCV-2026-00007' }, auth('Admin')).where.includes('RCV-'));
+assert.ok(q.buildScope({ search: '00007' }, auth('Admin')).where.includes('PaymentID'));
+
 console.log('payments tests passed');
