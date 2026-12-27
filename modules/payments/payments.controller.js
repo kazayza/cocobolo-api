@@ -272,65 +272,6 @@ async function due(req, res) {
   }
 }
 
-// GET /api/payments/promises?type=&status= — وعود الدفع (بوابة العرض)
-async function promises(req, res) {
-  try {
-    if (req.query.type === 'Purchase'
-      && !policies.payments.canViewPurchaseTab(req.auth)) {
-      return errorResponse(res, DENIED, 403);
-    }
-    const data = await q.getPromises(req.query, req.auth);
-    return res.json({ success: true, data });
-  } catch (err) {
-    console.error('payments.promises:', err);
-    return sendError(res, err, 'فشل تحميل وعود الدفع');
-  }
-}
-
-// POST /api/payments/promises — بوابة إضافة دفعة بحسب نوع الفاتورة
-async function createPromise(req, res) {
-  try {
-    const transactionId = parseInt(req.body?.transactionId, 10);
-    if (!transactionId) return errorResponse(res, 'يرجى اختيار الفاتورة.', 400);
-    const invoice = await q.getTransactionType(transactionId);
-    if (!invoice) return notFoundResponse(res, 'الفاتورة غير موجودة.');
-    if (!policies.payments.canCreate(req.auth, isPurchaseOf(invoice))) {
-      return errorResponse(res, DENIED, 403);
-    }
-    if (await isProtectedFrom(req.auth, invoice)) {
-      return errorResponse(res, DENIED, 403);
-    }
-    const result = await q.createPromise(req.body || {}, req.auth.username);
-    return res.status(201).json({
-      success: true, message: 'تم تسجيل وعد الدفع.', data: result,
-    });
-  } catch (err) {
-    console.error('payments.createPromise:', err);
-    return sendError(res, err, 'فشل تسجيل وعد الدفع');
-  }
-}
-
-// PUT /api/payments/promises/:id — تعديل/تنفيذ/إلغاء ببوابة تعديل الدفعة
-async function updatePromise(req, res) {
-  try {
-    const id = parseInt(req.params.id, 10);
-    if (!id) return errorResponse(res, 'معرّف وعد غير صالح', 400);
-    const linked = await q.getPromiseInvoiceType(id);
-    if (!linked) return notFoundResponse(res, 'الوعد غير موجود.');
-    if (!policies.payments.canEdit(req.auth, q.isPurchaseType(linked.TransactionType))) {
-      return errorResponse(res, DENIED, 403);
-    }
-    if (await isProtectedFrom(req.auth, linked)) {
-      return errorResponse(res, DENIED, 403);
-    }
-    const result = await q.updatePromise(id, req.body || {}, req.auth.username);
-    return res.json({ success: true, message: 'تم تحديث وعد الدفع.', data: result });
-  } catch (err) {
-    console.error('payments.updatePromise:', err);
-    return sendError(res, err, 'فشل تحديث وعد الدفع');
-  }
-}
-
 // GET /api/payments/party-statement?partyId=&type= — كشف حساب طرف
 async function partyStatement(req, res) {
   try {
@@ -349,5 +290,5 @@ async function partyStatement(req, res) {
 
 module.exports = {
   list, stats, cashboxes, invoices, create, remove, update, receipt, analysis,
-  due, promises, createPromise, updatePromise, partyStatement,
+  due, partyStatement,
 };
