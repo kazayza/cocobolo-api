@@ -97,6 +97,24 @@ const EXEMPTION_MANAGER_ROLES = ['admin', 'generalmanager', 'accountmanager', 'h
 function isExemptionManager(auth) {
   return EXEMPTION_MANAGER_ROLES.includes(normRole(auth?.role));
 }
+function hasExemptionClaim(auth, action) {
+  return auth?.claims instanceof Set && auth.claims.has(`frmDailyExemptions:${action}`);
+}
+// نطاق العرض الكامل: أدوار الإدارة أو مطالبة العرض — نفس بوابة الواجهة.
+function canViewAllExemptions(auth) {
+  return isExemptionManager(auth) || hasExemptionClaim(auth, 'View');
+}
+// الإضافة لموظف آخر: أدمن/مدير حسابات/مدير موارد أو مطالبة الإضافة
+// (المدير العام ليس فيها؛ طلبه لنفسه قيد الاعتماد كالموظف).
+function canAddExemptionForOthers(auth) {
+  return ['admin', 'accountmanager', 'hrmanager'].includes(normRole(auth?.role))
+    || hasExemptionClaim(auth, 'Add');
+}
+// الاعتماد/الرفض: أدوار الإدارة أو مطالبة التعديل — نفس بوابة الواجهة.
+function canApproveExemptions(auth) {
+  return isExemptionManager(auth) || hasExemptionClaim(auth, 'Edit');
+}
+const EXEMPTION_TYPES = ['إذن', 'مأمورية', 'مهمة رسمية', 'انصراف مبكر'];
 
 // تسجيل الحضور — الهوية من التوكن فقط؛ userId الجسم يُتجاهل
 async function checkIn(req, res) {
@@ -309,17 +327,17 @@ async function getExemptions(req, res) {
   try {
     const { biometricCode } = req.params;
     // غير المدير يرى إعفاءات كود بصمته هو فقط
-    if (!isAttendanceManager(req.auth)) {
+    if (!canViewAllExemptions(req.auth)) {
       const ownBioCode = await attendanceQueries.getBioCodeByUserId(req.auth.userId);
       if (!ownBioCode || Number(biometricCode) !== Number(ownBioCode)) {
-        return errorResponse(res, 'غير مصرح لك بعرض إعفاءات موظف آخر', 403);
+        return errorResponse(res, 'غير مصرح لك بعرض طلبات موظف آخر', 403);
       }
     }
     const { startDate, endDate } = req.query;
     const exemptions = await attendanceQueries.getDailyExemptions(biometricCode, startDate, endDate);
     return res.json(exemptions);
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل الإعفاءات', 500, err.message);
+    return errorResponse(res, 'فشل تحميل الطلبات', 500, err.message);
   }
 }
 
@@ -354,10 +372,10 @@ async function notifyExemptionDecision(req, { exemption, employeeName, approved,
   try {
     if (!exemption?.CreatedBy) return;
     const dateText = exemptionDateText(exemption.ExemptionDate);
-    const title = approved ? '✅ تم اعتماد طلب إذن الإجازة' : '❌ تم رفض طلب إذن الإجازة';
+    const title = approved ? 'تم اعتماد الطلب' : 'تم رفض الطلب';
     const message = approved
-      ? `تم اعتماد طلب إذن الإجازة الخاص بالموظف ${employeeName} بتاريخ ${dateText} بسبب (${exemption.ReasonCode}) بواسطة ${req.auth.username}.`
-      : `تم رفض طلب إذن الإجازة الخاص بالموظف ${employeeName} بتاريخ ${dateText} بسبب (${exemption.ReasonCode}) بواسطة ${req.auth.username}.${reason ? ` سبب الرفض: ${reason}` : ''}`;
+      ? `تم اعتماد طلب ${exemption.ReasonCode} للموظف ${employeeName} بتاريخ ${dateText} بواسطة ${req.auth.username}.`
+      : `تم رفض طلب ${exemption.ReasonCode} للموظف ${employeeName} بتاريخ ${dateText} بواسطة ${req.auth.username}.${reason ? ` سبب الرفض: ${reason}` : ''}`;
     await notificationsQueries.createNotification({
       title,
       message,
@@ -393,9 +411,12 @@ async function createExemption(req, res) {
   try {
     const body = req.body || {};
     if (!body.exemptionDate || !body.reasonCode) {
-      return errorResponse(res, 'بيانات الإعفاء غير مكتملة', 400);
+      return errorResponse(res, 'بيانات الطلب غير مكتملة', 400);
     }
-    const manager = isExemptionManager(req.auth);
+    if (!EXEMPTION_TYPES.includes(String(body.reasonCode).trim())) {
+      return errorResponse(res, 'نوع الطلب يجب أن يكون: إذن، مأمورية، مهمة رسمية، أو انصراف مبكر.', 400);
+    }
+    const manager = canAddExemptionForOthers(req.auth);
 
     let employee = null;
     if (!manager) {
@@ -417,20 +438,21 @@ async function createExemption(req, res) {
         return errorResponse(res, 'الموظف غير موجود.', 400);
       }
     } else {
-      return errorResponse(res, 'بيانات الإعفاء غير مكتملة', 400);
+      return errorResponse(res, 'اختر الموظف أولًا.', 400);
     }
 
     const bioEmployeeId = employee.BioEmployeeID;
     const employeeId = employee.EmployeeID;
 
-    const isFullDay = body.isFullDay !== false;
+    const selfHourly = !manager && ['إذن', 'انصراف مبكر'].includes(String(body.reasonCode).trim());
+    const isFullDay = selfHourly ? false : body.isFullDay !== false;
     if (!isFullDay && !(Number(body.hours) > 0)) {
-      return errorResponse(res, 'يرجى تحديد عدد الساعات للاستثناء الجزئي.', 400);
+      return errorResponse(res, 'يرجى تحديد عدد الساعات للطلب الجزئي.', 400);
     }
 
     const duplicate = await attendanceQueries.findDuplicateExemption(bioEmployeeId, body.exemptionDate);
     if (duplicate) {
-      return errorResponse(res, 'يوجد استثناء مسجل بالفعل لهذا الموظف في هذا اليوم.', 400);
+      return errorResponse(res, 'يوجد طلب مسجل بالفعل لهذا الموظف في هذا اليوم.', 400);
     }
 
     const shift = await attendanceQueries.getCurrentShiftOffDays(employeeId, body.exemptionDate);
@@ -438,7 +460,7 @@ async function createExemption(req, res) {
       const dayOfWeek = new Date(body.exemptionDate).getDay();
       const offDays = [shift.OffDay1, shift.OffDay2].filter((d) => d != null).map(Number);
       if (offDays.includes(dayOfWeek)) {
-        return errorResponse(res, 'هذا اليوم هو راحة أسبوعية للموظف - لا حاجة لاستثناء.', 400);
+        return errorResponse(res, 'هذا اليوم هو راحة أسبوعية للموظف - لا حاجة لطلب.', 400);
       }
     }
 
@@ -449,10 +471,10 @@ async function createExemption(req, res) {
       exemptionDate: body.exemptionDate,
       reasonCode: body.reasonCode,
       description: body.description || null,
-      isFullDay: body.isFullDay,
+      isFullDay,
       hours: body.hours,
-      isDeducted: body.isDeducted,
-      notes: body.notes || null,
+      isDeducted: manager ? body.isDeducted : undefined,
+      notes: manager ? (body.notes || null) : null,
       createdBy: req.auth.username,
       status,
       approvedBy: manager ? req.auth.username : null,
@@ -464,14 +486,14 @@ async function createExemption(req, res) {
     const dateText = exemptionDateText(body.exemptionDate);
     if (status === 'Pending') {
       await notifyExemptionManagers(req, {
-        title: '📝 طلب إذن إجازة جديد',
-        message: `تم تسجيل طلب إذن إجازة جديد للموظف ${employee.FullName} بتاريخ ${dateText} بسبب (${body.reasonCode}) وهو الآن قيد الاعتماد.`,
+        title: 'طلب جديد في الأذونات والإجازات',
+        message: `تم تسجيل طلب ${body.reasonCode} جديد للموظف ${employee.FullName} بتاريخ ${dateText} وهو الآن قيد الاعتماد.`,
         exemptionId,
       });
     } else {
       await notifyExemptionManagers(req, {
-        title: '✅ تم اعتماد طلب إذن الإجازة',
-        message: `تم تسجيل واعتماد طلب إذن إجازة للموظف ${employee.FullName} بتاريخ ${dateText} بسبب (${body.reasonCode}) بواسطة ${req.auth.username}.`,
+        title: 'تم اعتماد الطلب',
+        message: `تم تسجيل واعتماد طلب ${body.reasonCode} للموظف ${employee.FullName} بتاريخ ${dateText} بواسطة ${req.auth.username}.`,
         exemptionId,
       });
     }
@@ -481,26 +503,26 @@ async function createExemption(req, res) {
       exemptionId,
       status,
       message: status === 'Approved'
-        ? 'تم تسجيل الاستثناء واعتماده بنجاح.'
-        : 'تم تسجيل الاستثناء وهو قيد الاعتماد من المدير.',
+        ? 'تم تسجيل الطلب واعتماده بنجاح.'
+        : 'تم تسجيل الطلب وهو قيد الاعتماد من المدير.',
     });
   } catch (err) {
-    return errorResponse(res, 'فشل إضافة الإعفاء', 500, err.message);
+    return errorResponse(res, 'فشل إضافة الطلب', 500, err.message);
   }
 }
 
 // اعتماد إعفاء — مرآة ApproveExemptionAsync:2175 مع حراس الحالة النهائية
 async function approveExemption(req, res) {
   try {
-    if (!isExemptionManager(req.auth)) {
-      return errorResponse(res, 'ليس لديك صلاحية اعتماد الاستثناءات.', 403);
+    if (!canApproveExemptions(req.auth)) {
+      return errorResponse(res, 'ليس لديك صلاحية اعتماد الطلبات.', 403);
     }
     const id = parseInt(req.params.id, 10);
     const exemption = await attendanceQueries.getExemptionById(id);
-    if (!exemption) return errorResponse(res, 'الاستثناء غير موجود.', 404);
+    if (!exemption) return errorResponse(res, 'الطلب غير موجود.', 404);
     const status = attendanceQueries.inferExemptionStatus(exemption);
-    if (status === 'Approved') return errorResponse(res, 'الاستثناء معتمد بالفعل.', 400);
-    if (status === 'Rejected') return errorResponse(res, 'لا يمكن اعتماد استثناء مرفوض.', 400);
+    if (status === 'Approved') return errorResponse(res, 'الطلب معتمد بالفعل.', 400);
+    if (status === 'Rejected') return errorResponse(res, 'لا يمكن اعتماد طلب مرفوض.', 400);
 
     await attendanceQueries.setExemptionDecision(id, {
       status: 'Approved',
@@ -515,24 +537,24 @@ async function approveExemption(req, res) {
       employeeName: employee?.FullName || 'موظف',
       approved: true,
     });
-    return res.json({ success: true, message: 'تم اعتماد الاستثناء بنجاح.' });
+    return res.json({ success: true, message: 'تم اعتماد الطلب بنجاح.' });
   } catch (err) {
-    return errorResponse(res, 'فشل اعتماد الاستثناء', 500, err.message);
+    return errorResponse(res, 'فشل اعتماد الطلب', 500, err.message);
   }
 }
 
 // رفض إعفاء — مرآة RejectExemptionAsync:2215؛ سبب الرفض يُلحق بالملاحظات
 async function rejectExemption(req, res) {
   try {
-    if (!isExemptionManager(req.auth)) {
-      return errorResponse(res, 'ليس لديك صلاحية رفض الاستثناءات.', 403);
+    if (!canApproveExemptions(req.auth)) {
+      return errorResponse(res, 'ليس لديك صلاحية رفض الطلبات.', 403);
     }
     const id = parseInt(req.params.id, 10);
     const exemption = await attendanceQueries.getExemptionById(id);
-    if (!exemption) return errorResponse(res, 'الاستثناء غير موجود.', 404);
+    if (!exemption) return errorResponse(res, 'الطلب غير موجود.', 404);
     const status = attendanceQueries.inferExemptionStatus(exemption);
-    if (status === 'Rejected') return errorResponse(res, 'الاستثناء مرفوض بالفعل.', 400);
-    if (status === 'Approved') return errorResponse(res, 'لا يمكن رفض استثناء معتمد. احذفه بدلاً من ذلك.', 400);
+    if (status === 'Rejected') return errorResponse(res, 'الطلب مرفوض بالفعل.', 400);
+    if (status === 'Approved') return errorResponse(res, 'لا يمكن رفض طلب معتمد. احذفه بدلاً من ذلك.', 400);
 
     const reason = (req.body && (req.body.reason || req.body.notes)) || null;
     await attendanceQueries.setExemptionDecision(id, {
@@ -549,9 +571,9 @@ async function rejectExemption(req, res) {
       approved: false,
       reason: reason ? String(reason).trim() : null,
     });
-    return res.json({ success: true, message: 'تم رفض الاستثناء.' });
+    return res.json({ success: true, message: 'تم رفض الطلب.' });
   } catch (err) {
-    return errorResponse(res, 'فشل رفض الاستثناء', 500, err.message);
+    return errorResponse(res, 'فشل رفض الطلب', 500, err.message);
   }
 }
 
@@ -587,9 +609,9 @@ async function getExemptionsList(req, res) {
           : null,
       employeeId: req.query.employeeId ? Number(req.query.employeeId) : null,
     };
-    if (!isExemptionManager(req.auth)) {
+    if (!canViewAllExemptions(req.auth)) {
       const ownBio = await attendanceQueries.getBioCodeByUserId(req.auth.userId);
-      if (!ownBio) return res.json([]);
+      if (!ownBio) return errorResponse(res, 'لا توجد صلاحية لعرض الأذونات والإجازات.', 403);
       filters.bioEmployeeId = ownBio;
       delete filters.employeeName;
     }
@@ -599,7 +621,7 @@ async function getExemptionsList(req, res) {
       Status: attendanceQueries.inferExemptionStatus(row),
     })));
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل الاستثناءات', 500);
+    return errorResponse(res, 'فشل تحميل الطلبات', 500);
   }
 }
 
@@ -664,11 +686,11 @@ async function removeExemption(req, res) {
       || role === 'hrmanager'
       || (req.auth?.claims instanceof Set && req.auth.claims.has('frmDailyExemptions:Delete'));
     if (!canDelete) {
-      return errorResponse(res, 'ليس لديك صلاحية حذف الاستثناءات.', 403);
+      return errorResponse(res, 'ليس لديك صلاحية حذف الطلبات.', 403);
     }
     const id = parseInt(req.params.id, 10);
     const exemption = await attendanceQueries.getExemptionById(id);
-    if (!exemption) return errorResponse(res, 'الاستثناء غير موجود.', 404);
+    if (!exemption) return errorResponse(res, 'الطلب غير موجود.', 404);
     await attendanceQueries.deleteExemption(id, exemption);
     return res.json({ success: true, message: 'تم الحذف بنجاح' });
   } catch (err) {
@@ -1079,7 +1101,7 @@ async function getMyExemptions(req, res) {
     });
     return res.json({ success: true, data });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل تحميل إعفاءاتي', err.statusCode || 500, err.message);
+    return errorResponse(res, err.message || 'فشل تحميل طلباتي', err.statusCode || 500, err.message);
   }
 }
 

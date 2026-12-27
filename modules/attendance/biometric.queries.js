@@ -669,7 +669,7 @@ function emptyStatistics() {
   };
 }
 
-// «إعفاءاتي» — طلبات الموظف المرتبط بالحساب فقط، بعدّادات الحالة
+// «طلباتي» — طلبات الموظف المرتبط بالحساب فقط، بعدّادات الحالة
 async function getMyExemptions(employeeId, { status = null } = {}) {
   const pool = await connectDB();
   const empRes = await pool.request()
@@ -678,22 +678,25 @@ async function getMyExemptions(employeeId, { status = null } = {}) {
             WHERE EmployeeID = @employeeId`);
   const employee = empRes.recordset[0];
   if (!employee) throw hrError('لا يوجد موظف مرتبط بحسابك.', 404);
-  const rows = employee.BioEmployeeID
+  const allRows = employee.BioEmployeeID
     ? await attendanceQueries.getAllExemptions({
-      bioEmployeeId: employee.BioEmployeeID, status,
+      bioEmployeeId: employee.BioEmployeeID,
     })
     : [];
-  const normalized = rows.map((r) => ({
+  const allNormalized = allRows.map((r) => ({
     ...r, Status: attendanceQueries.inferExemptionStatus(r),
   }));
+  const normalized = status
+    ? allNormalized.filter((r) => r.Status === status)
+    : allNormalized;
   return {
     employee: { EmployeeID: employee.EmployeeID, FullName: employee.FullName },
     rows: normalized,
     counts: {
-      total: normalized.length,
-      pending: normalized.filter((r) => r.Status === 'Pending').length,
-      approved: normalized.filter((r) => r.Status === 'Approved').length,
-      rejected: normalized.filter((r) => r.Status === 'Rejected').length,
+      total: allNormalized.length,
+      pending: allNormalized.filter((r) => r.Status === 'Pending').length,
+      approved: allNormalized.filter((r) => r.Status === 'Approved').length,
+      rejected: allNormalized.filter((r) => r.Status === 'Rejected').length,
     },
   };
 }
