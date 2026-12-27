@@ -269,6 +269,86 @@ async function peopleNames(pool, partyId, invoiceCreatedBy, invoiceEmpId) {
   };
 }
 
+
+// أسماء الناس لقائمة كاملة دفعة واحدة (قائمة أوامر التنفيذ):
+// نفس نتيجة peopleNames لكل صف، لكن بلا استعلام لكل عميل —
+// الاستعلام المتسلسل لكل فاتورة كان يطيل القائمة حتى تسقط
+// بمهلة الشاشة فتظهر خطأً وبلا بيانات.
+async function peopleNamesBatch(pool, heads) {
+  const result = new Map();
+  const rows = heads || [];
+  if (rows.length === 0) return result;
+  const partyIds = [...new Set(rows.map((h) => Number(h.partyId)).filter((id) => id > 0))];
+  const seatsByParty = new Map();
+  if (partyIds.length > 0 && (await tableReady(pool, 'JobOrderEngineers'))) {
+    for (let i = 0; i < partyIds.length; i += 500) {
+      const request = pool.request();
+      const list = inParams(request, 'p', partyIds.slice(i, i + 500));
+      const seats = await request.query(
+        `SELECT PartyId, DesignEmployeeId, ExecutionEmployeeId
+         FROM dbo.JobOrderEngineers WHERE PartyId IN (${list})`);
+      for (const row of seats.recordset) {
+        seatsByParty.set(Number(row.PartyId), {
+          designEmployeeId: row.DesignEmployeeId ?? null,
+          executionEmployeeId: row.ExecutionEmployeeId ?? null,
+        });
+      }
+    }
+  }
+  const employeeIds = new Set();
+  for (const seats of seatsByParty.values()) {
+    if (seats.designEmployeeId != null) employeeIds.add(Number(seats.designEmployeeId));
+    if (seats.executionEmployeeId != null) employeeIds.add(Number(seats.executionEmployeeId));
+  }
+  for (const h of rows) if (h.empId != null) employeeIds.add(Number(h.empId));
+  const usernames = [...new Set(rows.map((h) => h.createdBy).filter(Boolean))];
+  const userEmployee = new Map();
+  if (usernames.length > 0) {
+    for (let i = 0; i < usernames.length; i += 200) {
+      const request = pool.request();
+      const names = usernames.slice(i, i + 200).map((name, j) => {
+        request.input(`u${j}`, sql.NVarChar(100), name);
+        return `@u${j}`;
+      });
+      const users = await request.query(
+        `SELECT Username, employeeID FROM Users WHERE Username IN (${names.join(',')})`);
+      for (const row of users.recordset) {
+        userEmployee.set(String(row.Username).toLowerCase(), row.employeeID ?? null);
+        if (row.employeeID != null) employeeIds.add(Number(row.employeeID));
+      }
+    }
+  }
+  const names = new Map();
+  const ids = [...employeeIds].filter((id) => id > 0);
+  for (let i = 0; i < ids.length; i += 500) {
+    const request = pool.request();
+    const list = inParams(request, 'e', ids.slice(i, i + 500));
+    const employees = await request.query(
+      `SELECT EmployeeID, FullName FROM Employees WHERE EmployeeID IN (${list})`);
+    for (const row of employees.recordset) names.set(Number(row.EmployeeID), row.FullName);
+  }
+  for (const h of rows) {
+    const seats = seatsByParty.get(Number(h.partyId))
+      || { designEmployeeId: null, executionEmployeeId: null };
+    let salesName = h.empId != null ? (names.get(Number(h.empId)) || null) : null;
+    if (!salesName && h.createdBy) {
+      const employeeId = userEmployee.get(String(h.createdBy).toLowerCase());
+      salesName = employeeId != null
+        ? (names.get(Number(employeeId)) || 'غير مربوط بموظف')
+        : 'غير مربوط بموظف';
+    }
+    result.set(`${h.partyId}|${h.createdBy || ''}|${h.empId ?? ''}`, {
+      designName: seats.designEmployeeId != null
+        ? (names.get(Number(seats.designEmployeeId)) || null) : null,
+      executionName: seats.executionEmployeeId != null
+        ? (names.get(Number(seats.executionEmployeeId)) || null) : null,
+      salesName,
+      seats,
+    });
+  }
+  return result;
+}
+
 // هل المستخدم صاحب مقعد مهندس على أي عميل؟ (UserCanOpenJobAsync)
 async function isEngineerAccount(pool, auth) {
   if (auth?.employeeId == null) return false;
@@ -1642,6 +1722,7 @@ module.exports = {
   followUpRecipients,
   concernedRecipients,
   peopleNames,
+  peopleNamesBatch,
   isEngineerAccount,
   getInvoice,
   deliveryMarks,

@@ -206,15 +206,12 @@ async function listExecutionOrders(req, res) {
     }
     const marks = await q.deliveryMarks(pool, ids);
     const hidden = await protectedCreators(pool, auth);
-    const peopleCache = new Map();
-    const peopleOf = async (head) => {
-      const key = `${head.partyId}|${head.createdBy || ''}|${head.empId ?? ''}`;
-      if (!peopleCache.has(key)) {
-        peopleCache.set(key, await q.peopleNames(
-          pool, head.partyId, head.createdBy, head.empId));
-      }
-      return peopleCache.get(key);
-    };
+    // الأسماء دفعة واحدة: استعلام لكل فاتورة كان يطيل القائمة
+    // حتى تسقط بمهلة الشاشة فتظهر خطأً وبلا بيانات.
+    const peopleCache = await q.peopleNamesBatch(pool, heads);
+    const peopleOf = (head) => peopleCache.get(
+      `${head.partyId}|${head.createdBy || ''}|${head.empId ?? ''}`)
+      || { designName: null, executionName: null, salesName: null };
 
     const todayMs = logic.dateOnlyMs(cairoToday());
     const rows = [];
@@ -224,7 +221,7 @@ async function listExecutionOrders(req, res) {
       const mark = marks.get(invoiceId) || null;
       const finished = mark?.finished === true;
       const partial = Boolean(mark?.started) && !finished;
-      const people = await peopleOf(head);
+      const people = peopleOf(head);
       const salesName = head.createdBy
         && hidden.has(String(head.createdBy).toLowerCase())
         ? 'غير ظاهر' : people.salesName;

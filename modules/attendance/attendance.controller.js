@@ -354,10 +354,10 @@ async function notifyExemptionDecision(req, { exemption, employeeName, approved,
   try {
     if (!exemption?.CreatedBy) return;
     const dateText = exemptionDateText(exemption.ExemptionDate);
-    const title = approved ? '✅ تم اعتماد الاستثناء' : '❌ تم رفض الاستثناء';
+    const title = approved ? '✅ تم اعتماد طلب إذن الإجازة' : '❌ تم رفض طلب إذن الإجازة';
     const message = approved
-      ? `تم اعتماد الاستثناء الخاص بالموظف ${employeeName} بتاريخ ${dateText} بسبب (${exemption.ReasonCode}) بواسطة ${req.auth.username}.`
-      : `تم رفض الاستثناء الخاص بالموظف ${employeeName} بتاريخ ${dateText} بسبب (${exemption.ReasonCode}) بواسطة ${req.auth.username}.${reason ? ` سبب الرفض: ${reason}` : ''}`;
+      ? `تم اعتماد طلب إذن الإجازة الخاص بالموظف ${employeeName} بتاريخ ${dateText} بسبب (${exemption.ReasonCode}) بواسطة ${req.auth.username}.`
+      : `تم رفض طلب إذن الإجازة الخاص بالموظف ${employeeName} بتاريخ ${dateText} بسبب (${exemption.ReasonCode}) بواسطة ${req.auth.username}.${reason ? ` سبب الرفض: ${reason}` : ''}`;
     await notificationsQueries.createNotification({
       title,
       message,
@@ -464,14 +464,14 @@ async function createExemption(req, res) {
     const dateText = exemptionDateText(body.exemptionDate);
     if (status === 'Pending') {
       await notifyExemptionManagers(req, {
-        title: '📝 استثناء جديد قيد الاعتماد',
-        message: `تم تسجيل استثناء جديد للموظف ${employee.FullName} بتاريخ ${dateText} بسبب (${body.reasonCode}) وهو الآن قيد الاعتماد.`,
+        title: '📝 طلب إذن إجازة جديد',
+        message: `تم تسجيل طلب إذن إجازة جديد للموظف ${employee.FullName} بتاريخ ${dateText} بسبب (${body.reasonCode}) وهو الآن قيد الاعتماد.`,
         exemptionId,
       });
     } else {
       await notifyExemptionManagers(req, {
-        title: '✅ تم اعتماد استثناء مباشرة',
-        message: `تم تسجيل واعتماد استثناء للموظف ${employee.FullName} بتاريخ ${dateText} بسبب (${body.reasonCode}) بواسطة ${req.auth.username}.`,
+        title: '✅ تم اعتماد طلب إذن الإجازة',
+        message: `تم تسجيل واعتماد طلب إذن إجازة للموظف ${employee.FullName} بتاريخ ${dateText} بسبب (${body.reasonCode}) بواسطة ${req.auth.username}.`,
         exemptionId,
       });
     }
