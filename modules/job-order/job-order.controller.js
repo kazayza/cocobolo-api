@@ -403,26 +403,45 @@ async function getExecutionOrder(req, res) {
     }
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
-    const order = await q.executionOrderOfInvoice(pool, invoiceId);
-    const marks = await q.deliveryMarks(pool, [invoiceId]);
+    // قسم اختياري (صور/عينة/سجل) لا يُسقط شاشة التفاصيل كلها:
+    // فشله يُسجَّل خادميًا ويرجع بقيمته الفارغة، والبيانات
+    // الأساسية (الفاتورة والناس والبنود) تبقى معروضة.
+    const optional = async (label, fallback, run) => {
+      try { return await run(); } catch (err) {
+        console.error(`execution-order detail ${label} invoice=${invoiceId}:`,
+          err && err.message ? err.message : err);
+        return fallback;
+      }
+    };
+    const [order, marks, people, hidden, details, delivered] =
+      await Promise.all([
+        q.executionOrderOfInvoice(pool, invoiceId),
+        q.deliveryMarks(pool, [invoiceId]),
+        q.peopleNames(pool, invoice.partyId, invoice.createdBy, invoice.empId),
+        protectedCreators(pool, auth),
+        q.invoiceDetails(pool, invoiceId),
+        q.deliveredQtyByDetail(pool, invoiceId),
+      ]);
     const mark = marks.get(invoiceId) || null;
     const finished = mark?.finished === true;
     const partial = Boolean(mark?.started) && !finished;
     const changePending = order?.status === 'ChangeRequested';
-    const people = await q.peopleNames(pool, invoice.partyId, invoice.createdBy, invoice.empId);
-    const hidden = await protectedCreators(pool, auth);
     const salesName = invoice.createdBy
       && hidden.has(String(invoice.createdBy).toLowerCase())
       ? 'غير ظاهر' : people.salesName;
-    const details = await q.invoiceDetails(pool, invoiceId);
-    const delivered = await q.deliveredQtyByDetail(pool, invoiceId);
-    const frozenLines = order ? await q.executionLines(pool, order.executionOrderId) : [];
-    const hero = await q.heroImages(pool, details.map((d) => d.productId));
-    // معرض الصور: 3D المعتمدة لكل منتج وعدّ الناقص الثابت،
-    // وصورة الكتالوج (hero) اقتراح فقط حتى اعتماد المهندس.
-    const approvedThreeD = await q.approvedThreeD(pool, [invoiceId]);
-    const gallerySummary = await gallerySummaryOfInvoice(
-      pool, invoiceId, details);
+    const [frozenLines, hero, approvedThreeD, gallerySummary] =
+      await Promise.all([
+        order ? optional('lines', [],
+          () => q.executionLines(pool, order.executionOrderId)) : [],
+        optional('hero', new Map(),
+          () => q.heroImages(pool, details.map((d) => d.productId))),
+        // معرض الصور: 3D المعتمدة لكل منتج وعدّ الناقص الثابت،
+        // وصورة الكتالوج (hero) اقتراح فقط حتى اعتماد المهندس.
+        optional('approved3d', new Map(),
+          () => q.approvedThreeD(pool, [invoiceId])),
+        optional('gallery', { missingCount: 0, requiredCount: 0 },
+          () => gallerySummaryOfInvoice(pool, invoiceId, details)),
+      ]);
     const longestPeriod = details.reduce((max, d) => Math.max(
       max, Number(d.alternativePeriod ?? d.productPeriod) || 0), 0);
     const canApprove = policy.jobOrder.canApproveExecution(auth);
@@ -430,7 +449,8 @@ async function getExecutionOrder(req, res) {
       && people.seats.designEmployeeId != null
       && Number(auth.employeeId) === Number(people.seats.designEmployeeId);
     const sample = order
-      ? await sampleView(pool, auth, order.executionOrderId)
+      ? await optional('sample', null,
+        () => sampleView(pool, auth, order.executionOrderId))
       : null;
     const lines = details.map((detail, index) => {
       const frozen = frozenLines[index] || null;
@@ -459,15 +479,18 @@ async function getExecutionOrder(req, res) {
           : order ? 'مثبتة عند الاعتماد' : null,
       };
     });
-    const clientApproved = await clientApprovedOfInvoice(pool, invoice);
+    const clientApproved = await optional('clientApproved',
+      Boolean(order), () => clientApprovedOfInvoice(pool, invoice));
     const canAssignExecution = logic.canAssignExecution({
       auth, seats: people.seats, clientApproved,
     });
     let engineerOptions = [];
     if (canAssignExecution) {
-      engineerOptions = await executionEngineerOptions(pool);
+      engineerOptions = await optional('engineerOptions', [],
+        () => executionEngineerOptions(pool));
     }
-    const assignHistory = await executionAssignHistory(pool, invoice.partyId);
+    const assignHistory = await optional('assignHistory', [],
+      () => executionAssignHistory(pool, invoice.partyId));
     return ok(res, '', {
       invoice: {
         invoiceId,
@@ -511,7 +534,8 @@ async function getExecutionOrder(req, res) {
         requiredCount: gallerySummary.requiredCount,
         complete: gallerySummary.missingCount === 0,
         missingText: gallery.missingDescription(gallerySummary),
-        frozen: await galleryFrozen(pool, invoice),
+        frozen: await optional('galleryFrozen', Boolean(order),
+          () => galleryFrozen(pool, invoice)),
       },
       lines,
       engineerOptions,
@@ -537,6 +561,8 @@ async function getExecutionOrder(req, res) {
       },
     });
   } catch (err) {
+    console.error('execution-order detail failed:',
+      err && err.message ? err.message : err);
     return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل أمر التنفيذ.'));
   }
 }
@@ -712,7 +738,8 @@ async function assignExecution(req, res) {
     const pool = await q.connectDB();
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
-    const clientApproved = await clientApprovedOfInvoice(pool, invoice);
+    const clientApproved = await optional('clientApproved',
+      Boolean(order), () => clientApprovedOfInvoice(pool, invoice));
     const result = await assignExecutionSeat(pool, {
       invoice,
       employeeId,
