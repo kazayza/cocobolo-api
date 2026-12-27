@@ -359,33 +359,38 @@ const jobOrder = {
     || roles.productionManager(a)
     || roles.factory(a)
     || roles.factoryManager(a),
-  // معرض صور Job Order (بند بيومى 5): العرض كبوابة أمر
-  // التنفيذ نفسها، والإضافة واعتماد اقتراحات الكتالوج والحذف
-  // للمهندسين — الأدمن أو صاحب مقعد التصميم/التنفيذ لهذا
-  // العميل، ومهندس بالدور حين مقعده فارغ (الفحص الصفي للمقعد
-  // في job-order.gallery والمتحكم، والفرض على الخادم دائمًا).
-  canViewGallery: (a) => jobOrder.canViewExecution(a),
+  // معرض صور Job Order (بند بيومى 5، مصدر صور الويب):
+  // العرض لمدير المصنع أو مدير الإنتاج أو الأدمن أو صاحب
+  // frm_EngineerTasks:View، ومهندس التصميم/التنفيذ المسند
+  // لهذا العميل فحص صفي في job-order.gallery والمتحكم.
+  // التعديل بحسب الخانة والإسناد هناك؛ صلاحية تعديل وحدها
+  // لا تتجاوز الإسناد والمبيعات لا تعدل. الاعتماد والإعفاء
+  // لمديري المصنع والإنتاج والأدمن فقط.
+  canViewGallery: (a) => roles.admin(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a)
+    || hasClaim(a, 'frm_EngineerTasks:View'),
   canEditGalleryByRole: (a) => roles.admin(a)
-    || roles.designEngineer(a)
-    || roles.executionEngineer(a),
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  canApproveGallery: (a) => roles.admin(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  canAddGalleryByRole: (a) => roles.admin(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  // إعفاء المدير عن خانة صورة مطلوبة: مديرا المصنع والإنتاج
+  // والأدمن فقط، بسبب إلزامي.
+  canExemptGallerySlot: (a) => roles.admin(a)
+    || roles.factoryManager(a)
+    || roles.productionManager(a),
+  canExceptionGallerySlot: (a) => jobOrder.canExemptGallerySlot(a),
   // طلب رأي من ملف الجوب أوردر: الأدمن والمصنع ومدير المصنع
   // ومدير الإنتاج فقط، ويُرسل لمهندسي التنفيذ ومديري المصنع
   // والإنتاج المختارين وحدهم — لا يصل للمبيعات ولا يقفل
   // المراجعة ولا يغيّر التكلفة (إشعار فقط).
   canRequestOpinion: (a) => roles.admin(a)
     || roles.factory(a)
-    || roles.factoryManager(a)
-    || roles.productionManager(a),
-  // إضافة صور المنتج من الملف والمعرض: المهندسون المسندون
-  // (فحص مقعد في المتحكم) ومديرا المصنع والإنتاج والأدمن.
-  canAddGalleryByRole: (a) => roles.admin(a)
-    || roles.factoryManager(a)
-    || roles.productionManager(a)
-    || roles.designEngineer(a)
-    || roles.executionEngineer(a),
-  // إعفاء المدير عن خانة صورة مطلوبة: مديرا المصنع والإنتاج
-  // والأدمن فقط، بسبب إلزامي.
-  canExemptGallerySlot: (a) => roles.admin(a)
     || roles.factoryManager(a)
     || roles.productionManager(a),
   // إعادة المراجعة لمهندس التنفيذ بعد الإغلاق: مديرا المصنع

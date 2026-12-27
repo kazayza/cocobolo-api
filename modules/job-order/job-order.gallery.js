@@ -1,202 +1,396 @@
 // ============================================================
 // معرض صور Job Order (بند بيومى 5) — منطق نقي بلا قاعدة بيانات.
 //
-// النموذج الثابت:
-//   - لكل منتج في أمر التشغيل صورة 3D واحدة مطلوبة ومعتمدة،
-//     والمعرض الإضافي (عينة/صورة نهائية إضافية) اختياري.
-//   - لكل مكوّن رسم 2D وتصميم تصنيع مطلوبان، والصورة النهائية
-//     اختيارية.
-//   - لا خانة «مرجع إضافي» ولا خانة صورة رئيسية مطلوبة منفصلة:
-//     الأنواع المعنونة فقط هي العينة و2D و3D وتصميم التصنيع
-//     والصورة النهائية.
-//   - صور الكتالوج (ProductImages للمنتج وComponentImages
-//     للمكوّن) اقتراحات فقط؛ لا تُحتسب مطلوبةً مكتملة إلا بعد
-//     اعتماد المهندس لها على هذا الـ Job Order بعينه، فيُسجَّل
-//     الاعتماد صفًا في جدول المعرض القائم يشير لصورة الكتالوج.
-//     الصورة المرفوعة من المعرض تُحفظ محتواها في الصف نفسه
-//     (كما صور المراحل في ProductionStageImages.ImageContent).
-//     تنبيه بند 5: لا جدول/خانة ويب لخانات الجوب أوردر واعتمادها
-//     وحالات إعفائها ظاهرة في كود الباك إند الحالي، فالتوحيد على
-//     مصدر الويب متوقف على أسمائه الدقيقة من بيومى؛ الكود لا
-//     ينشئ جداول وقت الطلب ولا يخترع مصدرًا بديلًا.
+// مصدر الصور الواحد هو جداول الويب:
+//   dbo.JobOrderImages + dbo.JobOrderImageEvents
+// (الاستعلامات في job-order.queries؛ هنا الأنواع والحالات
+// والبوابات وعدّ الناقص وخطة ترحيل جدولي الموبايل القدامى).
+//
+// الخانة = TransactionId + DetailId + ComponentId + ImageKind.
+// نسخة حية واحدة لكل خانة عدا Gallery المتعددة؛ الاستبدال
+// يجعل القديمة Superseded ويرفع VersionNo ويسجل حدثين.
+// الأنواع: Model3D مطلوبة للمنتج (ComponentId=NULL)، وGallery
+// اختيارية متعددة للمنتج، ولكل مكوّن Drawing وManufacturing
+// مطلوبتان وFinal اختيارية. منتج بلا مكونات: Drawing و
+// Manufacturing وFinal على المنتج نفسه (ComponentId=NULL).
+// لا نوع عينة هنا. Main القديمة تُقرأ Model3D وReference
+// تُقرأ Gallery ولا تُكتبان جديدًا أبدًا.
+// الحالات: Ready وApproved وNotApplicable وExceptionApproved
+// تكمل المطلوب (Ready تكفي، الاعتماد أعلى لا شرط)، و
+// Superseded لا تكمل. الناقص غياب الصف أو حالة غير الأربع.
+// لا عمود مقاسات: المقاسات أول سطر في Note بصيغة «المقاسات: …»
+// وتُقرأ راجعًا حقل dimensions منفصلًا مع بقاء باقي الملاحظة.
 // ============================================================
 
 const KIND = {
-  Sample: 'Sample',
-  ThreeD: 'ThreeD',
+  Model3D: 'Model3D',
+  Gallery: 'Gallery',
   Drawing: 'Drawing',
   Manufacturing: 'Manufacturing',
   Final: 'Final',
 };
 
 const KIND_LABELS = {
-  Sample: 'عينة',
-  ThreeD: 'صورة 3D',
+  Model3D: 'صورة 3D',
+  Gallery: 'معرض إضافي',
   Drawing: 'رسم 2D',
   Manufacturing: 'تصميم تصنيع',
   Final: 'صورة نهائية',
 };
 
-// الأنواع المسموحة على مستوى المنتج وعلى مستوى المكوّن. أي نوع
-// آخر (مرجع إضافي/رئيسية/معرض عام) مرفوض خادميًا.
-const PRODUCT_KINDS = [KIND.ThreeD, KIND.Sample, KIND.Final];
-const COMPONENT_KINDS = [KIND.Drawing, KIND.Manufacturing, KIND.Final];
+// أسماء قديمة تُقرأ فقط ولا تُكتب: Main=Model3D و
+// Reference=Gallery من الويب، وThreeD من الموبايل.
+const READ_KIND_ALIASES = {
+  main: KIND.Model3D,
+  reference: KIND.Gallery,
+  threed: KIND.Model3D,
+};
 
-// المطلوب الثابت: 3D للمنتج، و2D + تصميم تصنيع للمكوّن.
-const PRODUCT_REQUIRED = [KIND.ThreeD];
-const COMPONENT_REQUIRED = [KIND.Drawing, KIND.Manufacturing];
+const STATUS = {
+  Ready: 'Ready',
+  Approved: 'Approved',
+  NotApplicable: 'NotApplicable',
+  ExceptionApproved: 'ExceptionApproved',
+  Superseded: 'Superseded',
+};
+
+const STATUS_LABELS = {
+  Ready: 'جاهزة',
+  Approved: 'معتمدة',
+  NotApplicable: 'لا ينطبق',
+  ExceptionApproved: 'إعفاء المدير',
+  Superseded: 'مستبدلة',
+};
+
+const COMPLETE_STATUSES = [
+  STATUS.Ready, STATUS.Approved,
+  STATUS.NotApplicable, STATUS.ExceptionApproved,
+];
+
+const SOURCE = {
+  Upload: 'Upload',
+  CatalogProduct: 'CatalogProduct',
+  CatalogComponent: 'CatalogComponent',
+  NotApplicable: 'NotApplicable',
+  Exception: 'Exception',
+};
+
+const EVENT = {
+  Upload: 'Upload',
+  Adopt: 'Adopt',
+  NotApplicable: 'NotApplicable',
+  Exception: 'Exception',
+  Approve: 'Approve',
+  Supersede: 'Supersede',
+  Freeze: 'Freeze',
+  Unfreeze: 'Unfreeze',
+};
+
+const EVENT_LABELS = {
+  Upload: 'رفع صورة',
+  Adopt: 'تبنّي صورة كتالوج',
+  NotApplicable: 'لا ينطبق',
+  Exception: 'إعفاء المدير',
+  Approve: 'اعتماد صورة',
+  Supersede: 'استبدال/حذف صورة',
+  Freeze: 'تجميد الصور',
+  Unfreeze: 'فك تجميد الصور',
+};
 
 function kindLabel(kind) {
-  return KIND_LABELS[kind] || String(kind || '');
+  return KIND_LABELS[normalizeKind(kind, { read: true })]
+    || String(kind || '');
 }
 
-function normalizeKind(value) {
+function statusLabel(status) {
+  return STATUS_LABELS[status] || String(status || '');
+}
+
+function eventLabel(action) {
+  return EVENT_LABELS[action] || String(action || '');
+}
+
+// تطبيع نوع للكتابة افتراضيًا: الأنواع الخمسة فقط، مع قبول
+// ThreeD القديمة من الفرونت الحالي مرادفًا لـ Model3D.
+// { read:true } يقبل أيضًا Main/Reference للقراءة والترحيل.
+function normalizeKind(value, { read = false } = {}) {
   const raw = String(value || '').trim();
   const found = Object.values(KIND)
     .find((k) => k.toLowerCase() === raw.toLowerCase());
-  return found || null;
+  if (found) return found;
+  const alias = READ_KIND_ALIASES[raw.toLowerCase()];
+  if (!alias) return null;
+  if (read || raw.toLowerCase() === 'threed') return alias;
+  return null;
 }
 
-// تحقق نوع الصورة لهدفها: منتج بلا مكوّن، أو مكوّن بعينه.
-function validateGalleryKind({ kind, componentId } = {}) {
-  const normalized = normalizeKind(kind);
-  if (!normalized) {
-    return { error: 'اختر نوع الصورة: عينة أو رسم 2D أو صورة 3D أو تصميم تصنيع أو صورة نهائية.' };
+function isCompleteStatus(status) {
+  return COMPLETE_STATUSES.includes(status);
+}
+
+// خانات هدف واحد: مكوّن، أو منتج بمكونات، أو منتج بلا مكونات.
+function slotsFor({ componentId = null, hasComponents = true } = {}) {
+  if (componentId) {
+    return [
+      { kind: KIND.Drawing, required: true },
+      { kind: KIND.Manufacturing, required: true },
+      { kind: KIND.Final, required: false },
+    ];
   }
-  const allowed = componentId ? COMPONENT_KINDS : PRODUCT_KINDS;
-  if (!allowed.includes(normalized)) {
+  if (hasComponents) {
+    return [
+      { kind: KIND.Model3D, required: true },
+      { kind: KIND.Gallery, required: false },
+    ];
+  }
+  return [
+    { kind: KIND.Model3D, required: true },
+    { kind: KIND.Drawing, required: true },
+    { kind: KIND.Manufacturing, required: true },
+    { kind: KIND.Gallery, required: false },
+    { kind: KIND.Final, required: false },
+  ];
+}
+
+function requiredKinds(target = {}) {
+  return slotsFor(target).filter((s) => s.required).map((s) => s.kind);
+}
+
+function isRequiredKind({ kind, componentId = null, hasComponents = true } = {}) {
+  return requiredKinds({ componentId, hasComponents })
+    .includes(normalizeKind(kind));
+}
+
+// تحقق نوع صورة للكتابة على هدفها. Final على منتج بمكونات
+// كانت «صورة إضافية» في الفرونت القديم فتُكتب Gallery؛
+// وFinal على منتج بلا مكونات خانة نهائية حقيقية. Sample
+// مرفوضة: لا عينة في معرض الجوب أوردر.
+function validateGalleryKind({
+  kind, componentId = null, hasComponents = true,
+} = {}) {
+  const raw = String(kind || '').trim();
+  if (raw.toLowerCase() === 'sample') {
+    return { error: 'لا توجد خانة عينة في معرض صور الجوب أوردر.' };
+  }
+  let normalized = normalizeKind(raw);
+  if (!componentId && hasComponents && normalized === KIND.Final) {
+    normalized = KIND.Gallery;
+  }
+  const allowed = slotsFor({ componentId, hasComponents })
+    .map((s) => s.kind);
+  if (!normalized || !allowed.includes(normalized)) {
     return {
       error: componentId
         ? 'صور المكوّن هي رسم 2D أو تصميم تصنيع أو صورة نهائية فقط.'
-        : 'صور المنتج هي صورة 3D أو عينة أو صورة نهائية فقط، ورسم 2D وتصميم التصنيع على المكوّنات.',
+        : hasComponents
+          ? 'صور المنتج هي صورة 3D أو معرض إضافي فقط، ورسم 2D وتصميم التصنيع على المكونات.'
+          : 'صور المنتج بلا مكونات هي صورة 3D أو رسم 2D أو تصميم تصنيع أو معرض إضافي أو صورة نهائية.',
     };
   }
   return { kind: normalized };
 }
 
-function isRequiredKind({ kind, componentId } = {}) {
-  const required = componentId ? COMPONENT_REQUIRED : PRODUCT_REQUIRED;
-  return required.includes(normalizeKind(kind));
+// ─── المقاسات في Note ────────────────────────────────────────
+const DIMENSIONS_PREFIX = 'المقاسات:';
+const MIGRATION_MARKER = /^\[mobile-(gallery|slot):\d+:detail:\d+\]$/;
+
+function composeNote({ dimensions = null, note = null } = {}) {
+  const dims = String(dimensions || '').trim().slice(0, 200);
+  const text = String(note || '').trim().slice(0, 1000);
+  const lines = [];
+  if (dims) lines.push(`${DIMENSIONS_PREFIX} ${dims}`);
+  if (text) lines.push(text);
+  return lines.length ? lines.join('\n') : null;
 }
 
-// صلاحية إضافة/اعتماد/حذف صور المعرض: الأدمن، أو صاحب مقعد
-// التصميم أو التنفيذ لهذا العميل، أو مهندس بالدور حين مقعده
-// فارغ (نفس قاعدة «مهامي» لبند مراجعة الجوب أوردر). مقعد
-// مسند لغيره لا يفتح التحرير لمهندس آخر بالدور وحده.
-// حالات خانة مطلوبة بلا صورة: «لا ينطبق» بسبب من المهندس أو
-// المدير، و«إعفاء المدير» بسبب من مديري المصنع والإنتاج
-// والأدمن. الخانة المعفاة/غير المنطبقة لا تُحتسب ناقصة.
+// قراءة Note: أول سطر «المقاسات: …» يخرج dimensions، وباقي
+// الأسطر ملاحظة، وعلامة ترحيل الموبايل الداخلية لا تظهر.
+function parseNote(value) {
+  const lines = String(value || '').split(/\r?\n/)
+    .filter((line) => !MIGRATION_MARKER.test(line.trim()));
+  let dimensions = null;
+  if (lines.length && lines[0].trim().startsWith(DIMENSIONS_PREFIX)) {
+    dimensions = lines[0].trim().slice(DIMENSIONS_PREFIX.length).trim()
+      || null;
+    lines.shift();
+  }
+  const note = lines.join('\n').trim() || null;
+  return { dimensions, note };
+}
+
+// ─── البوابات ────────────────────────────────────────────────
+// العرض: مدير المصنع أو مدير الإنتاج أو الأدمن، أو
+// frm_EngineerTasks:View، أو مهندس التصميم/التنفيذ المسند
+// لهذا العميل. التعديل: Model3D/Gallery للمديرين/الأدمن أو
+// المسند تصميمًا/تنفيذًا؛ صور المكوّن (Drawing/
+// Manufacturing/Final) للمديرين/الأدمن أو مهندس التنفيذ
+// المسند فقط. صلاحية تعديل وحدها لا تتجاوز الإسناد،
+// والمبيعات لا تعدل. الاعتماد والإعفاء للمديرين/الأدمن فقط.
+function seatFlags({ employeeId = null, seats = {} } = {}) {
+  const me = Number(employeeId) > 0 ? Number(employeeId) : null;
+  const design = Number(seats.designEmployeeId) > 0
+    ? Number(seats.designEmployeeId) : null;
+  const execution = Number(seats.executionEmployeeId) > 0
+    ? Number(seats.executionEmployeeId) : null;
+  return {
+    isAssignedDesign: Boolean(me && design && me === design),
+    isAssignedExecution: Boolean(me && execution && me === execution),
+  };
+}
+
+function isManagerOrAdmin({
+  isAdmin = false, isFactoryManager = false,
+  isProductionManager = false,
+} = {}) {
+  return Boolean(isAdmin || isFactoryManager || isProductionManager);
+}
+
+function canViewGallery(args = {}) {
+  if (isManagerOrAdmin(args) || args.hasEngineerTasksView) return true;
+  const seats = seatFlags(args);
+  return seats.isAssignedDesign || seats.isAssignedExecution;
+}
+
+function canEditSlot(args = {}) {
+  if (isManagerOrAdmin(args)) return true;
+  const kind = normalizeKind(args.kind);
+  const seats = seatFlags(args);
+  if (kind === KIND.Model3D || kind === KIND.Gallery) {
+    return seats.isAssignedDesign || seats.isAssignedExecution;
+  }
+  if (kind === KIND.Drawing || kind === KIND.Manufacturing
+    || kind === KIND.Final) {
+    return seats.isAssignedExecution;
+  }
+  return false;
+}
+
+function canApproveGallery(args = {}) {
+  return isManagerOrAdmin(args);
+}
+
+function canExceptionGallery(args = {}) {
+  return isManagerOrAdmin(args);
+}
+
+// أعلام خانة واحدة للفرونت. التجميد بعد موافقة العميل يقفل
+// الرفع والتبني والحذف والاعتماد والإعفاء و«لا ينطبق» كلها.
+function slotFlags(args = {}) {
+  const {
+    kind, componentId = null, hasComponents = true,
+    status = null, frozen = false,
+  } = args;
+  const required = isRequiredKind({ kind, componentId, hasComponents });
+  const edit = !frozen && canEditSlot(args);
+  return {
+    canEdit: edit,
+    canApprove: !frozen && status === STATUS.Ready
+      && canApproveGallery(args),
+    canNotApplicable: required && edit,
+    canException: required && !frozen && canExceptionGallery(args),
+  };
+}
+
+// توافق خلفي لأي مستدعٍ قديم: تحرير أي خانة منتج.
+function canEditGallery(args = {}) {
+  return canEditSlot({ ...args, kind: KIND.Model3D });
+}
+function canAddGallery(args = {}) {
+  return canEditGallery(args);
+}
+
+// ─── «لا ينطبق» و«إعفاء المدير» ──────────────────────────────
+// ManagerExempt اسم الموبايل القديم ويُقبل مدخلًا فقط؛
+// الحالة المكتوبة دائمًا ExceptionApproved.
 const SLOT_STATE = {
-  NotApplicable: 'NotApplicable',
-  ManagerExempt: 'ManagerExempt',
-};
-const SLOT_STATE_LABELS = {
-  NotApplicable: 'لا ينطبق',
-  ManagerExempt: 'إعفاء المدير',
+  NotApplicable: STATUS.NotApplicable,
+  ExceptionApproved: STATUS.ExceptionApproved,
+  ManagerExempt: STATUS.ExceptionApproved,
 };
 
 function slotStateLabel(state) {
-  return SLOT_STATE_LABELS[state] || '';
+  return statusLabel(
+    state === 'ManagerExempt' ? STATUS.ExceptionApproved : state);
 }
 
 function validateSlotState({ state, reason, canExempt } = {}) {
+  const normalized = state === 'ManagerExempt'
+    ? STATUS.ExceptionApproved : state;
   const text = String(reason ?? '').trim();
-  if (state !== SLOT_STATE.NotApplicable
-    && state !== SLOT_STATE.ManagerExempt) {
+  if (normalized !== STATUS.NotApplicable
+    && normalized !== STATUS.ExceptionApproved) {
     return { error: 'اختر «لا ينطبق» أو «إعفاء المدير».' };
   }
   if (!text) {
     return {
-      error: state === SLOT_STATE.ManagerExempt
+      error: normalized === STATUS.ExceptionApproved
         ? 'اكتب سبب إعفاء المدير.'
         : 'اكتب سبب «لا ينطبق».',
     };
   }
-  if (state === SLOT_STATE.ManagerExempt && !canExempt) {
+  if (normalized === STATUS.ExceptionApproved && !canExempt) {
     return {
       error: 'إعفاء المدير لمدير المصنع أو مدير الإنتاج أو الأدمن فقط.',
       status: 403,
     };
   }
-  return { state, reason: text.slice(0, 1000) };
+  return { state: normalized, reason: text.slice(0, 1000) };
 }
 
-// إضافة الصور: المهندسون المسندون (أو بالدور عند فراغ المقعد)
-// ومديرا المصنع والإنتاج والأدمن. اعتماد الصورة المرفوعة
-// للمهندسين والأدمن (canEditGallery)، فصورة المدير تنتظر اعتمادًا.
-function canAddGallery({
-  isAdmin = false,
-  isFactoryManager = false,
-  isProductionManager = false,
-  employeeId = null,
-  seats = {},
-  isDesignRole = false,
-  isExecutionRole = false,
-} = {}) {
-  if (isFactoryManager || isProductionManager) return true;
-  return canEditGallery({
-    isAdmin, employeeId, seats, isDesignRole, isExecutionRole,
-  });
-}
-
-function canEditGallery({
-  isAdmin = false,
-  employeeId = null,
-  seats = {},
-  isDesignRole = false,
-  isExecutionRole = false,
-} = {}) {
-  if (isAdmin) return true;
-  const me = Number(employeeId) > 0 ? Number(employeeId) : null;
-  const designSeat = Number(seats.designEmployeeId) > 0
-    ? Number(seats.designEmployeeId) : null;
-  const executionSeat = Number(seats.executionEmployeeId) > 0
-    ? Number(seats.executionEmployeeId) : null;
-  if (me && (me === designSeat || me === executionSeat)) return true;
-  if (!designSeat && isDesignRole) return true;
-  if (!executionSeat && isExecutionRole) return true;
-  return false;
-}
-
-// عدّ الناقص من النموذج الثابت. المدخل منتجات أمر التشغيل
-// بمكوناتها وأعلام اكتمال المطلوب المعتمد فقط (اقتراحات
-// الكتالوج غير المعتمدة لا تصل هنا كاكتمال):
-//   [{ productId, productName, hasThreeD,
+// ─── عدّ الناقص ──────────────────────────────────────────────
+// المدخل منتجات ببنودها وخاناتها الحية:
+//   [{ detailId, productId, productName,
+//      slots: [{ kind, status }],
 //      components: [{ componentId, componentName,
-//                     hasDrawing, hasManufacturing }] }]
-// يرجع لكل منتج ولكل مكوّن قائمة الناقص بعناوينها، والمجموع.
+//                     slots: [{ kind, status }] }] }]
+// منتج بلا مكونات خاناته المطلوبة على المنتج نفسه. Ready
+// تكفي؛ الغائب أو Superseded أو حالة مجهولة ناقص.
+function missingOfSlots(slots, target) {
+  const byKind = new Map();
+  for (const slot of slots || []) {
+    const kind = normalizeKind(slot.kind, { read: true });
+    if (kind && !byKind.has(kind)) byKind.set(kind, slot.status || null);
+  }
+  return requiredKinds(target)
+    .filter((kind) => !isCompleteStatus(byKind.get(kind)));
+}
+
 function missingSummary(products) {
   const rows = (products || []).map((product) => {
-    const productMissing = product.hasThreeD || product.threeDExempt
-      ? [] : [KIND.ThreeD];
-    const components = (product.components || []).map((component) => {
-      const missing = [];
-      if (!component.hasDrawing && !component.drawingExempt) {
-        missing.push(KIND.Drawing);
-      }
-      if (!component.hasManufacturing && !component.manufacturingExempt) {
-        missing.push(KIND.Manufacturing);
-      }
+    const components = product.components || [];
+    const hasComponents = components.length > 0;
+    const productMissing = missingOfSlots(product.slots, {
+      componentId: null, hasComponents,
+    });
+    const componentRows = components.map((component) => {
+      const missing = missingOfSlots(component.slots, {
+        componentId: component.componentId, hasComponents: true,
+      });
       return {
         componentId: component.componentId,
         componentName: component.componentName || '',
         missing,
         missingLabels: missing.map(kindLabel),
         missingCount: missing.length,
-        requiredCount: COMPONENT_REQUIRED.length,
+        requiredCount: requiredKinds({
+          componentId: component.componentId,
+        }).length,
       };
     });
-    const componentMissingCount = components
+    const componentMissingCount = componentRows
       .reduce((sum, c) => sum + c.missingCount, 0);
     return {
+      detailId: product.detailId ?? null,
       productId: product.productId,
       productName: product.productName || '',
       missing: productMissing,
       missingLabels: productMissing.map(kindLabel),
       missingCount: productMissing.length + componentMissingCount,
-      requiredCount: PRODUCT_REQUIRED.length
-        + components.length * COMPONENT_REQUIRED.length,
-      components,
+      requiredCount: requiredKinds({
+        componentId: null, hasComponents,
+      }).length + componentRows
+        .reduce((sum, c) => sum + c.requiredCount, 0),
+      components: componentRows,
     };
   });
   return {
@@ -206,8 +400,6 @@ function missingSummary(products) {
   };
 }
 
-// وصف عربي مضغوط للناقص لكل منتج ومكوّن (لبند «مهامي»):
-// «كنبة: صورة 3D؛ ذراع: رسم 2D، تصميم تصنيع».
 function missingDescription(summary) {
   const parts = [];
   for (const product of summary?.products || []) {
@@ -226,23 +418,234 @@ function missingDescription(summary) {
   return parts.join('؛ ');
 }
 
+// ─── خطة ترحيل جدولي الموبايل ────────────────────────────────
+// جدولا JobOrderGalleryImages/JobOrderGallerySlotStates لا
+// يُحذفان؛ كل صف يُرحَّل لصف JobOrderImages بمطابقة الفاتورة
+// والبند والمنتج والمكوّن والنوع، أو يبقى مكانه موثقًا:
+//   - Sample: لا نوع عينة في الويب، تُستبعد من المعرض وتبقى
+//     في جدولها القديم كما هي (لا حذف ولا فقد صامت).
+//   - منتج لم يعد في بنود الفاتورة: يبقى مكانه (orphaned).
+//   - تعارض خانة حية: صف الويب يبقى الحي وصف الموبايل
+//     Superseded. بين صفوف الموبايل نفسها الأحدث حي والباقي
+//     Superseded، وGallery متعددة كلها حية.
+//   - منتج ببنود متعددة: الصف القديم كان على المنتج، فيُنسخ
+//     لكل بند مطابق بعلامة ترحيل لكل بند.
+// قابلية إعادة التشغيل: علامة [mobile-gallery:ID:detail:ID]
+// أو [mobile-slot:ID:detail:ID] في Note أو SourcePath؛ وجودها
+// في أي صف ويب (حي أو Superseded) يعني رُحّل فلا تكرار.
+// حدث الترحيل من القائمة الحرفية: Upload/Adopt للصور و
+// NotApplicable/Exception لحالات الخانات، بملاحظة توضح الترحيل.
+function legacyKindOf(row) {
+  const raw = String(row.kind || '').trim();
+  if (raw.toLowerCase() === 'sample') return null;
+  const kind = normalizeKind(raw, { read: true });
+  if (!kind) return undefined;
+  if (!row.componentId && kind === KIND.Final) return KIND.Gallery;
+  return kind;
+}
+
+function planMigration({
+  legacyImages = [], legacySlotStates = [],
+  webRows = [], details = [],
+} = {}) {
+  const detailsByInvoiceProduct = new Map();
+  for (const detail of details) {
+    const key = `${Number(detail.invoiceId)}:${Number(detail.productId)}`;
+    const list = detailsByInvoiceProduct.get(key) || [];
+    list.push(detail);
+    detailsByInvoiceProduct.set(key, list);
+  }
+  const migratedMarkers = new Set();
+  const webLiveSlots = new Set();
+  const webMaxVersion = new Map();
+  const slotKey = (invoiceId, detailId, componentId, kind) => [
+    Number(invoiceId), Number(detailId),
+    componentId == null ? 'null' : Number(componentId), kind,
+  ].join(':');
+  for (const row of webRows) {
+    const kind = normalizeKind(row.kind, { read: true }) || row.kind;
+    const key = slotKey(row.invoiceId, row.detailId, row.componentId, kind);
+    if (row.status && row.status !== STATUS.Superseded) {
+      webLiveSlots.add(key);
+    }
+    webMaxVersion.set(key, Math.max(
+      webMaxVersion.get(key) || 0, Number(row.versionNo) || 0));
+    for (const text of [row.note, row.sourcePath]) {
+      const found = String(text || '')
+        .match(/\[mobile-(?:gallery|slot):\d+:detail:\d+\]/g) || [];
+      for (const marker of found) migratedMarkers.add(marker);
+      if (MIGRATION_MARKER.test(String(text || '').trim())) {
+        migratedMarkers.add(String(text).trim());
+      }
+    }
+  }
+
+  const candidates = [];
+  const skippedSample = [];
+  const orphaned = [];
+  const expand = (row, markerKind, build) => {
+    const kind = legacyKindOf(row);
+    if (kind === null) {
+      skippedSample.push(row.legacyId);
+      return;
+    }
+    if (kind === undefined) {
+      orphaned.push({ legacyId: row.legacyId, reason: 'unknown-kind' });
+      return;
+    }
+    const matched = detailsByInvoiceProduct.get(
+      `${Number(row.invoiceId)}:${Number(row.productId)}`) || [];
+    if (matched.length === 0) {
+      orphaned.push({ legacyId: row.legacyId, reason: 'no-detail' });
+      return;
+    }
+    for (const detail of matched) {
+      const marker = `[mobile-${markerKind}:${row.legacyId}`
+        + `:detail:${detail.detailId}]`;
+      if (migratedMarkers.has(marker)) continue;
+      candidates.push(build(row, detail, kind, marker));
+    }
+  };
+
+  for (const row of legacyImages) {
+    expand(row, 'gallery', (legacy, detail, kind, marker) => ({
+      legacyId: legacy.legacyId,
+      legacyKind: 'image',
+      partyId: detail.partyId,
+      invoiceId: Number(legacy.invoiceId),
+      detailId: detail.detailId,
+      productId: Number(legacy.productId),
+      componentId: legacy.componentId ?? null,
+      kind,
+      status: legacy.approvedBy ? STATUS.Approved : STATUS.Ready,
+      source: legacy.catalogImageId != null
+        ? SOURCE.CatalogProduct
+        : legacy.componentImageId != null
+          ? SOURCE.CatalogComponent : SOURCE.Upload,
+      sourceRefId: legacy.catalogImageId ?? legacy.componentImageId ?? null,
+      sourcePath: legacy.catalogPath || legacy.componentPath || null,
+      fileName: legacy.fileName || null,
+      mimeType: legacy.contentType || null,
+      hasContent: Boolean(legacy.hasContent),
+      note: composeNote({
+        dimensions: legacy.dimensions, note: legacy.note,
+      }),
+      marker,
+      uploadedBy: legacy.createdBy || 'System',
+      uploadedAt: legacy.createdAt || null,
+      approvedBy: legacy.approvedBy || null,
+      approvedAt: legacy.approvedAt || null,
+      eventAction: legacy.catalogImageId != null
+        || legacy.componentImageId != null
+        ? EVENT.Adopt : EVENT.Upload,
+      sortAt: legacy.createdAt
+        ? new Date(legacy.createdAt).getTime() : 0,
+    }));
+  }
+  for (const row of legacySlotStates) {
+    expand(row, 'slot', (legacy, detail, kind, marker) => {
+      const status = legacy.state === 'ManagerExempt'
+        ? STATUS.ExceptionApproved : STATUS.NotApplicable;
+      return {
+        legacyId: legacy.legacyId,
+        legacyKind: 'slot',
+        partyId: detail.partyId,
+        invoiceId: Number(legacy.invoiceId),
+        detailId: detail.detailId,
+        productId: Number(legacy.productId),
+        componentId: legacy.componentId ?? null,
+        kind,
+        status,
+        source: status === STATUS.ExceptionApproved
+          ? SOURCE.Exception : SOURCE.NotApplicable,
+        sourceRefId: null,
+        sourcePath: null,
+        fileName: null,
+        mimeType: null,
+        hasContent: false,
+        note: legacy.reason || null,
+        marker,
+        uploadedBy: legacy.createdBy || 'System',
+        uploadedAt: legacy.createdAt || null,
+        approvedBy: status === STATUS.ExceptionApproved
+          ? (legacy.createdBy || 'System') : null,
+        approvedAt: status === STATUS.ExceptionApproved
+          ? (legacy.createdAt || null) : null,
+        eventAction: status === STATUS.ExceptionApproved
+          ? EVENT.Exception : EVENT.NotApplicable,
+        sortAt: legacy.createdAt
+          ? new Date(legacy.createdAt).getTime() : 0,
+      };
+    });
+  }
+
+  const bySlot = new Map();
+  for (const candidate of candidates) {
+    const key = slotKey(candidate.invoiceId, candidate.detailId,
+      candidate.componentId, candidate.kind);
+    const list = bySlot.get(key) || [];
+    list.push(candidate);
+    bySlot.set(key, list);
+  }
+  const inserts = [];
+  for (const [key, list] of bySlot) {
+    const sorted = [...list].sort((a, b) => (a.sortAt - b.sortAt)
+      || (Number(a.legacyId) - Number(b.legacyId)));
+    const baseVersion = webMaxVersion.get(key) || 0;
+    const webLive = webLiveSlots.has(key);
+    sorted.forEach((candidate, index) => {
+      const isGallery = candidate.kind === KIND.Gallery;
+      const live = isGallery
+        ? true
+        : !webLive && index === sorted.length - 1;
+      inserts.push({
+        ...candidate,
+        status: live ? candidate.status : STATUS.Superseded,
+        versionNo: baseVersion + index + 1,
+        superseded: !live,
+        eventNote: 'ترحيل من معرض الموبايل إلى مصدر صور الويب.',
+      });
+    });
+  }
+  inserts.sort((a, b) => (a.invoiceId - b.invoiceId)
+    || (a.detailId - b.detailId)
+    || (Number(a.legacyId) - Number(b.legacyId)));
+  return { inserts, skippedSample, orphaned };
+}
+
 module.exports = {
   KIND,
   KIND_LABELS,
-  PRODUCT_KINDS,
-  COMPONENT_KINDS,
-  PRODUCT_REQUIRED,
-  COMPONENT_REQUIRED,
+  STATUS,
+  STATUS_LABELS,
+  COMPLETE_STATUSES,
+  SOURCE,
+  EVENT,
+  EVENT_LABELS,
   kindLabel,
+  statusLabel,
+  eventLabel,
   normalizeKind,
-  validateGalleryKind,
+  isCompleteStatus,
+  slotsFor,
+  requiredKinds,
   isRequiredKind,
+  validateGalleryKind,
+  composeNote,
+  parseNote,
+  seatFlags,
+  isManagerOrAdmin,
+  canViewGallery,
+  canEditSlot,
+  canApproveGallery,
+  canExceptionGallery,
+  slotFlags,
   canEditGallery,
   canAddGallery,
   SLOT_STATE,
-  SLOT_STATE_LABELS,
   slotStateLabel,
   validateSlotState,
   missingSummary,
   missingDescription,
+  planMigration,
 };

@@ -7,6 +7,7 @@
 
 const { sql, connectDB } = require('../../core/database');
 const logic = require('./job-order.logic');
+const gallery = require('./job-order.gallery');
 
 const readyCache = new Map();
 
@@ -904,24 +905,18 @@ async function sampleDueRows(pool) {
 }
 
 // ─── معرض صور Job Order (بند بيومى 5) ────────────────────────
-// بحث بند 5 (مصدر الصور الواحد) في كود الباك إند الحالي: جداول
-// الويب الظاهرة فعلًا هي صور الكتالوج ProductImages (بلا نوع
-// ولا اعتماد ولا ربط بأمر تشغيل) وComponentImages بأنواع
-// Drawing/Manufacturing/Final على المكوّن عمومًا وبمسار ملف
-// فقط، وصور المراحل ProductionStageImages بأنواع
-// Carpentry/Final/Stage على المرحلة، وعينة
-// ExecutionOrders.SampleImagePath الواحدة. لا يظهر في الكود أي
-// جدول/خانة ويب لصور الجوب أوردر بنوعها واعتمادها لكل أمر، ولا
-// حالات «لا ينطبق/إعفاء المدير»، فلا يُخترع مصدر ولا تُدمج
-// الكتالوج/المراحل قسرًا بما يكسر نموذج الاعتماد الثابت.
-// حتى تصل أسماء جداول وخانات الويب الدقيقة من بيومى يبقى
-// المعرض على جداوله القائمة إن وُجدت أصلًا في قاعدة البيانات،
-// لكن الكود لا ينشئ أي جدول أو فهرس وقت الطلب: غياب الجدول
-// يعني «غير مفعّل بعد» برسالة عامة بلا اسم جدول أو سكربت،
-// والتفعيل/التوحيد قرار مخطط صريح خارج وقت الطلب. محتوى
-// الصورة المرفوعة في ImageContent كما
-// ProductionStageImages.ImageContent، واعتماد اقتراح الكتالوج
-// صف يشير لصورة الكتالوج دون نسخها.
+// مصدر الصور الواحد جداول الويب dbo.JobOrderImages و
+// dbo.JobOrderImageEvents بمخطط بيومى الحرفي. الكود يقرأ
+// ويكتب هذين الجدولين فقط؛ جدولا الموبايل القدامى
+// (JobOrderGalleryImages/JobOrderGallerySlotStates) قراءة
+// احتياطية للترحيل فقط، لا مصدر عرض أو عدّ، ولا يُحذفان.
+// لا إنشاء جداول وقت الطلب أبدًا: غياب جدولي الويب يعني
+// «غير مفعّل بعد» برسالة عامة بلا اسم جدول أو سكربت،
+// والتفعيل قرار مخطط صريح خارج وقت الطلب. الترحيل آمن وقابل
+// لإعادة التشغيل (خطة نقية في job-order.gallery) ويعمل مرة
+// عند أول طلب معرض/عدّ بعد التحقق من وجود جدولي الويب، ثم
+// يعاد فحصه كل خمس دقائق لالتقاط أي صف قديم كُتب أثناء
+// النشر؛ قفل تطبيقي يمنع ترحيلين متزامنين.
 function galleryUnavailableError() {
   const err = new Error(
     'معرض صور الجوب أوردر غير مفعّل بعد. تواصل مع الإدارة لتفعيله.');
@@ -929,36 +924,98 @@ function galleryUnavailableError() {
   return err;
 }
 
-async function requireGalleryTable(pool) {
-  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) {
-    throw galleryUnavailableError();
+async function webGalleryReady(pool) {
+  return (await tableReady(pool, 'JobOrderImages'))
+    && (await tableReady(pool, 'JobOrderImageEvents'));
+}
+
+async function requireWebGallery(pool) {
+  if (!(await webGalleryReady(pool))) throw galleryUnavailableError();
+}
+
+// شكل صف ويب واحد للمتحكم: النوع مطبّع للقراءة (Main تصبح
+// Model3D وReference تصبح Gallery)، والمقاسات مفصولة من
+// Note، ومعرفا الكتالوج مشتقان من Source/SourceRefId.
+function webImageRow(row) {
+  const parsed = gallery.parseNote(row.note);
+  const sourcePath = row.sourcePath
+    && !/^\[mobile-(gallery|slot):/.test(String(row.sourcePath).trim())
+    ? row.sourcePath : null;
+  return {
+    jobOrderImageId: row.jobOrderImageId,
+    galleryImageId: row.jobOrderImageId,
+    partyId: row.partyId,
+    invoiceId: row.invoiceId,
+    detailId: row.detailId,
+    productId: row.productId,
+    componentId: row.componentId ?? null,
+    kind: gallery.normalizeKind(row.kind, { read: true }) || row.kind,
+    rawKind: row.kind,
+    status: row.status,
+    versionNo: row.versionNo,
+    source: row.source,
+    sourceRefId: row.sourceRefId ?? null,
+    sourcePath,
+    fileName: row.fileName || null,
+    mimeType: row.mimeType || null,
+    contentType: row.mimeType || null,
+    hasContent: row.hasContent === 1 || row.hasContent === true,
+    catalogImageId: row.source === gallery.SOURCE.CatalogProduct
+      ? (row.sourceRefId ?? null) : null,
+    componentImageId: row.source === gallery.SOURCE.CatalogComponent
+      ? (row.sourceRefId ?? null) : null,
+    note: parsed.note,
+    dimensions: parsed.dimensions,
+    createdBy: row.uploadedBy || null,
+    createdAt: row.uploadedAt || null,
+    approvedBy: row.approvedBy || null,
+    approvedAt: row.approvedAt || null,
+    supersededAt: row.supersededAt || null,
+  };
+}
+
+const WEB_IMAGE_COLUMNS = `
+  JobOrderImageId AS jobOrderImageId, PartyId AS partyId,
+  TransactionId AS invoiceId, DetailId AS detailId,
+  ProductId AS productId, ComponentId AS componentId,
+  ImageKind AS kind, Status AS status, VersionNo AS versionNo,
+  Source AS source, SourceRefId AS sourceRefId,
+  SourcePath AS sourcePath, FileName AS fileName,
+  MimeType AS mimeType,
+  CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END AS hasContent,
+  Note AS note, UploadedBy AS uploadedBy, UploadedAt AS uploadedAt,
+  ApprovedBy AS approvedBy, ApprovedAt AS approvedAt,
+  SupersededAt AS supersededAt`;
+
+// صفوف حية (غير Superseded) لفواتير، بلا محتوى الصورة.
+async function galleryRowsForInvoices(pool, invoiceIds) {
+  const ids = [...new Set((invoiceIds || []).map(Number)
+    .filter((id) => id > 0))];
+  if (ids.length === 0) return [];
+  await ensureGalleryMigrated(pool);
+  if (!(await webGalleryReady(pool))) return [];
+  const rows = [];
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const request = pool.request();
+    const list = inParams(request, 'wi', chunk);
+    const result = await request.query(`
+      SELECT ${WEB_IMAGE_COLUMNS}
+      FROM dbo.JobOrderImages
+      WHERE TransactionId IN (${list})
+        AND Status <> N'Superseded'
+      ORDER BY JobOrderImageId`);
+    rows.push(...result.recordset.map(webImageRow));
   }
+  return rows;
 }
 
-// صفوف معرض فاتورة واحدة بلا محتوى الصورة (المحتوى بمساره).
 async function galleryRows(pool, invoiceId) {
-  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) return [];
-  const result = await pool.request()
-    .input('invoiceId', sql.Int, invoiceId)
-    .query(`
-      SELECT GalleryImageId AS galleryImageId,
-             TransactionId AS invoiceId, ProductId AS productId,
-             ComponentId AS componentId, ImageKind AS kind,
-             CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END AS hasContent,
-             ContentType AS contentType,
-             CatalogImageId AS catalogImageId,
-             ComponentImageId AS componentImageId,
-             Note AS note, Dimensions AS dimensions,
-             CreatedBy AS createdBy, CreatedAt AS createdAt,
-             ApprovedBy AS approvedBy, ApprovedAt AS approvedAt
-      FROM dbo.JobOrderGalleryImages
-      WHERE TransactionId = @invoiceId
-      ORDER BY GalleryImageId`);
-  return result.recordset;
+  return galleryRowsForInvoices(pool, [invoiceId]);
 }
 
-// صور كتالوج المنتجات كلها كاقتراحات (لا الرئيسية فقط):
-// معرف صف الصورة وملحوظتها وعلامة الرئيسية للعرض فقط.
+// صور كتالوج المنتجات كلها كاقتراحات تبنٍّ (لا الرئيسية
+// فقط): معرف الصف ومساره وملحوظته وعلامة الرئيسية للعرض.
 async function catalogImages(pool, productIds) {
   const map = new Map();
   const ids = [...new Set((productIds || []).map(Number).filter((id) => id > 0))];
@@ -968,7 +1025,7 @@ async function catalogImages(pool, productIds) {
   const list = inParams(request, 'ci', ids);
   const result = await request.query(`
     SELECT ProductID AS productId, ProductImagesID AS catalogImageId,
-           ImageNote AS note
+           ImagePath AS path, ImageNote AS note
            ${hasPrimary ? ', IsPrimary AS isPrimary' : ''}
     FROM ProductImages
     WHERE ProductID IN (${list})
@@ -978,6 +1035,7 @@ async function catalogImages(pool, productIds) {
     const images = map.get(key) || [];
     images.push({
       catalogImageId: row.catalogImageId,
+      path: row.path || null,
       note: row.note || null,
       isPrimary: row.isPrimary === true || row.isPrimary === 1,
     });
@@ -986,8 +1044,8 @@ async function catalogImages(pool, productIds) {
   return map;
 }
 
-// صور كتالوج المكونات بمعرفاتها وأنواعها كاقتراحات اعتماد،
-// فوق ComponentImages القائمة (componentImages للورقة بلا معرف).
+// صور كتالوج المكونات بمعرفاتها وأنواعها ومساراتها كاقتراحات
+// تبنٍّ، فوق ComponentImages القائمة.
 async function componentCatalogImages(pool, componentIds) {
   const map = new Map();
   const ids = [...new Set((componentIds || []).map(Number).filter((id) => id > 0))];
@@ -1014,262 +1072,547 @@ async function componentCatalogImages(pool, componentIds) {
   return map;
 }
 
-// إدراج صورة معرض (مرفوعة أو اعتماد اقتراح كتالوج). صورة 3D
-// جديدة للمنتج تستبدل المعتمدة السابقة على نفس أمر التشغيل
-// داخل معاملة واحدة (واحدة مطلوبة فقط، لا خانة رئيسية أخرى).
+// حدث صورة واحد داخل معاملة قائمة. Action من قائمة بيومى
+// الحرفية فقط (يتحقق منها المستدعي بثوابت gallery.EVENT).
+async function insertImageEvent(transaction, {
+  jobOrderImageId = null, partyId, invoiceId, detailId,
+  componentId = null, kind, action,
+  fromStatus = null, toStatus = null, note = null, actor,
+}) {
+  await transaction.request()
+    .input('jobOrderImageId', sql.Int, jobOrderImageId)
+    .input('partyId', sql.Int, partyId)
+    .input('invoiceId', sql.Int, invoiceId)
+    .input('detailId', sql.Int, detailId)
+    .input('componentId', sql.Int, componentId)
+    .input('kind', sql.NVarChar(30), kind)
+    .input('action', sql.NVarChar(30), action)
+    .input('fromStatus', sql.NVarChar(30), fromStatus)
+    .input('toStatus', sql.NVarChar(30), toStatus)
+    .input('note', sql.NVarChar(1000), note)
+    .input('actor', sql.NVarChar(100), actor || 'System')
+    .query(`
+      INSERT INTO dbo.JobOrderImageEvents
+        (JobOrderImageId, PartyId, TransactionId, DetailId,
+         ComponentId, ImageKind, Action, FromStatus, ToStatus,
+         Note, CreatedBy, CreatedAt)
+      VALUES (@jobOrderImageId, @partyId, @invoiceId, @detailId,
+              @componentId, @kind, @action, @fromStatus, @toStatus,
+              @note, @actor, GETDATE())`);
+}
+
+// قفل خانة واحدة داخل المعاملة حتى لا تتسابق كتابتان على
+// نفس الخانة فينشأ صفان حيان.
+async function lockSlot(transaction, row) {
+  const resource = 'JobOrderImage:'
+    + `${row.invoiceId}:${row.detailId}:`
+    + `${row.componentId ?? 'null'}:${row.kind}`;
+  await transaction.request()
+    .input('resource', sql.NVarChar(255), resource)
+    .query(`EXEC sp_getapplock @Resource = @resource,
+              @LockMode = 'Exclusive',
+              @LockOwner = 'Transaction',
+              @LockTimeout = 10000`);
+}
+
+// إدراج صف خانة جديد (رفع/تبنٍّ/لا ينطبق/إعفاء) في مصدر
+// الويب: القديم الحي في الخانة يصبح Superseded بحدث
+// Supersede، والجديد VersionNo أعلى بحدثه، في معاملة واحدة.
+// Gallery متعددة: لا استبدال إلا لصف محدد replaceImageId.
+// الحذف أيضًا هنا بمعناه: supersedeGalleryImage أدناه،
+// لا حذف فيزيائي يكسر السجل.
 async function insertGalleryImage(pool, row) {
-  await requireGalleryTable(pool);
+  await requireWebGallery(pool);
+  await ensureGalleryMigrated(pool, { strict: true });
+  // صفوف الويب القديمة Main/Reference هي نفس خانتي
+  // Model3D/Gallery عند الاستبدال وحساب VersionNo.
+  const kindAliases = {
+    Model3D: [gallery.KIND.Model3D, 'Main', 'ThreeD'],
+    Gallery: [gallery.KIND.Gallery, 'Reference'],
+  }[row.kind] || [row.kind];
+  const kindList = kindAliases.map((kind) => `N'${kind}'`).join(', ');
   const transaction = new sql.Transaction(pool);
   await transaction.begin();
   try {
-    if ((row.kind === 'ThreeD' && !row.componentId) || row.replace) {
-      await transaction.request()
-        .input('invoiceId', sql.Int, row.invoiceId)
-        .input('productId', sql.Int, row.productId)
-        .input('componentId', sql.Int, row.componentId ?? null)
-        .input('kind', sql.NVarChar(30), row.kind)
-        .query(`
-          DELETE FROM dbo.JobOrderGalleryImages
-          WHERE TransactionId = @invoiceId AND ProductId = @productId
-            AND ((@componentId IS NULL AND ComponentId IS NULL)
-                 OR ComponentId = @componentId)
-            AND ImageKind = @kind`);
-    }
-    const result = await transaction.request()
+    await lockSlot(transaction, row);
+    const liveResult = await transaction.request()
       .input('invoiceId', sql.Int, row.invoiceId)
+      .input('detailId', sql.Int, row.detailId)
+      .input('componentId', sql.Int, row.componentId ?? null)
+      .input('kind', sql.NVarChar(30), row.kind)
+      .query(`
+        SELECT JobOrderImageId AS jobOrderImageId,
+               Status AS status, VersionNo AS versionNo
+        FROM dbo.JobOrderImages WITH (UPDLOCK, HOLDLOCK)
+        WHERE TransactionId = @invoiceId AND DetailId = @detailId
+          AND ((@componentId IS NULL AND ComponentId IS NULL)
+               OR ComponentId = @componentId)
+          AND ImageKind IN (${kindList})
+          AND Status <> N'Superseded'`);
+    const maxResult = await transaction.request()
+      .input('invoiceId', sql.Int, row.invoiceId)
+      .input('detailId', sql.Int, row.detailId)
+      .input('componentId', sql.Int, row.componentId ?? null)
+      .input('kind', sql.NVarChar(30), row.kind)
+      .query(`
+        SELECT ISNULL(MAX(VersionNo), 0) AS maxVersion
+        FROM dbo.JobOrderImages
+        WHERE TransactionId = @invoiceId AND DetailId = @detailId
+          AND ((@componentId IS NULL AND ComponentId IS NULL)
+               OR ComponentId = @componentId)
+          AND ImageKind IN (${kindList})`);
+    const supersededIds = [];
+    for (const live of liveResult.recordset) {
+      const replaceThis = row.kind !== gallery.KIND.Gallery
+        || Number(row.replaceImageId) === Number(live.jobOrderImageId);
+      if (!replaceThis) continue;
+      await transaction.request()
+        .input('jobOrderImageId', sql.Int, live.jobOrderImageId)
+        .query(`
+          UPDATE dbo.JobOrderImages
+          SET Status = N'Superseded', SupersededAt = GETDATE()
+          WHERE JobOrderImageId = @jobOrderImageId
+            AND Status <> N'Superseded'`);
+      await insertImageEvent(transaction, {
+        jobOrderImageId: live.jobOrderImageId,
+        partyId: row.partyId, invoiceId: row.invoiceId,
+        detailId: row.detailId, componentId: row.componentId ?? null,
+        kind: row.kind, action: gallery.EVENT.Supersede,
+        fromStatus: live.status, toStatus: gallery.STATUS.Superseded,
+        note: row.supersedeNote || null, actor: row.actor,
+      });
+      supersededIds.push(live.jobOrderImageId);
+    }
+    const versionNo = Number(maxResult.recordset[0]?.maxVersion || 0) + 1;
+    const result = await transaction.request()
+      .input('partyId', sql.Int, row.partyId)
+      .input('invoiceId', sql.Int, row.invoiceId)
+      .input('detailId', sql.Int, row.detailId)
       .input('productId', sql.Int, row.productId)
       .input('componentId', sql.Int, row.componentId ?? null)
       .input('kind', sql.NVarChar(30), row.kind)
+      .input('status', sql.NVarChar(30), row.status || gallery.STATUS.Ready)
+      .input('versionNo', sql.Int, versionNo)
+      .input('source', sql.NVarChar(30), row.source || gallery.SOURCE.Upload)
+      .input('sourceRefId', sql.Int, row.sourceRefId ?? null)
+      .input('sourcePath', sql.NVarChar(1000), row.sourcePath ?? null)
+      .input('fileName', sql.NVarChar(300), row.fileName ?? null)
+      .input('mimeType', sql.NVarChar(100), row.mimeType ?? null)
       .input('content', sql.VarBinary(sql.MAX), row.content ?? null)
-      .input('contentType', sql.NVarChar(50), row.contentType ?? null)
-      .input('catalogImageId', sql.Int, row.catalogImageId ?? null)
-      .input('componentImageId', sql.Int, row.componentImageId ?? null)
-      .input('note', sql.NVarChar(1000), row.note ?? null)
-      .input('dimensions', sql.NVarChar(200), row.dimensions ?? null)
-      .input('actor', sql.NVarChar(100), row.actor ?? null)
-      .input('approved', sql.Bit, row.approved === false ? 0 : 1)
+      .input('note', sql.NVarChar(2000), row.note ?? null)
+      .input('actor', sql.NVarChar(100), row.actor || 'System')
+      .input('approvedBy', sql.NVarChar(100), row.approvedBy ?? null)
       .query(`
-        INSERT INTO dbo.JobOrderGalleryImages
-          (TransactionId, ProductId, ComponentId, ImageKind,
-           ImageContent, ContentType, CatalogImageId, ComponentImageId,
-           Note, Dimensions, CreatedBy, ApprovedBy, ApprovedAt)
-        OUTPUT INSERTED.GalleryImageId AS galleryImageId
-        VALUES (@invoiceId, @productId, @componentId, @kind,
-                @content, @contentType, @catalogImageId, @componentImageId,
-                @note, @dimensions, @actor,
-                CASE WHEN @approved = 1 THEN @actor ELSE NULL END,
-                CASE WHEN @approved = 1 THEN GETDATE() ELSE NULL END)`);
+        INSERT INTO dbo.JobOrderImages
+          (PartyId, TransactionId, DetailId, ProductId, ComponentId,
+           ImageKind, Status, VersionNo, Source, SourceRefId,
+           SourcePath, FileName, MimeType, ImageContent, Note,
+           UploadedBy, UploadedAt, ApprovedBy, ApprovedAt,
+           SupersededAt)
+        OUTPUT INSERTED.JobOrderImageId AS jobOrderImageId
+        VALUES (@partyId, @invoiceId, @detailId, @productId,
+                @componentId, @kind, @status, @versionNo, @source,
+                @sourceRefId, @sourcePath, @fileName, @mimeType,
+                @content, @note, @actor, GETDATE(), @approvedBy,
+                CASE WHEN @approvedBy IS NULL THEN NULL
+                     ELSE GETDATE() END, NULL)`);
+    const jobOrderImageId = result.recordset[0].jobOrderImageId;
+    await insertImageEvent(transaction, {
+      jobOrderImageId,
+      partyId: row.partyId, invoiceId: row.invoiceId,
+      detailId: row.detailId, componentId: row.componentId ?? null,
+      kind: row.kind,
+      action: row.eventAction || gallery.EVENT.Upload,
+      fromStatus: null,
+      toStatus: row.status || gallery.STATUS.Ready,
+      note: row.eventNote || null, actor: row.actor,
+    });
     await transaction.commit();
-    return result.recordset[0].galleryImageId;
+    return { jobOrderImageId, galleryImageId: jobOrderImageId,
+      versionNo, supersededIds };
   } catch (err) {
     try { await transaction.rollback(); } catch (_) { /* ignore */ }
     throw err;
   }
 }
 
-async function deleteGalleryImage(pool, invoiceId, galleryImageId) {
-  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) return false;
-  const result = await pool.request()
-    .input('invoiceId', sql.Int, invoiceId)
-    .input('galleryImageId', sql.Int, galleryImageId)
-    .query(`
-      DELETE FROM dbo.JobOrderGalleryImages
-      WHERE TransactionId = @invoiceId
-        AND GalleryImageId = @galleryImageId`);
-  return result.rowsAffected[0] > 0;
+// حذف/إلغاء حالة خانة: الصف الحي يصبح Superseded بحدث
+// Supersede وملاحظة توضح الحذف أو الإلغاء، بلا حذف فيزيائي.
+async function supersedeGalleryImage(pool, invoiceId, jobOrderImageId, {
+  actor, note,
+} = {}) {
+  await requireWebGallery(pool);
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin();
+  try {
+    const found = await transaction.request()
+      .input('invoiceId', sql.Int, invoiceId)
+      .input('jobOrderImageId', sql.Int, jobOrderImageId)
+      .query(`
+        SELECT ${WEB_IMAGE_COLUMNS}
+        FROM dbo.JobOrderImages WITH (UPDLOCK, HOLDLOCK)
+        WHERE TransactionId = @invoiceId
+          AND JobOrderImageId = @jobOrderImageId
+          AND Status <> N'Superseded'`);
+    const row = found.recordset[0];
+    if (!row) {
+      await transaction.rollback();
+      return null;
+    }
+    await transaction.request()
+      .input('jobOrderImageId', sql.Int, jobOrderImageId)
+      .query(`
+        UPDATE dbo.JobOrderImages
+        SET Status = N'Superseded', SupersededAt = GETDATE()
+        WHERE JobOrderImageId = @jobOrderImageId
+          AND Status <> N'Superseded'`);
+    const shaped = webImageRow(row);
+    await insertImageEvent(transaction, {
+      jobOrderImageId,
+      partyId: shaped.partyId, invoiceId, detailId: shaped.detailId,
+      componentId: shaped.componentId, kind: shaped.kind,
+      action: gallery.EVENT.Supersede,
+      fromStatus: shaped.status, toStatus: gallery.STATUS.Superseded,
+      note: note || null, actor,
+    });
+    await transaction.commit();
+    return shaped;
+  } catch (err) {
+    try { await transaction.rollback(); } catch (_) { /* ignore */ }
+    throw err;
+  }
 }
 
-// محتوى صورة مرفوعة بمعرفها مع سياق فاتورتها لفحص العرض.
-async function galleryImageContent(pool, galleryImageId) {
-  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) return null;
+// محتوى صورة حية مرفوعة بمعرفها مع سياق فاتورتها لفحص العرض.
+async function galleryImageContent(pool, jobOrderImageId) {
+  if (!(await webGalleryReady(pool))) return null;
   const result = await pool.request()
-    .input('galleryImageId', sql.Int, galleryImageId)
+    .input('jobOrderImageId', sql.Int, jobOrderImageId)
     .query(`
-      SELECT GalleryImageId AS galleryImageId,
-             TransactionId AS invoiceId,
-             ImageContent AS content, ContentType AS contentType
-      FROM dbo.JobOrderGalleryImages
-      WHERE GalleryImageId = @galleryImageId`);
+      SELECT JobOrderImageId AS galleryImageId,
+             TransactionId AS invoiceId, PartyId AS partyId,
+             DetailId AS detailId, ImageKind AS kind,
+             Status AS status, ImageContent AS content,
+             MimeType AS contentType
+      FROM dbo.JobOrderImages
+      WHERE JobOrderImageId = @jobOrderImageId
+        AND Status <> N'Superseded'`);
   return result.recordset[0] || null;
 }
 
-// صورة 3D المعتمدة لكل (فاتورة، منتج) من مجموعة فواتير:
-// معرف صف المعرض ومصدره (محتوى مرفوع أو صورة كتالوج معتمدة).
+// صورة Model3D الحية المكتملة (Ready أو Approved) لكل بند،
+// بمفتاح فاتورة:بند ومفتاح توافق فاتورة:منتج للورقة.
 async function approvedThreeD(pool, invoiceIds) {
   const map = new Map();
-  const ids = [...new Set((invoiceIds || []).map(Number).filter((id) => id > 0))];
-  if (ids.length === 0 || !(await tableReady(pool, 'JobOrderGalleryImages'))) {
-    return map;
-  }
-  for (let i = 0; i < ids.length; i += 500) {
-    const chunk = ids.slice(i, i + 500);
-    const request = pool.request();
-    const list = inParams(request, 'g', chunk);
-    const result = await request.query(`
-      SELECT GalleryImageId AS galleryImageId,
-             TransactionId AS invoiceId, ProductId AS productId,
-             CatalogImageId AS catalogImageId,
-             CASE WHEN ImageContent IS NOT NULL THEN 1 ELSE 0 END AS hasContent
-      FROM dbo.JobOrderGalleryImages
-      WHERE TransactionId IN (${list})
-        AND ComponentId IS NULL AND ImageKind = N'ThreeD'`);
-    for (const row of result.recordset) {
-      map.set(`${Number(row.invoiceId)}:${Number(row.productId)}`, {
-        galleryImageId: row.galleryImageId,
-        catalogImageId: row.catalogImageId ?? null,
-        hasContent: row.hasContent === 1 || row.hasContent === true,
-      });
+  const rows = await galleryRowsForInvoices(pool, invoiceIds);
+  for (const row of rows) {
+    if (row.componentId != null || row.kind !== gallery.KIND.Model3D) {
+      continue;
     }
+    if (![gallery.STATUS.Ready, gallery.STATUS.Approved]
+      .includes(row.status)) continue;
+    const value = {
+      galleryImageId: row.galleryImageId,
+      jobOrderImageId: row.jobOrderImageId,
+      detailId: row.detailId,
+      productId: row.productId,
+      kind: row.kind,
+      status: row.status,
+      catalogImageId: row.catalogImageId,
+      hasContent: row.hasContent,
+      sourcePath: row.sourcePath,
+    };
+    map.set(`${Number(row.invoiceId)}:${Number(row.detailId)}`, value);
+    const productKey = `${Number(row.invoiceId)}:p${Number(row.productId)}`;
+    if (!map.has(productKey)) map.set(productKey, value);
   }
   return map;
 }
 
-// حالات خانات الصور المطلوبة بلا صورة («لا ينطبق»/«إعفاء
-// المدير»): لا خانة ويب ظاهرة لها في كود الباك إند الحالي
-// (بحث بند 5 أعلاه)، فتبقى على جدولها القائم إن وُجد أصلًا،
-// وبلا إنشاء وقت الطلب؛ غيابه رسالة عامة بلا اسم جدول/سكربت.
-async function requireGallerySlotTable(pool) {
-  if (!(await tableReady(pool, 'JobOrderGallerySlotStates'))) {
-    const err = new Error(
-      'حالات خانات صور الجوب أوردر غير مفعّلة بعد. '
-      + 'تواصل مع الإدارة لتفعيلها.');
-    err.statusCode = 409;
-    throw err;
-  }
-}
-
-async function gallerySlotStates(pool, invoiceIds) {
-  const ids = [...new Set((invoiceIds || []).map(Number).filter((id) => id > 0))];
-  if (ids.length === 0
-    || !(await tableReady(pool, 'JobOrderGallerySlotStates'))) return [];
-  const rows = [];
-  for (let i = 0; i < ids.length; i += 500) {
-    const chunk = ids.slice(i, i + 500);
-    const request = pool.request();
-    const list = inParams(request, 'gs', chunk);
-    const result = await request.query(`
-      SELECT SlotStateId AS slotStateId, TransactionId AS invoiceId,
-             ProductId AS productId, ComponentId AS componentId,
-             ImageKind AS kind, State AS state, Reason AS reason,
-             CreatedBy AS createdBy, CreatedAt AS createdAt
-      FROM dbo.JobOrderGallerySlotStates
-      WHERE TransactionId IN (${list})
-      ORDER BY SlotStateId`);
-    rows.push(...result.recordset);
-  }
-  return rows;
-}
-
-async function upsertGallerySlotState(pool, row) {
-  await requireGallerySlotTable(pool);
+// اعتماد صورة Ready: Approved مع ApprovedBy/ApprovedAt وحدث
+// Approve. البوابة (المديران/الأدمن فقط) في المتحكم.
+async function approveGalleryImage(pool, invoiceId, jobOrderImageId, actor) {
+  await requireWebGallery(pool);
   const transaction = new sql.Transaction(pool);
   await transaction.begin();
   try {
+    const found = await transaction.request()
+      .input('invoiceId', sql.Int, invoiceId)
+      .input('jobOrderImageId', sql.Int, jobOrderImageId)
+      .query(`
+        SELECT ${WEB_IMAGE_COLUMNS}
+        FROM dbo.JobOrderImages WITH (UPDLOCK, HOLDLOCK)
+        WHERE TransactionId = @invoiceId
+          AND JobOrderImageId = @jobOrderImageId`);
+    const row = found.recordset[0];
+    if (!row || row.status !== gallery.STATUS.Ready) {
+      await transaction.rollback();
+      return null;
+    }
     await transaction.request()
-      .input('invoiceId', sql.Int, row.invoiceId)
-      .input('productId', sql.Int, row.productId)
-      .input('componentId', sql.Int, row.componentId ?? null)
-      .input('kind', sql.NVarChar(30), row.kind)
+      .input('jobOrderImageId', sql.Int, jobOrderImageId)
+      .input('actor', sql.NVarChar(100), actor || 'System')
       .query(`
-        DELETE FROM dbo.JobOrderGallerySlotStates
-        WHERE TransactionId = @invoiceId AND ProductId = @productId
-          AND ((@componentId IS NULL AND ComponentId IS NULL)
-               OR ComponentId = @componentId)
-          AND ImageKind = @kind`);
-    const result = await transaction.request()
-      .input('invoiceId', sql.Int, row.invoiceId)
-      .input('productId', sql.Int, row.productId)
-      .input('componentId', sql.Int, row.componentId ?? null)
-      .input('kind', sql.NVarChar(30), row.kind)
-      .input('state', sql.NVarChar(30), row.state)
-      .input('reason', sql.NVarChar(1000), row.reason)
-      .input('actor', sql.NVarChar(100), row.actor ?? null)
-      .query(`
-        INSERT INTO dbo.JobOrderGallerySlotStates
-          (TransactionId, ProductId, ComponentId, ImageKind,
-           State, Reason, CreatedBy)
-        OUTPUT INSERTED.SlotStateId AS slotStateId
-        VALUES (@invoiceId, @productId, @componentId, @kind,
-                @state, @reason, @actor)`);
+        UPDATE dbo.JobOrderImages
+        SET Status = N'Approved', ApprovedBy = @actor,
+            ApprovedAt = GETDATE()
+        WHERE JobOrderImageId = @jobOrderImageId
+          AND Status = N'Ready'`);
+    const shaped = webImageRow(row);
+    await insertImageEvent(transaction, {
+      jobOrderImageId,
+      partyId: shaped.partyId, invoiceId, detailId: shaped.detailId,
+      componentId: shaped.componentId, kind: shaped.kind,
+      action: gallery.EVENT.Approve,
+      fromStatus: gallery.STATUS.Ready,
+      toStatus: gallery.STATUS.Approved, actor,
+    });
     await transaction.commit();
-    return result.recordset[0].slotStateId;
+    return shaped;
   } catch (err) {
     try { await transaction.rollback(); } catch (_) { /* ignore */ }
     throw err;
   }
 }
 
-async function deleteGallerySlotState(pool, invoiceId, slotStateId) {
-  if (!(await tableReady(pool, 'JobOrderGallerySlotStates'))) return false;
-  const result = await pool.request()
-    .input('invoiceId', sql.Int, invoiceId)
-    .input('slotStateId', sql.Int, slotStateId)
-    .query(`
-      DELETE FROM dbo.JobOrderGallerySlotStates
-      WHERE TransactionId = @invoiceId AND SlotStateId = @slotStateId`);
-  return result.rowsAffected[0] > 0;
-}
-
-// اعتماد صورة معرض مرفوعة تنتظر الاعتماد (ApprovedBy فارغ).
-async function approveGalleryImage(pool, invoiceId, galleryImageId, actor) {
-  if (!(await tableReady(pool, 'JobOrderGalleryImages'))) return false;
-  const result = await pool.request()
-    .input('invoiceId', sql.Int, invoiceId)
-    .input('galleryImageId', sql.Int, galleryImageId)
-    .input('actor', sql.NVarChar(100), actor ?? null)
-    .query(`
-      UPDATE dbo.JobOrderGalleryImages
-      SET ApprovedBy = @actor, ApprovedAt = GETDATE()
-      WHERE TransactionId = @invoiceId
-        AND GalleryImageId = @galleryImageId
-        AND ApprovedBy IS NULL`);
-  return result.rowsAffected[0] > 0;
-}
-
-// سجل حركات الصور في Audit_Log القائم نفسه (جدول سجل تعيين
-// مهندس التنفيذ)، بلا جدول جديد. غياب الجدول لا يُسقط الإجراء.
-async function galleryMovement(pool, {
-  invoiceId, action, actor, data,
-}) {
-  try {
-    if (!(await tableReady(pool, 'Audit_Log'))) return;
-    await pool.request()
-      .input('partyKey', sql.NVarChar(200), String(invoiceId))
-      .input('action', sql.NVarChar(100), action)
-      .input('newData', sql.NVarChar(sql.MAX), JSON.stringify(data || {}))
-      .input('actor', sql.NVarChar(100), actor ?? null)
-      .query(`INSERT INTO [dbo].[Audit_Log]
-                (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
-                 ActionDate, LoginName, AppName, AccessUserName)
-              VALUES (N'JobOrderGalleryImages', @action, @partyKey,
-                      NULL, @newData, GETDATE(), @actor,
-                      N'COCOBOLO Flutter', @actor)`);
-  } catch (_) { /* السجل لا يُسقط حركة الصورة نفسها */ }
-}
-
+// حركات الصور من JobOrderImageEvents نفسها، آخر 50 معلن كما
+// هو في رد المراجعة. النص عربي من الحدث والنوع والملاحظة.
 async function galleryMovements(pool, invoiceId) {
-  if (!(await tableReady(pool, 'Audit_Log'))) return [];
+  if (!(await webGalleryReady(pool))) return [];
+  await ensureGalleryMigrated(pool);
   const result = await pool.request()
-    .input('partyKey', sql.NVarChar(200), String(invoiceId))
-    .query(`SELECT TOP 50 AuditID AS auditId, ActionType AS actionType,
-                   NewData AS newData, ActionDate AS actionDate,
-                   LoginName AS loginName
-            FROM Audit_Log
-            WHERE TableName = N'JobOrderGalleryImages'
-              AND PrimaryKeyValue = @partyKey
-            ORDER BY ActionDate DESC, AuditID DESC`);
+    .input('invoiceId', sql.Int, invoiceId)
+    .query(`
+      SELECT TOP 50 EventId AS eventId,
+             JobOrderImageId AS jobOrderImageId,
+             DetailId AS detailId, ComponentId AS componentId,
+             ImageKind AS kind, Action AS action,
+             FromStatus AS fromStatus, ToStatus AS toStatus,
+             Note AS note, CreatedBy AS createdBy,
+             CreatedAt AS createdAt
+      FROM dbo.JobOrderImageEvents
+      WHERE TransactionId = @invoiceId
+      ORDER BY EventId DESC`);
   return result.recordset.map((row) => {
-    let data = {};
-    try { data = row.newData ? JSON.parse(row.newData) : {}; } catch (_) { data = {}; }
+    const kind = gallery.normalizeKind(row.kind, { read: true })
+      || row.kind;
+    const note = gallery.parseNote(row.note).note;
     return {
-      auditId: row.auditId,
-      action: row.actionType,
-      text: data.text || row.actionType,
-      by: row.loginName || null,
-      at: logic.isoDateTime(row.actionDate),
+      eventId: row.eventId,
+      auditId: row.eventId,
+      jobOrderImageId: row.jobOrderImageId ?? null,
+      detailId: row.detailId,
+      componentId: row.componentId ?? null,
+      kind,
+      kindLabel: gallery.kindLabel(kind),
+      action: row.action,
+      actionLabel: gallery.eventLabel(row.action),
+      fromStatus: row.fromStatus || null,
+      toStatus: row.toStatus || null,
+      note,
+      text: `${gallery.eventLabel(row.action)}: `
+        + `${gallery.kindLabel(kind)}`
+        + `${note ? ` — ${note}` : ''}`,
+      by: row.createdBy || null,
+      at: logic.isoDateTime(row.createdAt),
     };
   });
 }
+
+// ─── ترحيل جدولي الموبايل إلى مصدر الويب ─────────────────────
+let migrationPromise = null;
+let migrationDoneAt = 0;
+const MIGRATION_RECHECK_MS = 5 * 60 * 1000;
+
+async function ensureGalleryMigrated(pool, { strict = false } = {}) {
+  if (!(await webGalleryReady(pool))) return false;
+  if (migrationPromise) {
+    try {
+      return await migrationPromise;
+    } catch (err) {
+      if (strict) throw err;
+      return false;
+    }
+  }
+  if (Date.now() - migrationDoneAt < MIGRATION_RECHECK_MS) return true;
+  migrationPromise = migrateLegacyGallery(pool)
+    .then((result) => {
+      migrationDoneAt = Date.now();
+      return result;
+    })
+    .finally(() => { migrationPromise = null; });
+  try {
+    return await migrationPromise;
+  } catch (err) {
+    console.error('gallery migration:', err.message);
+    if (strict) {
+      const generic = new Error(
+        'تعذر تجهيز معرض صور الجوب أوردر. تواصل مع الإدارة.');
+      generic.statusCode = 500;
+      throw generic;
+    }
+    return false;
+  }
+}
+
+async function migrateLegacyGallery(pool) {
+  const hasLegacyImages = await tableReady(pool, 'JobOrderGalleryImages');
+  const hasLegacySlots = await tableReady(
+    pool, 'JobOrderGallerySlotStates');
+  if (!hasLegacyImages && !hasLegacySlots) return true;
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin();
+  try {
+    await transaction.request().query(`
+      EXEC sp_getapplock @Resource = N'JobOrderImagesMigration',
+        @LockMode = 'Exclusive', @LockOwner = 'Transaction',
+        @LockTimeout = 30000`);
+    const legacyImages = hasLegacyImages
+      ? (await transaction.request().query(`
+          SELECT g.GalleryImageId AS legacyId,
+                 g.TransactionId AS invoiceId,
+                 g.ProductId AS productId,
+                 g.ComponentId AS componentId,
+                 g.ImageKind AS kind,
+                 CASE WHEN g.ImageContent IS NOT NULL THEN 1 ELSE 0 END
+                   AS hasContent,
+                 g.ContentType AS contentType,
+                 g.CatalogImageId AS catalogImageId,
+                 g.ComponentImageId AS componentImageId,
+                 pi.ImagePath AS catalogPath,
+                 ci.ImagePath AS componentPath,
+                 g.Note AS note, g.Dimensions AS dimensions,
+                 g.CreatedBy AS createdBy, g.CreatedAt AS createdAt,
+                 g.ApprovedBy AS approvedBy, g.ApprovedAt AS approvedAt
+          FROM dbo.JobOrderGalleryImages g
+          LEFT JOIN ProductImages pi
+            ON pi.ProductImagesID = g.CatalogImageId
+          LEFT JOIN ComponentImages ci
+            ON ci.ComponentImageId = g.ComponentImageId
+          ORDER BY g.GalleryImageId`)).recordset
+      : [];
+    const legacySlotStates = hasLegacySlots
+      ? (await transaction.request().query(`
+          SELECT SlotStateId AS legacyId,
+                 TransactionId AS invoiceId, ProductId AS productId,
+                 ComponentId AS componentId, ImageKind AS kind,
+                 State AS state, Reason AS reason,
+                 CreatedBy AS createdBy, CreatedAt AS createdAt
+          FROM dbo.JobOrderGallerySlotStates
+          ORDER BY SlotStateId`)).recordset
+      : [];
+    const invoiceIds = [...new Set([
+      ...legacyImages.map((r) => Number(r.invoiceId)),
+      ...legacySlotStates.map((r) => Number(r.invoiceId)),
+    ].filter((id) => id > 0))];
+    if (invoiceIds.length === 0) {
+      await transaction.commit();
+      return true;
+    }
+    const details = [];
+    const webRows = [];
+    for (let i = 0; i < invoiceIds.length; i += 500) {
+      const chunk = invoiceIds.slice(i, i + 500);
+      const detailRequest = transaction.request();
+      const detailList = inParams(detailRequest, 'md', chunk);
+      const detailResult = await detailRequest.query(`
+        SELECT d.TransactionID AS invoiceId, d.DetailID AS detailId,
+               d.ProductID AS productId, t.PartyID AS partyId
+        FROM TransactionDetails d
+        INNER JOIN Transactions t ON t.TransactionID = d.TransactionID
+        WHERE d.TransactionID IN (${detailList})
+        ORDER BY d.DetailID`);
+      details.push(...detailResult.recordset);
+      const webRequest = transaction.request();
+      const webList = inParams(webRequest, 'mw', chunk);
+      const webResult = await webRequest.query(`
+        SELECT TransactionId AS invoiceId, DetailId AS detailId,
+               ComponentId AS componentId, ImageKind AS kind,
+               Status AS status, VersionNo AS versionNo,
+               SourcePath AS sourcePath, Note AS note
+        FROM dbo.JobOrderImages
+        WHERE TransactionId IN (${webList})`);
+      webRows.push(...webResult.recordset);
+    }
+    const plan = gallery.planMigration({
+      legacyImages, legacySlotStates, webRows, details,
+    });
+    const contentCache = new Map();
+    for (const insert of plan.inserts) {
+      let content = null;
+      if (insert.hasContent) {
+        if (!contentCache.has(insert.legacyId)) {
+          const found = await transaction.request()
+            .input('legacyId', sql.Int, insert.legacyId)
+            .query(`
+              SELECT ImageContent AS content
+              FROM dbo.JobOrderGalleryImages
+              WHERE GalleryImageId = @legacyId`);
+          contentCache.set(
+            insert.legacyId, found.recordset[0]?.content ?? null);
+        }
+        content = contentCache.get(insert.legacyId);
+      }
+      // علامة الترحيل في Note إن وُجد مسار كتالوج يُنسخ،
+      // وإلا في SourcePath الفارغ؛ لا تظهر للمستخدم.
+      const noteWithMarker = insert.sourcePath
+        ? [insert.note, insert.marker].filter(Boolean).join('\n')
+        : insert.note;
+      const result = await transaction.request()
+        .input('partyId', sql.Int, insert.partyId)
+        .input('invoiceId', sql.Int, insert.invoiceId)
+        .input('detailId', sql.Int, insert.detailId)
+        .input('productId', sql.Int, insert.productId)
+        .input('componentId', sql.Int, insert.componentId)
+        .input('kind', sql.NVarChar(30), insert.kind)
+        .input('status', sql.NVarChar(30), insert.status)
+        .input('versionNo', sql.Int, insert.versionNo)
+        .input('source', sql.NVarChar(30), insert.source)
+        .input('sourceRefId', sql.Int, insert.sourceRefId)
+        .input('sourcePath', sql.NVarChar(1000),
+          insert.sourcePath || insert.marker)
+        .input('fileName', sql.NVarChar(300), insert.fileName)
+        .input('mimeType', sql.NVarChar(100), insert.mimeType)
+        .input('content', sql.VarBinary(sql.MAX), content)
+        .input('note', sql.NVarChar(2000), noteWithMarker)
+        .input('uploadedBy', sql.NVarChar(100), insert.uploadedBy)
+        .input('uploadedAt', sql.DateTime2, insert.uploadedAt)
+        .input('approvedBy', sql.NVarChar(100), insert.approvedBy)
+        .input('approvedAt', sql.DateTime2, insert.approvedAt)
+        .input('superseded', sql.Bit, insert.superseded ? 1 : 0)
+        .query(`
+          INSERT INTO dbo.JobOrderImages
+            (PartyId, TransactionId, DetailId, ProductId, ComponentId,
+             ImageKind, Status, VersionNo, Source, SourceRefId,
+             SourcePath, FileName, MimeType, ImageContent, Note,
+             UploadedBy, UploadedAt, ApprovedBy, ApprovedAt,
+             SupersededAt)
+          OUTPUT INSERTED.JobOrderImageId AS jobOrderImageId
+          VALUES (@partyId, @invoiceId, @detailId, @productId,
+                  @componentId, @kind, @status, @versionNo, @source,
+                  @sourceRefId, @sourcePath, @fileName, @mimeType,
+                  @content, @note, @uploadedBy,
+                  ISNULL(@uploadedAt, GETDATE()), @approvedBy,
+                  @approvedAt,
+                  CASE WHEN @superseded = 1 THEN GETDATE()
+                       ELSE NULL END)`);
+      await insertImageEvent(transaction, {
+        jobOrderImageId: result.recordset[0].jobOrderImageId,
+        partyId: insert.partyId, invoiceId: insert.invoiceId,
+        detailId: insert.detailId, componentId: insert.componentId,
+        kind: insert.kind, action: insert.eventAction,
+        fromStatus: null, toStatus: insert.status,
+        note: insert.eventNote, actor: insert.uploadedBy,
+      });
+    }
+    await transaction.commit();
+    return true;
+  } catch (err) {
+    try { await transaction.rollback(); } catch (_) { /* ignore */ }
+    throw err;
+  }
+}
+
 
 module.exports = {
   connectDB,
@@ -1310,19 +1653,17 @@ module.exports = {
   sampleSnapshot,
   sampleBatch,
   sampleDueRows,
-  requireGalleryTable,
+  webGalleryReady,
+  requireWebGallery,
+  ensureGalleryMigrated,
   galleryRows,
+  galleryRowsForInvoices,
   catalogImages,
   componentCatalogImages,
   insertGalleryImage,
-  deleteGalleryImage,
+  supersedeGalleryImage,
   galleryImageContent,
   approvedThreeD,
-  requireGallerySlotTable,
-  gallerySlotStates,
-  upsertGallerySlotState,
-  deleteGallerySlotState,
   approveGalleryImage,
-  galleryMovement,
   galleryMovements,
 };

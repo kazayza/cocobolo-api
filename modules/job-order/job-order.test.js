@@ -476,114 +476,336 @@ test('إشعار التعيين باسم العميل والفاتورة وال�
 // ─── معرض صور Job Order (بند بيومى 5) ────────────────────────
 const gallery = require('./job-order.gallery');
 
-test('معرض الصور: الأنواع المعنونة فقط، بلا مرجع إضافي ولا رئيسية', () => {
-  assert.equal(gallery.validateGalleryKind({ kind: 'ThreeD' }).kind, 'ThreeD');
-  assert.equal(gallery.validateGalleryKind({ kind: 'sample' }).kind, 'Sample');
-  assert.equal(gallery.validateGalleryKind({ kind: 'Final' }).kind, 'Final');
+test('مصدر صور الويب: الأنواع الخمسة، Main/Reference قراءة فقط ولا عينة', () => {
+  assert.equal(gallery.validateGalleryKind({ kind: 'Model3D' }).kind, 'Model3D');
+  assert.equal(gallery.validateGalleryKind({ kind: 'Gallery' }).kind, 'Gallery');
+  // توافق الفرونت القديم: ThreeD تُكتب Model3D وFinal المنتج Gallery
+  assert.equal(gallery.validateGalleryKind({ kind: 'ThreeD' }).kind, 'Model3D');
+  assert.equal(gallery.validateGalleryKind({ kind: 'Final' }).kind, 'Gallery');
+  assert.ok(gallery.validateGalleryKind({ kind: 'Sample' }).error);
+  assert.ok(gallery.validateGalleryKind({ kind: 'Main' }).error);
+  assert.ok(gallery.validateGalleryKind({ kind: 'Reference' }).error);
+  assert.equal(gallery.normalizeKind('Main', { read: true }), 'Model3D');
+  assert.equal(gallery.normalizeKind('Reference', { read: true }), 'Gallery');
   assert.ok(gallery.validateGalleryKind({ kind: 'Drawing' }).error);
-  assert.ok(gallery.validateGalleryKind({ kind: 'Manufacturing' }).error);
-  assert.equal(
-    gallery.validateGalleryKind({ kind: 'Drawing', componentId: 9 }).kind,
-    'Drawing');
-  assert.equal(
-    gallery.validateGalleryKind({ kind: 'Manufacturing', componentId: 9 }).kind,
-    'Manufacturing');
-  assert.ok(gallery.validateGalleryKind({ kind: 'ThreeD', componentId: 9 }).error);
-  assert.ok(gallery.validateGalleryKind({ kind: 'Sample', componentId: 9 }).error);
-  for (const kind of ['Reference', 'Main', 'Gallery', 'Primary', '']) {
-    assert.ok(gallery.validateGalleryKind({ kind }).error, kind);
-    assert.ok(
-      gallery.validateGalleryKind({ kind, componentId: 9 }).error, kind);
-  }
+  assert.equal(gallery.validateGalleryKind({
+    kind: 'Drawing', hasComponents: false,
+  }).kind, 'Drawing');
+  assert.equal(gallery.validateGalleryKind({
+    kind: 'Final', hasComponents: false,
+  }).kind, 'Final');
+  assert.equal(gallery.validateGalleryKind({
+    kind: 'Drawing', componentId: 9,
+  }).kind, 'Drawing');
+  assert.equal(gallery.validateGalleryKind({
+    kind: 'Final', componentId: 9,
+  }).kind, 'Final');
+  assert.ok(gallery.validateGalleryKind({
+    kind: 'Model3D', componentId: 9,
+  }).error);
+  assert.ok(gallery.validateGalleryKind({
+    kind: 'Gallery', componentId: 9,
+  }).error);
 });
 
-test('معرض الصور: عدّ الناقص لكل منتج ومكوّن من النموذج الثابت', () => {
+test('مصدر صور الويب: Ready تكفي والناقص غياب أو حالة غير مكتملة', () => {
   const summary = gallery.missingSummary([
     {
-      productId: 1, productName: 'كنبة', hasThreeD: false,
+      detailId: 101, productId: 1, productName: 'كنبة',
+      slots: [{ kind: 'Main', status: 'Ready' }],
       components: [
-        { componentId: 11, componentName: 'ذراع', hasDrawing: true, hasManufacturing: false },
-        { componentId: 12, componentName: 'قاعدة', hasDrawing: false, hasManufacturing: false },
+        {
+          componentId: 11, componentName: 'ذراع',
+          slots: [
+            { kind: 'Drawing', status: 'Approved' },
+            { kind: 'Manufacturing', status: 'Superseded' },
+          ],
+        },
+        {
+          componentId: 12, componentName: 'قاعدة',
+          slots: [{ kind: 'Drawing', status: 'NotApplicable' }],
+        },
       ],
     },
     {
-      productId: 2, productName: 'كرسي', hasThreeD: true,
-      components: [
-        { componentId: 21, componentName: 'ظهر', hasDrawing: true, hasManufacturing: true },
-      ],
+      detailId: 102, productId: 2, productName: 'كرسي',
+      slots: [{ kind: 'Model3D', status: 'ExceptionApproved' }],
+      components: [{
+        componentId: 21, componentName: 'ظهر',
+        slots: [
+          { kind: 'Drawing', status: 'Ready' },
+          { kind: 'Manufacturing', status: 'Ready' },
+        ],
+      }],
     },
-    { productId: 3, productName: 'طاولة', hasThreeD: true, components: [] },
+    {
+      detailId: 103, productId: 3, productName: 'طاولة',
+      slots: [{ kind: 'Model3D', status: 'Ready' }],
+      components: [],
+    },
   ]);
-  assert.equal(summary.requiredCount, 1 + 4 + 1 + 2 + 1);
+  // كنبة 1+4 وكرسي 1+2 وطاولة بلا مكونات 3 مطلوبة على المنتج
+  assert.equal(summary.requiredCount, 5 + 3 + 3);
   assert.equal(summary.missingCount, 1 + 1 + 2);
-  assert.deepEqual(summary.products[0].missingLabels, ['صورة 3D']);
+  assert.deepEqual(summary.products[0].missing, []);
   assert.deepEqual(
     summary.products[0].components[0].missingLabels, ['تصميم تصنيع']);
   assert.deepEqual(
-    summary.products[0].components[1].missingLabels,
+    summary.products[0].components[1].missingLabels, ['تصميم تصنيع']);
+  assert.deepEqual(summary.products[2].missingLabels,
     ['رسم 2D', 'تصميم تصنيع']);
-  assert.equal(summary.products[0].missingCount, 4);
-  assert.equal(summary.products[1].missingCount, 0);
-  assert.equal(summary.products[2].missingCount, 0);
   assert.equal(
     gallery.missingDescription(summary),
-    'كنبة: صورة 3D؛ كنبة — ذراع: تصميم تصنيع؛ '
-    + 'كنبة — قاعدة: رسم 2D، تصميم تصنيع');
-});
-
-test('معرض الصور: مكتمل فقط باعتماد المطلوب، والاختياري لا ينقص', () => {
-  const complete = gallery.missingSummary([{
-    productId: 1, productName: 'كنبة', hasThreeD: true,
-    components: [{
-      componentId: 11, componentName: 'ذراع',
-      hasDrawing: true, hasManufacturing: true,
-    }],
-  }]);
-  assert.equal(complete.missingCount, 0);
-  assert.equal(gallery.missingDescription(complete), '');
-  assert.equal(gallery.isRequiredKind({ kind: 'ThreeD' }), true);
-  assert.equal(gallery.isRequiredKind({ kind: 'Sample' }), false);
-  assert.equal(gallery.isRequiredKind({ kind: 'Final' }), false);
-  assert.equal(
-    gallery.isRequiredKind({ kind: 'Drawing', componentId: 11 }), true);
-  assert.equal(
-    gallery.isRequiredKind({ kind: 'Final', componentId: 11 }), false);
-});
-
-test('معرض الصور: التحرير للمهندس صاحب المقعد أو بالدور عند فراغه', () => {
-  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
-  assert.equal(gallery.canEditGallery({ isAdmin: true, seats }), true);
-  assert.equal(gallery.canEditGallery({ employeeId: 10, seats }), true);
-  assert.equal(gallery.canEditGallery({ employeeId: 20, seats }), true);
-  // مقعد مسند لغيره: الدور وحده لا يفتح التحرير.
-  assert.equal(gallery.canEditGallery({
-    employeeId: 30, seats, isDesignRole: true, isExecutionRole: true,
+    'كنبة — ذراع: تصميم تصنيع؛ كنبة — قاعدة: تصميم تصنيع؛ '
+    + 'طاولة: رسم 2D، تصميم تصنيع');
+  assert.equal(gallery.isRequiredKind({ kind: 'Model3D' }), true);
+  assert.equal(gallery.isRequiredKind({ kind: 'Gallery' }), false);
+  assert.equal(gallery.isRequiredKind({
+    kind: 'Drawing', hasComponents: false,
+  }), true);
+  assert.equal(gallery.isRequiredKind({
+    kind: 'Final', componentId: 11,
   }), false);
-  assert.equal(gallery.canEditGallery({ employeeId: 30, seats }), false);
-  // مقعد فارغ: مهندس بالدور يحرر، وغير المهندس لا.
-  assert.equal(gallery.canEditGallery({
-    employeeId: 30, seats: {}, isDesignRole: true,
-  }), true);
-  assert.equal(gallery.canEditGallery({
-    employeeId: 30, seats: { designEmployeeId: 10 }, isExecutionRole: true,
-  }), true);
-  assert.equal(gallery.canEditGallery({ employeeId: 30, seats: {} }), false);
+  for (const status of ['Ready', 'Approved', 'NotApplicable',
+    'ExceptionApproved']) {
+    assert.equal(gallery.isCompleteStatus(status), true, status);
+  }
+  assert.equal(gallery.isCompleteStatus('Superseded'), false);
+  assert.equal(gallery.isCompleteStatus(null), false);
 });
 
-test('معرض الصور: بوابات السياسة عرضًا وتحريرًا بالأدوار', () => {
-  assert.equal(policy.jobOrder.canViewGallery(auth('DesignEngineer')), true);
-  assert.equal(policy.jobOrder.canViewGallery(auth('ExecutionEngineer')), true);
-  assert.equal(policy.jobOrder.canViewGallery(auth('Sales')), true);
-  assert.equal(policy.jobOrder.canEditGalleryByRole(auth('Admin')), true);
-  assert.equal(
-    policy.jobOrder.canEditGalleryByRole(auth('DesignEngineer')), true);
-  assert.equal(
-    policy.jobOrder.canEditGalleryByRole(auth('ExecutionEngineer')), true);
-  for (const role of ['Sales', 'SalesManager', 'AccountManager', 'factory',
-    'ProductionManager', 'FactoryManager', 'Account']) {
-    assert.equal(policy.jobOrder.canEditGalleryByRole(auth(role)), false, role);
-  }
+test('مصدر صور الويب: المقاسات أول سطر في Note وتُقرأ منفصلة', () => {
+  const composed = gallery.composeNote({
+    dimensions: '120×80', note: 'قماش كتان',
+  });
+  assert.equal(composed, 'المقاسات: 120×80\nقماش كتان');
+  assert.deepEqual(gallery.parseNote(composed),
+    { dimensions: '120×80', note: 'قماش كتان' });
+  assert.deepEqual(gallery.parseNote('ملاحظة فقط'),
+    { dimensions: null, note: 'ملاحظة فقط' });
+  assert.deepEqual(
+    gallery.parseNote('المقاسات: 10\n[mobile-gallery:5:detail:9]'),
+    { dimensions: '10', note: null });
 });
+
+test('مصدر صور الويب: بوابات العرض والتعديل بحسب الخانة والإسناد', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  // العرض: مديران/أدمن/صلاحية مهام المهندسين/المسند فقط
+  assert.equal(gallery.canViewGallery({ isFactoryManager: true, seats }), true);
+  assert.equal(gallery.canViewGallery({ isProductionManager: true, seats }), true);
+  assert.equal(gallery.canViewGallery({ isAdmin: true, seats }), true);
+  assert.equal(gallery.canViewGallery({
+    hasEngineerTasksView: true, employeeId: 30, seats,
+  }), true);
+  assert.equal(gallery.canViewGallery({ employeeId: 10, seats }), true);
+  assert.equal(gallery.canViewGallery({ employeeId: 20, seats }), true);
+  assert.equal(gallery.canViewGallery({ employeeId: 30, seats }), false);
+  assert.equal(gallery.canViewGallery({ employeeId: 30, seats: {} }), false);
+  // Model3D/Gallery: المسند تصميمًا أو تنفيذًا أو المديران/الأدمن
+  for (const kind of ['Model3D', 'Gallery']) {
+    assert.equal(gallery.canEditSlot({ kind, employeeId: 10, seats }), true);
+    assert.equal(gallery.canEditSlot({ kind, employeeId: 20, seats }), true);
+    assert.equal(gallery.canEditSlot({ kind, isFactoryManager: true, seats }), true);
+    assert.equal(gallery.canEditSlot({ kind, employeeId: 30, seats }), false);
+  }
+  // صور المكوّن: مهندس التنفيذ المسند فقط مع المديرين/الأدمن
+  for (const kind of ['Drawing', 'Manufacturing', 'Final']) {
+    assert.equal(gallery.canEditSlot({ kind, employeeId: 20, seats }), true);
+    assert.equal(gallery.canEditSlot({ kind, employeeId: 10, seats }), false);
+    assert.equal(gallery.canEditSlot({ kind, isProductionManager: true, seats }), true);
+    assert.equal(gallery.canEditSlot({ kind, employeeId: 30, seats: {} }), false);
+  }
+  // الاعتماد والإعفاء للمديرين/الأدمن لا المهندس
+  assert.equal(gallery.canApproveGallery({ employeeId: 20, seats }), false);
+  assert.equal(gallery.canApproveGallery({ isFactoryManager: true }), true);
+  assert.equal(gallery.canExceptionGallery({ isAdmin: true }), true);
+  assert.equal(gallery.canExceptionGallery({ employeeId: 10, seats }), false);
+});
+
+test('مصدر صور الويب: أعلام الخانة والتجميد يقفل كل كتابة', () => {
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  const ready = gallery.slotFlags({
+    kind: 'Drawing', componentId: 11, status: 'Ready',
+    isFactoryManager: true, seats,
+  });
+  assert.deepEqual(ready, {
+    canEdit: true, canApprove: true,
+    canNotApplicable: true, canException: true,
+  });
+  const engineer = gallery.slotFlags({
+    kind: 'Drawing', componentId: 11, status: 'Ready',
+    employeeId: 20, seats,
+  });
+  assert.equal(engineer.canEdit, true);
+  assert.equal(engineer.canApprove, false);
+  assert.equal(engineer.canNotApplicable, true);
+  assert.equal(engineer.canException, false);
+  const frozen = gallery.slotFlags({
+    kind: 'Model3D', status: 'Ready', frozen: true,
+    isAdmin: true, seats,
+  });
+  assert.deepEqual(frozen, {
+    canEdit: false, canApprove: false,
+    canNotApplicable: false, canException: false,
+  });
+  // Gallery الاختيارية لا «لا ينطبق» ولا إعفاء
+  const optional = gallery.slotFlags({
+    kind: 'Gallery', status: null, employeeId: 10, seats,
+  });
+  assert.equal(optional.canEdit, true);
+  assert.equal(optional.canNotApplicable, false);
+  assert.equal(optional.canException, false);
+});
+
+test('مصدر صور الويب: بوابات السياسة بالأدوار والصلاحية', () => {
+  assert.equal(policy.jobOrder.canViewGallery(auth('FactoryManager')), true);
+  assert.equal(policy.jobOrder.canViewGallery(auth('ProductionManager')), true);
+  assert.equal(policy.jobOrder.canViewGallery(auth('Admin')), true);
+  assert.equal(policy.jobOrder.canViewGallery(
+    auth('Sales', 1, ['frm_EngineerTasks:View'])), true);
+  for (const role of ['Sales', 'DesignEngineer', 'ExecutionEngineer',
+    'factory', 'AccountManager']) {
+    assert.equal(policy.jobOrder.canViewGallery(auth(role)), false, role);
+  }
+  assert.equal(policy.jobOrder.canApproveGallery(auth('FactoryManager')), true);
+  assert.equal(policy.jobOrder.canApproveGallery(auth('DesignEngineer')), false);
+  assert.equal(policy.jobOrder.canExemptGallerySlot(auth('ProductionManager')), true);
+  assert.equal(policy.jobOrder.canExemptGallerySlot(auth('ExecutionEngineer')), false);
+});
+
+test('ترحيل الموبايل: تحويل الأنواع والعينة مستبعدة والتعارض Superseded', () => {
+  const details = [
+    { invoiceId: 1, detailId: 101, productId: 7, partyId: 3 },
+    { invoiceId: 1, detailId: 102, productId: 7, partyId: 3 },
+  ];
+  const plan = gallery.planMigration({
+    details,
+    webRows: [{
+      invoiceId: 1, detailId: 101, componentId: null,
+      kind: 'Model3D', status: 'Ready', versionNo: 2,
+      note: null, sourcePath: null,
+    }],
+    legacyImages: [
+      {
+        legacyId: 1, invoiceId: 1, productId: 7, componentId: null,
+        kind: 'ThreeD', hasContent: true, contentType: 'image/jpeg',
+        note: 'ملاحظة', dimensions: '10×20',
+        createdBy: 'eng', createdAt: '2026-12-20T10:00:00Z',
+        approvedBy: 'eng', approvedAt: '2026-12-20T11:00:00Z',
+      },
+      {
+        legacyId: 2, invoiceId: 1, productId: 7, componentId: null,
+        kind: 'Sample', hasContent: true,
+        createdBy: 'eng', createdAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        legacyId: 3, invoiceId: 1, productId: 7, componentId: null,
+        kind: 'Final', catalogImageId: 55,
+        catalogPath: '/uploads/cat.jpg',
+        createdBy: 'eng', createdAt: '2026-12-21T10:00:00Z',
+      },
+      {
+        legacyId: 4, invoiceId: 1, productId: 99, componentId: null,
+        kind: 'ThreeD', hasContent: true,
+        createdBy: 'eng', createdAt: '2026-12-21T10:00:00Z',
+      },
+    ],
+    legacySlotStates: [{
+      legacyId: 8, invoiceId: 1, productId: 7, componentId: 11,
+      kind: 'Drawing', state: 'ManagerExempt', reason: 'بلا رسم',
+      createdBy: 'mgr', createdAt: '2026-12-22T10:00:00Z',
+    }],
+  });
+  assert.deepEqual(plan.skippedSample, [2]);
+  assert.deepEqual(plan.orphaned,
+    [{ legacyId: 4, reason: 'no-detail' }]);
+  // ThreeD تُنسخ لبندين: بند 101 تعارض مع ويب حي فـ Superseded،
+  // وبند 102 حية Approved؛ Final المنتج Gallery حية للبندين؛
+  // وإعفاء Drawing للبندين ExceptionApproved.
+  const byMarker = new Map(plan.inserts.map((row) => [row.marker, row]));
+  assert.equal(byMarker.get('[mobile-gallery:1:detail:101]').status,
+    'Superseded');
+  assert.equal(byMarker.get('[mobile-gallery:1:detail:101]').versionNo, 3);
+  assert.equal(byMarker.get('[mobile-gallery:1:detail:102]').status,
+    'Approved');
+  assert.equal(byMarker.get('[mobile-gallery:1:detail:102]').kind,
+    'Model3D');
+  assert.equal(byMarker.get('[mobile-gallery:1:detail:102]').note,
+    'المقاسات: 10×20\nملاحظة');
+  assert.equal(byMarker.get('[mobile-gallery:3:detail:101]').kind,
+    'Gallery');
+  assert.equal(byMarker.get('[mobile-gallery:3:detail:101]').source,
+    'CatalogProduct');
+  assert.equal(byMarker.get('[mobile-gallery:3:detail:101]').sourceRefId,
+    55);
+  assert.equal(byMarker.get('[mobile-gallery:3:detail:101]').eventAction,
+    'Adopt');
+  assert.equal(byMarker.get('[mobile-slot:8:detail:101]').status,
+    'ExceptionApproved');
+  assert.equal(byMarker.get('[mobile-slot:8:detail:101]').source,
+    'Exception');
+  assert.equal(byMarker.get('[mobile-slot:8:detail:101]').eventAction,
+    'Exception');
+  // إعادة التشغيل بعلامات الترحيل موجودة: لا إدراج مكرر
+  const again = gallery.planMigration({
+    details,
+    webRows: plan.inserts.map((row) => ({
+      invoiceId: row.invoiceId, detailId: row.detailId,
+      componentId: row.componentId, kind: row.kind,
+      status: row.status, versionNo: row.versionNo,
+      note: row.sourcePath ? row.note : null,
+      sourcePath: row.sourcePath || row.marker,
+    })),
+    legacyImages: [{
+      legacyId: 1, invoiceId: 1, productId: 7, componentId: null,
+      kind: 'ThreeD', hasContent: true,
+      createdBy: 'eng', createdAt: '2026-12-20T10:00:00Z',
+    }],
+    legacySlotStates: [{
+      legacyId: 8, invoiceId: 1, productId: 7, componentId: 11,
+      kind: 'Drawing', state: 'ManagerExempt', reason: 'بلا رسم',
+      createdBy: 'mgr', createdAt: '2026-12-22T10:00:00Z',
+    }],
+  });
+  assert.equal(again.inserts.length, 0);
+});
+
+test('ترحيل الموبايل: الأحدث حي بين صفوف الخانة وGallery متعددة', () => {
+  const plan = gallery.planMigration({
+    details: [{ invoiceId: 2, detailId: 201, productId: 7, partyId: 3 }],
+    webRows: [],
+    legacyImages: [
+      {
+        legacyId: 1, invoiceId: 2, productId: 7, componentId: 11,
+        kind: 'Drawing', hasContent: true, createdBy: 'a',
+        createdAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        legacyId: 2, invoiceId: 2, productId: 7, componentId: 11,
+        kind: 'Drawing', hasContent: true, createdBy: 'b',
+        createdAt: '2026-12-21T10:00:00Z',
+      },
+      {
+        legacyId: 3, invoiceId: 2, productId: 7, componentId: null,
+        kind: 'Final', hasContent: true, createdBy: 'a',
+        createdAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        legacyId: 4, invoiceId: 2, productId: 7, componentId: null,
+        kind: 'Final', hasContent: true, createdBy: 'a',
+        createdAt: '2026-12-21T10:00:00Z',
+      },
+    ],
+    legacySlotStates: [],
+  });
+  const drawing = plan.inserts.filter((row) => row.kind === 'Drawing');
+  assert.deepEqual(drawing.map((row) => [row.legacyId, row.status,
+    row.versionNo]), [[1, 'Superseded', 1], [2, 'Ready', 2]]);
+  const galleryRows = plan.inserts.filter((row) => row.kind === 'Gallery');
+  assert.deepEqual(galleryRows.map((row) => row.status),
+    ['Ready', 'Ready']);
+});
+
 
 test('مركز المراجعة: أربع تبويبات هي المراحل الحقيقية وإغلاقها', () => {
   assert.deepEqual(logic.REVIEW_TABS.map((tab) => tab.key),
@@ -716,49 +938,61 @@ test('خانة الصورة: لا ينطبق وإعفاء المدير بسبب�
     state: 'NotApplicable', reason: '', canExempt: true,
   }).error);
   assert.equal(gallery.validateSlotState({
-    state: 'ManagerExempt', reason: 'x', canExempt: false,
+    state: 'ExceptionApproved', reason: 'x', canExempt: false,
   }).status, 403);
   assert.equal(gallery.validateSlotState({
+    state: 'ExceptionApproved', reason: 'x', canExempt: true,
+  }).state, 'ExceptionApproved');
+  // اسم الموبايل القديم مدخل فقط ويُكتب ExceptionApproved
+  assert.equal(gallery.validateSlotState({
     state: 'ManagerExempt', reason: 'x', canExempt: true,
-  }).state, 'ManagerExempt');
+  }).state, 'ExceptionApproved');
   const summary = gallery.missingSummary([{
-    productId: 1, productName: 'كنبة', hasThreeD: false, threeDExempt: true,
+    detailId: 1, productId: 1, productName: 'كنبة',
+    slots: [{ kind: 'Model3D', status: 'NotApplicable' }],
     components: [{
       componentId: 2, componentName: 'ذراع',
-      hasDrawing: false, drawingExempt: true,
-      hasManufacturing: false, manufacturingExempt: false,
+      slots: [{ kind: 'Drawing', status: 'ExceptionApproved' }],
     }],
   }]);
   assert.equal(summary.missingCount, 1);
-  assert.equal(gallery.canAddGallery({ isFactoryManager: true, seats: {} }), true);
-  assert.equal(gallery.canAddGallery({ isProductionManager: true, seats: {} }), true);
-  assert.equal(gallery.canAddGallery({ seats: {} }), false);
 });
 
-test('بند 5: لا إنشاء جداول معرض وقت الطلب ورسائل عامة', () => {
+test('بند 5: مصدر الويب الواحد، لا إنشاء جداول وقت الطلب ورسائل عامة', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const queries = fs.readFileSync(
     path.join(__dirname, 'job-order.queries.js'), 'utf8');
-  assert.doesNotMatch(queries, /CREATE TABLE dbo\.JobOrderGallery/);
-  assert.doesNotMatch(queries, /CREATE UNIQUE INDEX UX_JobOrderGallery/);
-  assert.doesNotMatch(queries, /ensureGallery(Table|SlotTable)/);
-  assert.match(queries, /requireGalleryTable/);
-  assert.match(queries, /requireGallerySlotTable/);
-  assert.match(queries, /معرض صور الجوب أوردر غير مفعّل بعد/);
-  assert.match(queries, /حالات خانات صور الجوب أوردر غير مفعّلة بعد/);
-  // رسالة التفعيل للمستخدم بلا اسم جدول أو سكربت
-  for (const line of queries.split('\n')) {
-    if (line.includes('غير مفعّل') && !line.trim().startsWith('//')) {
-      assert.doesNotMatch(line, /JobOrderGallery|\.sql|سكربت/);
-    }
-  }
   const controller = fs.readFileSync(
     path.join(__dirname, 'job-order.controller.js'), 'utf8');
+  // لا إنشاء أي جدول وقت الطلب، وجدولا الموبايل لا يُحذفان
+  assert.doesNotMatch(queries, /CREATE TABLE/);
+  assert.doesNotMatch(queries, /DROP TABLE/);
+  assert.doesNotMatch(queries,
+    /DELETE FROM dbo\.JobOrderGallery(Images|SlotStates)/);
+  // القراءة والكتابة على جدولي الويب، والقدامى للترحيل فقط
+  assert.match(queries, /FROM dbo\.JobOrderImages/);
+  assert.match(queries, /INSERT INTO dbo\.JobOrderImages/);
+  assert.match(queries, /INSERT INTO dbo\.JobOrderImageEvents/);
+  assert.match(queries, /ensureGalleryMigrated/);
+  assert.match(queries, /planMigration/);
+  assert.match(queries, /معرض صور الجوب أوردر غير مفعّل بعد/);
+  for (const line of queries.split('\n')) {
+    if (line.includes('غير مفعّل') && !line.trim().startsWith('//')) {
+      assert.doesNotMatch(line, /JobOrderImages|\.sql|سكربت/);
+    }
+  }
+  // المتحكم لا يقرأ جدولي الموبايل ولا يكتب Main/Reference
+  assert.doesNotMatch(controller, /JobOrderGalleryImages/);
+  assert.doesNotMatch(controller, /JobOrderGallerySlotStates/);
+  assert.doesNotMatch(controller, /gallerySlotStates/);
+  assert.match(controller, /galleryFrozen/);
+  assert.match(controller, /canApproveGallery/);
   const reviewCenter = controller.slice(
     controller.indexOf('async function getReviewCenter'),
     controller.indexOf('async function getSheet'));
   assert.doesNotMatch(reviewCenter, /\.sql|سكربت/);
+  assert.match(reviewCenter, /galleryRowsForInvoices/);
   assert.match(reviewCenter, /مركز مراجعة أوامر التشغيل غير مفعّل بعد/);
 });
 
@@ -798,7 +1032,7 @@ test('بند 6: لا رسالة سكربت/جدول للمستخدم في متح
   }
 });
 
-test('بند 6: حركات الصور في رد المراجعة من مصدر المعرض الحالي', () => {
+test('بند 6: حركات الصور في رد المراجعة من أحداث مصدر الويب', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const controller = fs.readFileSync(
@@ -806,7 +1040,7 @@ test('بند 6: حركات الصور في رد المراجعة من مصدر �
   const getReview = controller.slice(
     controller.indexOf('async function getReview(req, res)'),
     controller.indexOf('async function addReviewEntry'));
-  // نفس قارئ حركات المعرض القائم وحدّه المعلن، بلا مصدر جديد
+  // قارئ حركات أحداث الويب وحدّه المعلن كما هو
   assert.match(getReview, /q\.galleryMovements\(pool, invoiceId\)/);
   assert.match(getReview, /photoMovementsLimit: 50/);
   assert.match(getReview, /entriesLimit: 20/);

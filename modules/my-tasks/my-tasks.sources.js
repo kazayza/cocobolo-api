@@ -239,21 +239,27 @@ async function loadSourceItems(pool, sql, auth, ctx) {
     return out;
   });
 
-  // 2ب) صور Job Order الناقصة (بند بيومى 5) بدل بند
-  // «مرحلة منتهية بلا أي صورة» السابق: عدّ الناقص من النموذج
-  // الثابت لكل منتج ومكوّن في أوامر تشغيل قائمة غير مسلّمة —
-  // صورة 3D معتمدة لكل منتج، ورسم 2D وتصميم تصنيع معتمدان
-  // لكل مكوّن. اقتراحات الكتالوج غير المعتمدة لا تُحتسب
-  // اكتمالًا، وغياب جدول المعرض يعني لا اعتماد مسجلًا بعد
-  // فالناقص هو المطلوب كله. المسؤولان مقعدا التصميم والتنفيذ،
-  // ودوري لي لصاحب المقعد أو مهندس بالدور عند فراغ مقعده.
+  // 2ب) صور Job Order الناقصة (بند بيومى 5): عدّ الناقص من
+  // مصدر صور الويب الواحد JobOrderImages لكل بند ومكوّن في
+  // أوامر تشغيل قائمة غير مسلّمة — Model3D للمنتج وDrawing
+  // وManufacturing لكل مكوّن، ومنتج بلا مكونات الثلاثة على
+  // المنتج. Ready تكفي كالاعتماد، و«لا ينطبق»/«إعفاء
+  // المدير» يكملان، واقتراح الكتالوج قبل تبنيه لا يُحتسب.
+  // صفوف الموبايل القديمة تُرحَّل أولًا بنفس دالة المعرض؛
+  // غياب جدولي الويب يعني لا خانة مكتملة فالناقص هو المطلوب
+  // كله. المسؤولان مقعدا التصميم والتنفيذ، ودوري لي للمسند
+  // منهما لهذا العميل فقط.
   await run('jobOrderGallery', async () => {
     if (!(await tableReady(pool, sql, 'ExecutionOrders'))) {
       unavailable.push('jobOrderGallery'); return [];
     }
     const hasEng = await tableReady(pool, sql, 'JobOrderEngineers');
-    const hasGallery = await tableReady(
-      pool, sql, 'JobOrderGalleryImages');
+    const hasWebGallery = (await tableReady(pool, sql, 'JobOrderImages'))
+      && (await tableReady(pool, sql, 'JobOrderImageEvents'));
+    if (hasWebGallery) {
+      const jobOrderQueries = require('../job-order/job-order.queries');
+      await jobOrderQueries.ensureGalleryMigrated(pool);
+    }
     const orders = await q(`
       SELECT TOP 2000 o.ExecutionOrderId AS id,
         o.TransactionId AS invoiceId, o.Status AS status,
@@ -283,8 +289,8 @@ async function loadSourceItems(pool, sql, auth, ctx) {
     for (let i = 0; i < invoiceIds.length; i += 500) {
       const chunk = invoiceIds.slice(i, i + 500);
       detailRows.push(...await q(`
-        SELECT d.TransactionID AS invoiceId, d.ProductID AS productId,
-          pr.ProductName AS productName
+        SELECT d.TransactionID AS invoiceId, d.DetailID AS detailId,
+          d.ProductID AS productId, pr.ProductName AS productName
         FROM TransactionDetails d
         INNER JOIN Products pr ON pr.ProductID = d.ProductID
         WHERE d.TransactionID IN (${inList(chunk)})
@@ -303,74 +309,47 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         ORDER BY ComponentID`));
     }
     const galleryRows = [];
-    if (hasGallery) {
+    if (hasWebGallery) {
       for (let i = 0; i < invoiceIds.length; i += 500) {
         const chunk = invoiceIds.slice(i, i + 500);
         galleryRows.push(...await q(`
-          SELECT TransactionId AS invoiceId, ProductId AS productId,
-            ComponentId AS componentId, ImageKind AS kind,
-            ApprovedBy AS approvedBy
-          FROM dbo.JobOrderGalleryImages
-          WHERE TransactionId IN (${inList(chunk)})`));
+          SELECT TransactionId AS invoiceId, DetailId AS detailId,
+            ProductId AS productId, ComponentId AS componentId,
+            ImageKind AS kind, Status AS status
+          FROM dbo.JobOrderImages
+          WHERE TransactionId IN (${inList(chunk)})
+            AND Status <> N'Superseded'`));
       }
     }
-    const slotRows = [];
-    if (await tableReady(pool, sql, 'JobOrderGallerySlotStates')) {
-      for (let i = 0; i < invoiceIds.length; i += 500) {
-        const chunk = invoiceIds.slice(i, i + 500);
-        slotRows.push(...await q(`
-          SELECT TransactionId AS invoiceId, ProductId AS productId,
-            ComponentId AS componentId, ImageKind AS kind
-          FROM dbo.JobOrderGallerySlotStates
-          WHERE TransactionId IN (${inList(chunk)})`));
-      }
-    }
-    const slotExempt = (invoiceId, productId, componentId, kind) =>
-      slotRows.some((row) => Number(row.invoiceId) === invoiceId
-        && Number(row.productId) === Number(productId)
+    const slotsOf = (invoiceId, detailId, componentId) => galleryRows
+      .filter((row) => Number(row.invoiceId) === invoiceId
+        && Number(row.detailId) === Number(detailId)
         && (componentId == null
           ? row.componentId == null
-          : Number(row.componentId) === Number(componentId))
-        && row.kind === kind);
+          : Number(row.componentId) === Number(componentId)))
+      .map((row) => ({ kind: row.kind, status: row.status }));
     const out = [];
     for (const order of orders) {
       const invoiceId = Number(order.invoiceId);
-      const seen = new Set();
-      const products = [];
-      for (const detail of detailRows
-        .filter((d) => Number(d.invoiceId) === invoiceId)) {
-        const productId = Number(detail.productId);
-        if (seen.has(productId)) continue;
-        seen.add(productId);
-        products.push({
-          productId,
-          productName: detail.productName,
-          hasThreeD: galleryRows.some((row) => Number(row.invoiceId) === invoiceId
-            && Number(row.productId) === productId
-            && row.componentId == null && row.kind === gallery.KIND.ThreeD
-            && row.approvedBy),
-          threeDExempt: slotExempt(
-            invoiceId, productId, null, gallery.KIND.ThreeD),
-          components: componentRows
-            .filter((c) => Number(c.productId) === productId)
-            .map((component) => ({
-              componentId: component.componentId,
-              componentName: component.componentName,
-              hasDrawing: galleryRows.some(
-                (row) => Number(row.invoiceId) === invoiceId
-                  && Number(row.componentId) === Number(component.componentId)
-                  && row.kind === gallery.KIND.Drawing && row.approvedBy),
-              drawingExempt: slotExempt(invoiceId, productId,
-                component.componentId, gallery.KIND.Drawing),
-              hasManufacturing: galleryRows.some(
-                (row) => Number(row.invoiceId) === invoiceId
-                  && Number(row.componentId) === Number(component.componentId)
-                  && row.kind === gallery.KIND.Manufacturing && row.approvedBy),
-              manufacturingExempt: slotExempt(invoiceId, productId,
-                component.componentId, gallery.KIND.Manufacturing),
-            })),
+      const products = detailRows
+        .filter((d) => Number(d.invoiceId) === invoiceId)
+        .map((detail) => {
+          const productId = Number(detail.productId);
+          return {
+            detailId: detail.detailId,
+            productId,
+            productName: detail.productName,
+            slots: slotsOf(invoiceId, detail.detailId, null),
+            components: componentRows
+              .filter((c) => Number(c.productId) === productId)
+              .map((component) => ({
+                componentId: component.componentId,
+                componentName: component.componentName,
+                slots: slotsOf(
+                  invoiceId, detail.detailId, component.componentId),
+              })),
+          };
         });
-      }
       const summary = gallery.missingSummary(products);
       if (summary.missingCount === 0) continue;
       const roleMine = gallery.canEditGallery({
@@ -380,8 +359,6 @@ async function loadSourceItems(pool, sql, auth, ctx) {
           designEmployeeId: order.designEmpId,
           executionEmployeeId: order.execEmpId,
         },
-        isDesignRole: R.designEngineer(auth),
-        isExecutionRole: R.executionEngineer(auth),
       });
       out.push(item({
         id: order.id, sourceType: 'jobOrderGallery',
