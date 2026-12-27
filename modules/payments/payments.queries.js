@@ -977,10 +977,29 @@ async function getDueCollections(filter = {}, auth = null) {
     Remaining: money(num(r.GrandTotal) - num(r.PaidAmount)),
     IsOverdue: r.DaysToDue != null && Number(r.DaysToDue) < 0,
   }));
+  // الإجماليات من كل النطاق بنفس الفلاتر، لا من أول 100 المعروضة فقط.
+  const aggReq = pool.request();
+  aggReq.input('type', sql.VarChar(20), type);
+  if (filter.search && String(filter.search).trim()) {
+    aggReq.input('search', sql.NVarChar(200), likePattern(String(filter.search).trim()));
+  }
+  const agg = await aggReq.query(`
+    SELECT COUNT(*) AS TotalCount,
+      ISNULL(SUM(t.GrandTotal - t.PaidAmount), 0) AS TotalRemaining,
+      ISNULL(SUM(CASE WHEN t.DueDate IS NOT NULL
+        AND CAST(t.DueDate AS DATE) < CAST(GETDATE() AS DATE)
+        THEN 1 ELSE 0 END), 0) AS OverdueCount
+    FROM Transactions t
+    LEFT JOIN Parties party ON t.PartyID = party.PartyID
+    WHERE ${clauses.join(' AND ')}
+  `);
+  const aggRow = agg.recordset[0] || {};
   return {
     items,
-    totalRemaining: money(items.reduce((a, i) => a + i.Remaining, 0)),
-    overdueCount: items.filter((i) => i.IsOverdue).length,
+    shownCount: items.length,
+    totalCount: Number(aggRow.TotalCount) || 0,
+    totalRemaining: money(aggRow.TotalRemaining),
+    overdueCount: Number(aggRow.OverdueCount) || 0,
   };
 }
 
@@ -1041,6 +1060,13 @@ async function getPartyStatement(filter = {}, auth = null) {
   return {
     party,
     type,
+    // نطاق الكشف صريح للواجهة وPDF: نوع واحد، وإجمالياته من فواتيره.
+    scope: {
+      type,
+      typeAr: type === 'Purchase' ? 'فواتير شراء فقط' : 'فواتير بيع فقط',
+      totalsFrom: 'invoices',
+      totalsNote: 'الإجماليات محسوبة من فواتير هذا النوع غير الملغاة، والدفعات المعروضة هي دفعات هذه الفواتير فقط.',
+    },
     invoices,
     payments,
     totals: {
