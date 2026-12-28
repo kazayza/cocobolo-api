@@ -937,3 +937,38 @@ test('إشعار تغيّر مواعيد مرحلة لمسؤولها قبل وب
     executionOrderId: 92, stageName: 'دهانات', workerUsername: null,
   }), []);
 });
+
+test('تحذير اعتماد التنفيذ: بقاء اعتماد المسند وحده بعد النهاية المخططة', () => {
+  const ready = stage({
+    qualityStatus: 'Approved',
+    productionApprovedAt: '2026-12-06',
+    factoryApprovedAt: '2026-12-06',
+    plannedEnd: '2026-12-05',
+  });
+  const ctx = {
+    isMaintenance: false,
+    planStatus: 'Saved',
+    isExecutionSeat: true,
+  };
+  assert.equal(
+    logic.executionApprovalWarningState(ready, ctx, '2026-12-06').eligible,
+    true,
+  );
+  for (const [name, s, c, now] of [
+    ['قبل مرور النهاية', ready, ctx, '2026-12-05'],
+    ['غير المسند', ready, { ...ctx, isExecutionSeat: false }, '2026-12-06'],
+    ['خطة غير محفوظة', ready, { ...ctx, planStatus: 'Draft' }, '2026-12-06'],
+    ['صيانة', ready, { ...ctx, isMaintenance: true }, '2026-12-06'],
+    ['جودة ناقصة', { ...ready, qualityStatus: 'Pending' }, ctx, '2026-12-06'],
+    ['إنتاج ناقص', { ...ready, productionApprovedAt: null }, ctx, '2026-12-06'],
+    ['مصنع ناقص', { ...ready, factoryApprovedAt: null }, ctx, '2026-12-06'],
+    ['اعتمد التنفيذ', { ...ready, executionApprovedAt: '2026-12-06' }, ctx, '2026-12-06'],
+    ['غير منتهية', { ...ready, status: 'Started' }, ctx, '2026-12-06'],
+  ]) {
+    assert.equal(
+      logic.executionApprovalWarningState(s, c, now).eligible,
+      false,
+      name,
+    );
+  }
+});

@@ -1162,6 +1162,27 @@ function followCounters(rows, today = new Date()) {
   };
 }
 
+
+// أهلية تحذير تأخر اعتماد مهندس التنفيذ كما أنشأه الويب:
+// مرحلة إنتاج منتهية على خطة محفوظة، اعتمدتها الجودة ومدير
+// الإنتاج ومدير المصنع وبقي اعتماد مهندس التنفيذ المسند وحده،
+// ومرّت نهايتها المخططة. الباك لا ينشئ التحذير ولا ساعة ثانية؛
+// هذا فحص حلّ رابط الإشعار القادم من الويب فقط، بلا جزاء تلقائي.
+function executionApprovalWarningState(stage, ctx = {}, now = new Date()) {
+  const plannedEnd = dateOnly(stage?.plannedEnd);
+  const eligible = !ctx.isMaintenance
+    && ctx.planStatus === 'Saved'
+    && stage?.status === 'Done'
+    && stage?.qualityStatus === 'Approved'
+    && Boolean(stage?.productionApprovedAt)
+    && Boolean(stage?.factoryApprovedAt)
+    && !stage?.executionApprovedAt
+    && Boolean(ctx.isExecutionSeat)
+    && Boolean(plannedEnd)
+    && plannedEnd < dateOnly(now);
+  return { eligible };
+}
+
 module.exports = {
   FORM_PLANS,
   FORM_MAINTENANCE_PLANS,
@@ -1224,6 +1245,7 @@ module.exports = {
   notifyDateChangeRequest,
   notifyDateChangeDecision,
   notifyNextStage,
+  executionApprovalWarningState,
   notifyStageDatesChanged,
   notifyMeetingDecision,
   notifyMeetingApprovedWorkers,

@@ -509,6 +509,66 @@ async function listPlans(req, res) {
   }
 }
 
+
+// ─── GET /execution-approval-warning/resolve ─────────────────
+// حلّ رابط تحذير تأخر اعتماد مهندس التنفيذ الذي أنشأه الويب:
+// لا ساعة إشعارات ثانية هنا ولا إنشاء تحذير أو جزاء. نتحقق من
+// الحالة الحالية حرفيًا ونعيد خطة العميل والمرحلة للمهندس
+// المسند وحده حتى يفتح الضغط مكان الاعتماد نفسه.
+async function resolveExecutionApprovalWarning(req, res) {
+  try {
+    const relatedId = positiveInt(req.query.relatedId);
+    const relatedTable = String(req.query.relatedTable || '').trim();
+    if (!relatedId || !relatedTable) {
+      return fail(res, 400, 'بيانات رابط التحذير غير صحيحة.');
+    }
+    const pool = await connectDB();
+    const candidates = await queries.executionWarningCandidates(
+      pool, relatedTable, relatedId,
+    );
+    const contexts = new Map();
+    for (const stage of candidates) {
+      const planId = Number(stage.planId);
+      if (!contexts.has(planId)) {
+        contexts.set(planId, await planContext(pool, req.auth, {
+          planId,
+          planKind: stage.planKind,
+          maintenanceId: stage.maintenanceId ?? null,
+          executionOrderId: stage.executionOrderId ?? null,
+          status: stage.planStatus,
+          partyId: stage.partyId,
+          clientName: stage.clientName || null,
+          deliveryDate: stage.deliveryDate || null,
+          invoiceId: stage.invoiceId ?? null,
+          invoiceNumber: stage.invoiceNumber || null,
+          peerReviewStatus: stage.peerReviewStatus || null,
+          peerReviewBy: stage.peerReviewBy || null,
+        }));
+      }
+      const ctx = contexts.get(planId);
+      const state = logic.executionApprovalWarningState(stage, {
+        isMaintenance: ctx.isMaintenance,
+        planStatus: stage.planStatus,
+        isExecutionSeat: ctx.isExecutionSeat,
+      });
+      if (ctx.canView && state.eligible) {
+        return ok(res, {
+          planId,
+          stageId: Number(stage.stageId),
+          stageName: stage.stageName,
+          plannedEnd: logic.isoDate(stage.plannedEnd),
+          executionOrderId: stage.executionOrderId ?? null,
+          clientName: stage.clientName || null,
+        }, 'تم العثور على مرحلة التحذير.');
+      }
+    }
+    return fail(res, 404, 'لا توجد مرحلة بانتظار اعتماد مهندس التنفيذ وحده.');
+  } catch (err) {
+    console.error('manufacturing resolveExecutionApprovalWarning:', err);
+    return fail(res, 500, 'تعذر فتح خطة التحذير.');
+  }
+}
+
 // ─── GET /plans/:planId ──────────────────────────────────────
 async function getPlan(req, res) {
   try {
@@ -2064,6 +2124,7 @@ async function imageContent(req, res) {
 
 module.exports = {
   listPlans,
+  resolveExecutionApprovalWarning,
   getPlan,
   stageFollow,
   departmentPlan,

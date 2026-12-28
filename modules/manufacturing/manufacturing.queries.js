@@ -1019,6 +1019,63 @@ async function getMaterial(pool, requestId) {
   return result.recordset[0] || null;
 }
 
+
+// مرشحو حلّ تحذير اعتماد مهندس التنفيذ القادم من الويب:
+// الرقم المرتبط قد يكون مرحلة أو خطة أو أمر تنفيذ بحسب جدوله.
+// خطط إنتاج محفوظة فقط، وبنفس صلاحية planSelect (أمر بيع معتمد
+// وفاتورة بيع غير ملغاة). لا إنشاء إشعار هنا إطلاقًا.
+async function executionWarningCandidates(pool, relatedTable, relatedId) {
+  const table = String(relatedTable || '').trim().toLowerCase();
+  const conditions = {
+    productionstages: 's.StageId = @relatedId',
+    productionplans: 'p.PlanId = @relatedId',
+    executionorders: 'p.ExecutionOrderId = @relatedId',
+  };
+  const condition = conditions[table];
+  if (!condition || !(Number(relatedId) > 0)) return [];
+  const select = await planSelect(pool);
+  const planFields = select.maintenance ? `
+        p.Status AS planStatus,
+        p.PlanKind AS planKind,
+        p.MaintenanceId AS maintenanceId,
+        p.ExecutionOrderId AS executionOrderId,
+        o.DueDate AS deliveryDate,
+        o.PeerReviewStatus AS peerReviewStatus,
+        o.PeerReviewBy AS peerReviewBy,
+        t.TransactionID AS invoiceId,
+        t.ReferenceNumber AS invoiceNumber,
+        t.PartyID AS partyId,
+        party.PartyName AS clientName` : `
+        p.Status AS planStatus,
+        'Production' AS planKind,
+        CAST(NULL AS int) AS maintenanceId,
+        p.ExecutionOrderId AS executionOrderId,
+        o.DueDate AS deliveryDate,
+        o.PeerReviewStatus AS peerReviewStatus,
+        o.PeerReviewBy AS peerReviewBy,
+        t.TransactionID AS invoiceId,
+        t.ReferenceNumber AS invoiceNumber,
+        t.PartyID AS partyId,
+        party.PartyName AS clientName`;
+  const productionOnly = select.maintenance
+    ? "AND (p.PlanKind IS NULL OR p.PlanKind <> 'Maintenance')"
+    : '';
+  const result = await pool.request()
+    .input('relatedId', sql.Int, Number(relatedId))
+    .query(`
+      SELECT ${STAGE_COLUMNS}, ${planFields}
+      FROM ProductionStages s
+      INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId
+      ${select.joins}
+      WHERE ${condition}
+        AND p.Status = 'Saved'
+        ${productionOnly}
+        AND ${select.valid}
+      ORDER BY CASE WHEN s.PlannedEnd IS NULL THEN 1 ELSE 0 END,
+               s.PlannedEnd, s.SortOrder, s.StageId`);
+  return result.recordset;
+}
+
 module.exports = {
   tableReady,
   columnReady,
@@ -1032,6 +1089,7 @@ module.exports = {
   getPlan,
   getMeeting,
   getStageContext,
+  executionWarningCandidates,
   planInvolvement,
   subStagesOfStages,
   countsOfStages,

@@ -28,6 +28,7 @@ function uploadImageMiddleware(req, res, next) {
 
 // خطط الإنتاج
 router.get('/plans', controller.listPlans);
+router.get('/execution-approval-warning/resolve', controller.resolveExecutionApprovalWarning);
 router.get('/plans/:planId', controller.getPlan);
 
 // متابعة المراحل وخطة القسم
