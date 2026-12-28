@@ -824,6 +824,22 @@ function canEditMaterial(auth, material, stage) {
     || (me > 0 && Number(stage?.workerUserId) === me);
 }
 
+// ─── مقعد مهندس التنفيذ/التصميم ─────────────────────────────
+// تصحيح بيومى: المقعد الصريح بمعرف الموظف هو الحاكم، لا الدور
+// ولا أول اسم مستخدم يطابق الموظف. فالمسند يرى ويعتمد ولو اختلف
+// اسم دوره، وغير المسند بنفس الدور لا يدخل على مقعد غيره.
+// الاحتياطي الوحيد عند فراغ المقعد: صاحب الدور في فرع الصفقة.
+function engineerSeatDecision({
+  assignedEmployeeId, myEmployeeId, hasRole, myBranchId, dealBranchId,
+} = {}) {
+  const assigned = Number(assignedEmployeeId) || null;
+  const mine = Number(myEmployeeId) || null;
+  if (assigned != null) return mine != null && assigned === mine;
+  return Boolean(hasRole)
+    && myBranchId != null && dealBranchId != null
+    && Number(myBranchId) === Number(dealBranchId);
+}
+
 // ─── رؤية الخطة ──────────────────────────────────────────────
 // ctx: { isAttendee, isStageWorkerOrQuality, isExecutionSeat,
 //        isDesignSeat, isPeerReviewer }
@@ -1321,6 +1337,7 @@ module.exports = {
   canSeeMaterials,
   canEditStageMaterials,
   canEditMaterial,
+  engineerSeatDecision,
   canViewPlan,
   isPersonallyInvolved,
   slotKeyOf,

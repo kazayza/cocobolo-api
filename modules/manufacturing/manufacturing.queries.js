@@ -283,7 +283,44 @@ async function roleUsernamesInBranch(pool, role, branchId) {
     ) === i);
 }
 
-// أسماء مستخدمي مقعد المهندس على عميل (Design/ExecutionReviewRecipientsAsync).
+// معرف موظف جلسة المستخدم من قاعدة البيانات إن لم يحمله التوكن:
+// المقعد يُحسم بمعرف الموظف، فغيابه من الجلسة لا يُخفي خطط المسند.
+async function myEmployeeId(pool, auth) {
+  const fromAuth = Number(auth?.employeeId) || null;
+  if (fromAuth != null) return fromAuth;
+  if (!(Number(auth?.userId) > 0)) return null;
+  const result = await pool.request()
+    .input('userId', sql.Int, auth.userId)
+    .query(`SELECT employeeID FROM Users WHERE UserID = @userId`);
+  const id = result.recordset[0]?.employeeID;
+  return id == null ? null : Number(id);
+}
+
+async function myBranchId(pool, auth, employeeId) {
+  if (employeeId != null) {
+    const branch = await employeeBranch(pool, employeeId);
+    if (branch != null) return branch;
+  }
+  if (!(Number(auth?.userId) > 0)) return null;
+  const result = await pool.request()
+    .input('userId', sql.Int, auth.userId)
+    .query(`SELECT DefaultBranchID FROM Users WHERE UserID = @userId`);
+  const branch = result.recordset[0]?.DefaultBranchID;
+  return branch == null ? null : Number(branch);
+}
+
+function hasEngineerRole(auth, kind) {
+  const current = String(auth?.role || '').replace(/[\s_-]+/g, '').toLowerCase();
+  if (kind === 'design') {
+    return current === 'designengineer' || current === 'مهندستصميم';
+  }
+  return current === 'executionengineer'
+    || current === 'مهندستنفيذ' || current === 'مهندستنفيد';
+}
+
+// أسماء مستخدمي مقعد المهندس على عميل للإشعارات: كل حسابات
+// الموظف المسند، لا أول اسم مستخدم فقط. والفرع احتياطي عند
+// فراغ المقعد وحده.
 async function engineerRecipients(pool, partyId, kind) {
   if (!(partyId > 0)) return [];
   const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
@@ -296,36 +333,50 @@ async function engineerRecipients(pool, partyId, kind) {
         SELECT Username FROM Users
         WHERE employeeID = @employeeId
           AND (IsActive IS NULL OR IsActive = 1) AND Username IS NOT NULL`);
-    const username = result.recordset[0]?.Username;
-    return username ? [username] : [];
+    return [...new Set(result.recordset.map((r) => r.Username).filter(Boolean))];
   }
   const branch = await dealBranch(pool, partyId);
   if (branch == null) return [];
   return roleUsernamesInBranch(pool, role, branch);
 }
 
-// هل المستخدم صاحب مقعد المهندس على هذا العميل؟ (الدور + المقعد،
-// كما IsDesignSenderAsync / IsExecutionSenderAsync في صفحة الخطة)
+// هل المستخدم صاحب مقعد المهندس على هذا العميل؟ المقعد الصريح
+// بمعرف الموظف حاكم بلا شرط دور ولا مطابقة اسم مستخدم، وغير
+// المسند بنفس الدور لا يدخل. الفرع احتياطي عند فراغ المقعد فقط.
 async function isEngineerSeat(pool, auth, partyId, kind) {
-  const role = kind === 'design' ? 'DesignEngineer' : 'ExecutionEngineer';
-  const current = String(auth?.role || '').replace(/[\s_-]+/g, '').toLowerCase();
-  if (current !== role.toLowerCase()) return false;
-  const names = await engineerRecipients(pool, partyId, kind);
-  return names.some(
-    (name) => name.toLowerCase() === String(auth?.username || '').toLowerCase(),
-  );
+  if (!(partyId > 0)) return false;
+  const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
+  const assigned = await assignedEngineerEmployee(pool, partyId, column);
+  const mine = await myEmployeeId(pool, auth);
+  if (assigned != null) {
+    return logic.engineerSeatDecision({
+      assignedEmployeeId: assigned, myEmployeeId: mine,
+    });
+  }
+  if (!hasEngineerRole(auth, kind)) return false;
+  const [myBranch, branch] = await Promise.all([
+    myBranchId(pool, auth, mine),
+    dealBranch(pool, partyId),
+  ]);
+  return logic.engineerSeatDecision({
+    assignedEmployeeId: null,
+    myEmployeeId: mine,
+    hasRole: true,
+    myBranchId: myBranch,
+    dealBranchId: branch,
+  });
 }
 
-// عملاء مقعد المهندس من قائمة (لقائمة الخطط بلا استعلام لكل خطة
-// في الحالة الشائعة: تعيين صريح؛ والفرع الاحتياطي عند غياب التعيين).
+// عملاء مقعد المهندس من قائمة، بنفس قاعدة المقعد الصريح:
+// المسند بمعرف موظفه ولو اختلف دوره، وغير المسند بنفس الدور
+// خارج مقعد غيره، والفرع احتياطي عند فراغ المقعد وحده.
 async function engineerSeatParties(pool, auth, partyIds, kind) {
   const result = new Set();
-  const role = kind === 'design' ? 'DesignEngineer' : 'ExecutionEngineer';
-  const current = String(auth?.role || '').replace(/[\s_-]+/g, '').toLowerCase();
-  if (current !== role.toLowerCase() || partyIds.length === 0) return result;
+  if (!partyIds.length) return result;
   const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
   const assigned = new Map();
-  if (await tableReady(pool, 'JobOrderEngineers')) {
+  const seatKnown = await tableReady(pool, 'JobOrderEngineers');
+  if (seatKnown) {
     const request = pool.request();
     const names = partyIds.map((id, i) => {
       request.input(`p${i}`, sql.Int, id);
@@ -338,20 +389,23 @@ async function engineerSeatParties(pool, auth, partyIds, kind) {
       if (row.employeeId != null) assigned.set(Number(row.PartyId), Number(row.employeeId));
     }
   }
-  const myEmployeeId = Number(auth?.employeeId) || null;
-  if (myEmployeeId == null) return result;
-  let myBranch = await employeeBranch(pool, myEmployeeId);
-  if (myBranch == null) {
-    const userResult = await pool.request()
-      .input('userId', sql.Int, auth.userId)
-      .query(`SELECT DefaultBranchID FROM Users WHERE UserID = @userId`);
-    const preferred = userResult.recordset[0]?.DefaultBranchID;
-    myBranch = preferred == null ? null : Number(preferred);
-  }
+  const mine = await myEmployeeId(pool, auth);
+  const hasRole = hasEngineerRole(auth, kind);
+  const myBranch = hasRole ? await myBranchId(pool, auth, mine) : null;
   for (const partyId of partyIds) {
-    if (assigned.has(partyId)) {
-      if (assigned.get(partyId) === myEmployeeId) result.add(partyId);
-    } else if (myBranch != null && await dealBranch(pool, partyId) === myBranch) {
+    const assignedId = assigned.has(partyId) ? assigned.get(partyId) : null;
+    if (assignedId != null) {
+      if (logic.engineerSeatDecision({
+        assignedEmployeeId: assignedId, myEmployeeId: mine,
+      })) result.add(partyId);
+    } else if (hasRole && myBranch != null
+      && logic.engineerSeatDecision({
+        assignedEmployeeId: null,
+        myEmployeeId: mine,
+        hasRole,
+        myBranchId: myBranch,
+        dealBranchId: await dealBranch(pool, partyId),
+      })) {
       result.add(partyId);
     }
   }

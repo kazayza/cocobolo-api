@@ -148,6 +148,40 @@ test('اعتماد التنفيذ لصاحب مقعد التنفيذ، والت�
   );
 });
 
+test('مقعد التنفيذ الصريح بمعرف الموظف حاكم: المسند يدخل ولو اختلف دوره، وغير المسند بنفس الدور لا يدخل', () => {
+  // حساب مسند: المقعد له، فلا دور ولا اسم مستخدم يمنعانه.
+  assert.equal(logic.engineerSeatDecision({
+    assignedEmployeeId: 42, myEmployeeId: 42, hasRole: false,
+    myBranchId: 1, dealBranchId: 2,
+  }), true);
+  // حساب آخر بنفس دور مهندس التنفيذ وغير مسند: لا يدخل مقعد غيره
+  // ولو كان في فرع الصفقة نفسه.
+  assert.equal(logic.engineerSeatDecision({
+    assignedEmployeeId: 42, myEmployeeId: 43, hasRole: true,
+    myBranchId: 2, dealBranchId: 2,
+  }), false);
+  // بلا معرف موظف لا مقعد صريح.
+  assert.equal(logic.engineerSeatDecision({
+    assignedEmployeeId: 42, myEmployeeId: null, hasRole: true,
+    myBranchId: 2, dealBranchId: 2,
+  }), false);
+});
+
+test('فراغ مقعد التنفيذ: نطاق الفرع احتياطي لصاحب الدور وحده', () => {
+  assert.equal(logic.engineerSeatDecision({
+    assignedEmployeeId: null, myEmployeeId: 43, hasRole: true,
+    myBranchId: 2, dealBranchId: 2,
+  }), true);
+  assert.equal(logic.engineerSeatDecision({
+    assignedEmployeeId: null, myEmployeeId: 43, hasRole: true,
+    myBranchId: 1, dealBranchId: 2,
+  }), false);
+  assert.equal(logic.engineerSeatDecision({
+    assignedEmployeeId: null, myEmployeeId: 43, hasRole: false,
+    myBranchId: 2, dealBranchId: 2,
+  }), false);
+});
+
 test('إغلاق المرحلة الكامل يحتاج الإنهاء والاعتمادات الأربعة', () => {
   assert.equal(logic.fullyClosed(stage()), false);
   assert.equal(logic.awaitingApproval(stage()), true);

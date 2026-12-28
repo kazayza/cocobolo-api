@@ -658,8 +658,12 @@ async function myAttendeeOrderIds(pool, userId) {
   return new Set(result.recordset.map((r) => Number(r.executionOrderId)));
 }
 
-// مراحل المتابعة بعد تصفية الرؤية: أدوار المتابعة ترى الكل، ومن
-// عداهم مراحلهم المعيّن عليها فقط (ProductionStageFollowPage.ReloadAsync).
+// مراحل المتابعة بعد تصفية الرؤية، بفرض خادمي: أصحاب النطاق
+// الكلي يرون الكل، وصاحب مقعد التنفيذ الصريح يرى مراحل عملائه
+// ولو اختلف اسم دوره، وغير المسند بنفس الدور لا يرى مراحل مقعد
+// غيره (الفرع احتياطي عند فراغ المقعد وحده داخل استعلام المقعد)،
+// ومن عداهم مراحلهم المعيّن عليها فقط. مهندس التصميم يبقى على
+// رؤية الكل الحالية كما هي، فالتصحيح لبوابة التنفيذ وحدها.
 async function scopedFollowStages(req) {
   const pool = await connectDB();
   const auth = req.auth;
@@ -667,18 +671,20 @@ async function scopedFollowStages(req) {
     ...row,
     isMaintenance: logic.isMaintenancePlan(row),
   }));
-  const canViewAll = policy.manufacturing.canViewAllStages(auth);
-  const scoped = canViewAll
-    ? rows
-    : rows.filter((row) => Number(row.workerUserId) === Number(auth.userId)
-      || Number(row.qualityUserId) === Number(auth.userId));
+  const canViewAll = policy.manufacturing.canViewAllPlans(auth)
+    || policy.roles.designEngineer(auth);
   const partyIds = [...new Set(
-    scoped.map((r) => Number(r.partyId)).filter((id) => id > 0),
+    rows.map((r) => Number(r.partyId)).filter((id) => id > 0),
   )];
   const [executionParties, attendeeOrders] = await Promise.all([
     queries.engineerSeatParties(pool, auth, partyIds, 'execution'),
     myAttendeeOrderIds(pool, auth.userId),
   ]);
+  const scoped = canViewAll
+    ? rows
+    : rows.filter((row) => Number(row.workerUserId) === Number(auth.userId)
+      || Number(row.qualityUserId) === Number(auth.userId)
+      || (!row.isMaintenance && executionParties.has(Number(row.partyId))));
   return { pool, auth, rows: scoped, executionParties, attendeeOrders, canViewAll };
 }
 
