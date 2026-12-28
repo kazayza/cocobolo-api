@@ -346,6 +346,19 @@ async function employeeOptions(auth) {
   return result.recordset;
 }
 
+// اسم العميل والمتسبب لرسائل الإشعارات (بيومى: باسم العميل).
+async function orderNames(factory, { partyId, responsibleEmployeeId } = {}) {
+  const result = await factory()
+    .input('partyId', sql.Int, partyId || null)
+    .input('responsibleId', sql.Int, responsibleEmployeeId || null)
+    .query(`
+      SELECT (SELECT PartyName FROM Parties WHERE PartyID = @partyId) AS clientName,
+             (SELECT FullName FROM Employees WHERE EmployeeID = @responsibleId)
+               AS responsibleEmployeeName
+    `);
+  return result.recordset[0] || {};
+}
+
 async function insertOrder(factory, fields) {
   const result = await factory()
     .input('source', sql.NVarChar(30), fields.source)
@@ -401,7 +414,7 @@ async function createFromComplaint(data = {}, auth) {
     if (existing.recordset[0]) throw fail('يوجد أمر صيانة مفتوح لهذه الشكوى أصلًا.', 409);
     const invoiceResult = await factory()
       .input('tid', sql.Int, complaint.TransactionID)
-      .query('SELECT TransactionID, ReferenceNumber FROM Transactions WHERE TransactionID = @tid');
+      .query('SELECT TransactionID, PartyID, ReferenceNumber FROM Transactions WHERE TransactionID = @tid');
     const invoice = invoiceResult.recordset[0];
     if (!invoice) throw fail('فاتورة الشكوى غير موجودة.', 404);
 
@@ -421,10 +434,15 @@ async function createFromComplaint(data = {}, auth) {
       key: maintenanceId, action: 'MaintenanceOrderCreated', username: auth.username,
       newData: { Source: 'Complaint', ComplaintId: complaintId, DueDate: dueDate },
     });
+    const names = await orderNames(factory, {
+      partyId: complaint.PartyID || invoice.PartyID,
+    });
     await transaction.commit();
     return {
       maintenanceId, transactionId: invoice.TransactionID,
       transactionRef: invoice.ReferenceNumber, complaintId, dueDate,
+      clientName: names.clientName || null,
+      costBearer: null, responsibleEmployeeName: null, penaltyAmount: null,
       message: `أُنشئ أمر الصيانة #${maintenanceId} من الشكوى.`,
     };
   } catch (error) {
@@ -485,10 +503,13 @@ async function createBySelection(data = {}, auth) {
       key: maintenanceId, action: 'MaintenanceOrderCreated', username: auth.username,
       newData: { Source: 'Direct', TransactionDetailId: detailId, DueDate: dueDate },
     });
+    const names = await orderNames(factory, { partyId: invoice.PartyID });
     await transaction.commit();
     return {
       maintenanceId, transactionId,
       transactionRef: invoice.ReferenceNumber, dueDate,
+      clientName: names.clientName || null,
+      costBearer: null, responsibleEmployeeName: null, penaltyAmount: null,
       message: `أُنشئ أمر الصيانة #${maintenanceId} — موعد الحل ${logic.slashDate(dueDate)}.`,
     };
   } catch (error) {
@@ -756,8 +777,18 @@ async function setBearer(maintenanceId, data = {}, auth) {
       oldData: { CostBearer: rec.CostBearer },
       newData: { Bearer: bearer, ResponsibleEmployeeId: responsibleId || rec.ResponsibleEmployeeId },
     });
+    const names = await orderNames(factory, {
+      partyId: rec.PartyId,
+      responsibleEmployeeId: responsibleId || rec.ResponsibleEmployeeId,
+    });
+    const refResult = await factory()
+      .input('tid', sql.Int, rec.TransactionId)
+      .query('SELECT ReferenceNumber FROM Transactions WHERE TransactionID = @tid');
     return {
       maintenanceId: id, transactionId: rec.TransactionId, costBearer: bearer,
+      transactionRef: refResult.recordset[0]?.ReferenceNumber || null,
+      clientName: names.clientName || null,
+      responsibleEmployeeName: names.responsibleEmployeeName || null,
       message: bearer === 'Company'
         ? 'التكلفة على الشركة — مستند داخلي يُحمَّل على فاتورة البيع في قائمة الدخل.'
         : 'التكلفة على العميل.',
@@ -1160,8 +1191,19 @@ async function decidePenalty(maintenanceId, data = {}, auth) {
       key: id, action: 'MaintenancePenaltyDecided', username: auth.username,
       newData: { PenaltyId: penaltyId, Amount: amount, ResponsibleEmployeeId: rec.ResponsibleEmployeeId },
     });
+    const names = await orderNames(factory, {
+      partyId: rec.PartyId,
+      responsibleEmployeeId: rec.ResponsibleEmployeeId,
+    });
+    const refResult = await factory()
+      .input('tid', sql.Int, rec.TransactionId)
+      .query('SELECT ReferenceNumber FROM Transactions WHERE TransactionID = @tid');
     return {
       maintenanceId: id, transactionId: rec.TransactionId, penaltyId, amount,
+      penaltyAmount: amount,
+      transactionRef: refResult.recordset[0]?.ReferenceNumber || null,
+      clientName: names.clientName || null,
+      responsibleEmployeeName: names.responsibleEmployeeName || null,
       message: 'سُجّل الجزاء مرتبطًا بأمر الصيانة وبانتظار اعتماد صاحب التوقيع في شاشة الجزاءات.',
     };
   });
@@ -1636,9 +1678,12 @@ async function dueOrders(todayIso) {
     .query(`
       SELECT m.MaintenanceId AS maintenanceId, m.TransactionId AS transactionId,
              m.IssueDescription AS issueDescription, m.DueDate AS dueDate,
-             t.ReferenceNumber AS transactionRef
+             t.ReferenceNumber AS transactionRef,
+             COALESCE(party.PartyName, txParty.PartyName) AS clientName
       FROM DeliveryMaintenanceItems m
       INNER JOIN Transactions t ON t.TransactionID = m.TransactionId
+      LEFT JOIN Parties party ON party.PartyID = m.PartyId
+      LEFT JOIN Parties txParty ON txParty.PartyID = t.PartyID
       WHERE m.IsVoided = 0 AND m.DueDate IS NOT NULL
         AND m.DueDate <= DATEADD(day, 2, @today)
         AND m.Status NOT IN ('Redelivered', 'ClosedByReplacement', 'ClosedByCredit', 'Cancelled')

@@ -242,3 +242,65 @@ test('خطة الصيانة: إنشاؤها للإنتاج والمصنع ومس
   assert.equal(perms.canViewPlan(auth('Sales')), true);
   assert.equal(perms.canViewPlan(auth('Account')), false);
 });
+
+test('إشعارات الإنشاء: الحسابات والمصنع بجهة التكلفة، والإنتاج وHrOperation بالجزاء، باسم العميل', () => {
+  const groups = logic.creationNotifications({
+    maintenanceId: 42, clientName: 'أحمد العميل', transactionId: 7,
+    transactionRef: 'INV-7', dueDate: '2027-01-05',
+    costBearer: null, responsibleEmployeeName: null, penaltyAmount: null,
+  });
+  assert.deepEqual(groups[0].roles, ['AccountManager', 'FactoryManager']);
+  assert.match(groups[0].message, /أحمد العميل/);
+  assert.match(groups[0].message, /جهة تحمّل التكلفة: لم تُحدد بعد/);
+  assert.deepEqual(groups[1].roles, ['ProductionManager', 'HrOperation']);
+  assert.match(groups[1].message, /أحمد العميل/);
+  assert.match(groups[1].message, /لا جزاء متسبب مسجل حتى الآن/);
+  assert.deepEqual(groups[2].roles, ['DeliveryOfficer']);
+
+  const decided = logic.creationNotifications({
+    maintenanceId: 43, clientName: 'سارة', transactionId: 8,
+    transactionRef: 'INV-8', dueDate: '2027-01-06',
+    costBearer: 'Company', responsibleEmployeeName: 'محمود المتسبب',
+    penaltyAmount: 1500,
+  }, { fromComplaint: true });
+  assert.equal(decided[0].title, 'أمر صيانة جديد من شكوى');
+  assert.match(decided[0].message, /جهة تحمّل التكلفة: على الشركة/);
+  assert.match(decided[1].message, /جزاء المتسبب محمود المتسبب: 1,500\.00 ج\.م/);
+});
+
+test('إشعارا تحديد جهة التكلفة وحسم الجزاء لصاحبيهما باسم العميل', () => {
+  const bearer = logic.bearerNotification({
+    maintenanceId: 42, clientName: 'أحمد العميل', transactionId: 7,
+    transactionRef: 'INV-7', costBearer: 'Client',
+  });
+  assert.deepEqual(bearer.roles, ['AccountManager', 'FactoryManager']);
+  assert.match(bearer.message, /أحمد العميل/);
+  assert.match(bearer.message, /جهة تحمّل التكلفة على العميل/);
+
+  const penalty = logic.penaltyNotification({
+    maintenanceId: 42, clientName: 'أحمد العميل', transactionId: 7,
+    transactionRef: 'INV-7', amount: 750,
+    responsibleEmployeeName: 'محمود المتسبب',
+  });
+  assert.deepEqual(penalty.roles,
+    ['HrManager', 'ProductionManager', 'HrOperation']);
+  assert.match(penalty.message, /أحمد العميل/);
+  assert.match(penalty.message, /جزاء المتسبب محمود المتسبب: 750\.00 ج\.م/);
+});
+
+test('HrOperation يعرض الصيانة فقط ليفتح إشعاره: لا إنشاء ولا انتقال ولا مبالغ', () => {
+  const hr = auth('HrOperation');
+  assert.equal(perms.canView(hr), true);
+  assert.equal(perms.canCreateOrder(hr), false);
+  assert.equal(perms.canTransition(hr), false);
+  assert.equal(perms.canSetBearer(hr), false);
+  assert.equal(perms.canDecidePenalty(hr), false);
+  assert.equal(perms.canSeeRepairCost(hr), false);
+  assert.equal(perms.canSeeSalesAmounts(hr), false);
+  const actions = logic.orderActions(hr, {
+    status: 'Pending', source: 'Direct', costBearer: 'Company',
+    quoteStatus: null, maintenanceInvoiceId: null, penaltyId: null,
+    penaltyDecision: null,
+  });
+  assert.equal(Object.values(actions).some(Boolean), false);
+});

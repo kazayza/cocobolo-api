@@ -74,12 +74,15 @@ const FIXED_STAGES = [
 // frmDeliveryMaintenance:View عرض فقط بذاتها: لا تنشئ ولا تنقل ولا
 // تحسم؛ و:Edit هي مطالبة الانتقالات/الإنشاء كما في بلازور.
 const perms = {
+  // HrOperation متلقّي متابعة الصيانة: عرض فقط ليفتح الأمر من
+  // إشعاره، بلا إنشاء/انتقال/حسم وبلا مبالغ (الحجب أدناه).
   canView: (a) => policy.roles.admin(a)
     || policy.roles.accountManager(a)
     || policy.roles.productionManager(a)
     || policy.roles.factoryManager(a)
     || policy.roles.deliveryOfficer(a)
     || policy.roles.hrManager(a)
+    || policy.roles.hrOperation(a)
     || policy.roles.sales(a)
     || policy.hasClaim(a, 'frmDeliveryMaintenance:View'),
   canTransition: (a) => policy.roles.admin(a)
@@ -410,6 +413,84 @@ function penaltyTargetMonth(now = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+// ─── إشعارات إنشاء الصيانة (بيومى) ───────────────────────────
+// عند الإنشاء: مدير الحسابات ومدير المصنع بجهة تحمّل التكلفة،
+// ومدير الإنتاج وHrOperation بجزاء المتسبب إن وجد، وكلها باسم
+// العميل. جهة التكلفة والجزاء يُحسمان بعد الإنشاء في هذا النظام،
+// فتُذكر حالتهما وقت الإنشاء صراحة، ويصل إشعار ثانٍ لصاحبيهما
+// عند تحديدهما (bearerNotification/penaltyNotification).
+// مسؤول التسليمات متلقٍّ قائم من بلازور فيبقى برسالة عامة.
+function moneyText(value) {
+  return Number(value).toLocaleString('en-US', { minimumFractionDigits: 2 });
+}
+function clientLabel(row) {
+  return String(row?.clientName || '').trim() || 'عميل غير مسمى';
+}
+function invoiceLabel(row) {
+  return row?.transactionRef || `#${row?.transactionId}`;
+}
+function bearerText(row) {
+  return row?.costBearer
+    ? (BEARERS[row.costBearer] || row.costBearer)
+    : 'لم تُحدد بعد';
+}
+function penaltyText(row) {
+  const amount = Number(row?.penaltyAmount ?? row?.amount) || 0;
+  const responsible = String(row?.responsibleEmployeeName || '').trim();
+  if (amount > 0) {
+    return `جزاء المتسبب${responsible ? ` ${responsible}` : ''}: ${moneyText(amount)} ج.م`;
+  }
+  if (responsible) return `المتسبب ${responsible}، ولم يُحسم جزاؤه بعد`;
+  return 'لا جزاء متسبب مسجل حتى الآن';
+}
+
+function creationNotifications(row, { fromComplaint = false } = {}) {
+  const title = fromComplaint ? 'أمر صيانة جديد من شكوى' : 'أمر صيانة جديد';
+  const base = `أُنشئ أمر صيانة #${row.maintenanceId} للعميل ${clientLabel(row)}`
+    + ` على الفاتورة ${invoiceLabel(row)}`
+    + (fromComplaint && row.complaintId ? ` من الشكوى #${row.complaintId}` : '')
+    + (row.dueDate ? ` — موعد الحل ${slashDate(row.dueDate)}` : '')
+    + '.';
+  return [
+    {
+      roles: ['AccountManager', 'FactoryManager'],
+      title,
+      message: `${base} جهة تحمّل التكلفة: ${bearerText(row)}.`,
+    },
+    {
+      roles: ['ProductionManager', HR_OPERATION_ROLE],
+      title,
+      message: `${base} ${penaltyText(row)}.`,
+    },
+    {
+      roles: ['DeliveryOfficer'],
+      title,
+      message: base,
+    },
+  ];
+}
+
+function bearerNotification(row) {
+  return {
+    roles: ['AccountManager', 'FactoryManager'],
+    title: 'تحديد جهة تحمّل تكلفة الصيانة',
+    message: `أمر صيانة #${row.maintenanceId} للعميل ${clientLabel(row)}`
+      + ` على الفاتورة ${invoiceLabel(row)}: جهة تحمّل التكلفة ${bearerText(row)}.`,
+  };
+}
+
+function penaltyNotification(row) {
+  return {
+    // مدير الموارد صاحب اعتماد الجزاء القائم، وبيومى أضاف
+    // مدير الإنتاج وHrOperation بجزاء المتسبب.
+    roles: ['HrManager', 'ProductionManager', HR_OPERATION_ROLE],
+    title: 'جزاء صيانة بانتظار الاعتماد',
+    message: `أمر صيانة #${row.maintenanceId} للعميل ${clientLabel(row)}`
+      + ` على الفاتورة ${invoiceLabel(row)}: ${penaltyText(row)}`
+      + ' وبانتظار اعتماد صاحب التوقيع.',
+  };
+}
+
 // تطبيع بحث العميل: حرفان على الأقل كما في بلازور.
 function clientSearchTerm(term) {
   const t = String(term || '').trim();
@@ -446,4 +527,7 @@ module.exports = {
   stageApprovalDecision,
   penaltyTargetMonth,
   clientSearchTerm,
+  creationNotifications,
+  bearerNotification,
+  penaltyNotification,
 };

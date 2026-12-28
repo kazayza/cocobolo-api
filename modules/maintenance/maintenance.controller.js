@@ -18,15 +18,27 @@ async function notifyRoles(data, roles) {
   }
 }
 
-function orderNotification(req, title, message, transactionId) {
+// الربط برقم أمر الصيانة نفسه (لا رقم الفاتورة) حتى يفتح الضغط
+// الصيانة نفسها ولو تعددت أوامر الفاتورة الواحدة؛ إشعارات الويب
+// القديمة برقم الفاتورة ما تزال تُحل في التطبيق بالمطابقة.
+function orderNotification(req, title, message, maintenanceId) {
   return {
     title,
     message,
     createdBy: req.auth.username,
     formName: logic.FORM,
-    relatedTable: 'Transactions',
-    relatedId: transactionId,
+    relatedTable: 'DeliveryMaintenanceItems',
+    relatedId: maintenanceId,
   };
+}
+
+async function notifyGroups(req, row, groups) {
+  for (const group of groups) {
+    await notifyRoles(
+      orderNotification(req, group.title, group.message, row.maintenanceId),
+      group.roles,
+    );
+  }
 }
 
 function handle(res, error, fallback) {
@@ -96,15 +108,8 @@ async function employeeOptions(req, res) {
 async function createFromComplaint(req, res) {
   try {
     const row = await queries.createFromComplaint(req.body || {}, req.auth);
-    await notifyRoles(
-      orderNotification(
-        req,
-        'أمر صيانة جديد من شكوى',
-        `أُنشئ أمر صيانة #${row.maintenanceId} من الشكوى #${row.complaintId} على الفاتورة ${row.transactionRef || `#${row.transactionId}`}.`,
-        row.transactionId,
-      ),
-      ['ProductionManager', 'FactoryManager', 'DeliveryOfficer', HR],
-    );
+    await notifyGroups(req, row,
+      logic.creationNotifications(row, { fromComplaint: true }));
     return res.status(201).json({ success: true, message: row.message, data: row });
   } catch (error) {
     return handle(res, error, 'فشل إنشاء أمر الصيانة');
@@ -114,15 +119,7 @@ async function createFromComplaint(req, res) {
 async function createOrder(req, res) {
   try {
     const row = await queries.createBySelection(req.body || {}, req.auth);
-    await notifyRoles(
-      orderNotification(
-        req,
-        'أمر صيانة جديد',
-        `أُنشئ أمر صيانة #${row.maintenanceId} على الفاتورة ${row.transactionRef || `#${row.transactionId}`} — موعد الحل ${logic.slashDate(row.dueDate)}.`,
-        row.transactionId,
-      ),
-      ['ProductionManager', 'FactoryManager', 'DeliveryOfficer', HR],
-    );
+    await notifyGroups(req, row, logic.creationNotifications(row));
     return res.status(201).json({ success: true, message: row.message, data: row });
   } catch (error) {
     return handle(res, error, 'فشل إنشاء أمر الصيانة');
@@ -141,7 +138,7 @@ function transition(action) {
             req,
             'بند جاهز لإعادة التسليم',
             `أمر الصيانة #${row.maintenanceId} أصبح جاهزًا لإعادة التسليم.`,
-            row.transactionId,
+            row.maintenanceId,
           ),
           ['DeliveryOfficer', HR],
         );
@@ -152,7 +149,7 @@ function transition(action) {
             req,
             'تعذّر إصلاح بند صيانة',
             `أمر الصيانة #${row.maintenanceId}: تعذّر الإصلاح وبانتظار قرار استبدال أو ردّ نهائي.`,
-            row.transactionId,
+            row.maintenanceId,
           ),
           ['ProductionManager', 'FactoryManager', HR],
         );
@@ -167,6 +164,7 @@ function transition(action) {
 async function setBearer(req, res) {
   try {
     const row = await queries.setBearer(req.params.id, req.body || {}, req.auth);
+    await notifyGroups(req, row, [logic.bearerNotification(row)]);
     return res.json({ success: true, message: row.message, data: row });
   } catch (error) {
     return handle(res, error, 'فشل تحديد متحمّل التكلفة');
@@ -199,7 +197,7 @@ async function setQuote(req, res) {
         req,
         'عرض سعر صيانة بانتظار موافقة العميل',
         `أمر الصيانة #${row.maintenanceId}: عرض السعر ${row.quoteAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })} ج.م بانتظار موافقة العميل.`,
-        row.transactionId,
+        row.maintenanceId,
       ),
       ['SalesManager', 'Sales'],
     );
@@ -218,7 +216,7 @@ async function decideQuote(req, res) {
           req,
           'وافق العميل على عرض سعر الصيانة',
           `أمر الصيانة #${row.maintenanceId}: وافق العميل، وصدرت فاتورة الصيانة. يمكن بدء الإصلاح.`,
-          row.transactionId,
+          row.maintenanceId,
         ),
         ['ProductionManager', 'FactoryManager', 'AccountManager'],
       );
@@ -242,15 +240,7 @@ async function decidePenalty(req, res) {
   try {
     const row = await queries.decidePenalty(req.params.id, req.body || {}, req.auth);
     if (!row.waived) {
-      await notifyRoles(
-        orderNotification(
-          req,
-          'جزاء صيانة بانتظار الاعتماد',
-          `أمر الصيانة #${row.maintenanceId}: سُجّل جزاء ${row.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })} ج.م على المتسبب وبانتظار اعتماد صاحب التوقيع.`,
-          row.transactionId,
-        ),
-        ['HrManager', 'ProductionManager', HR],
-      );
+      await notifyGroups(req, row, [logic.penaltyNotification(row)]);
     }
     return res.json({ success: true, message: row.message, data: row });
   } catch (error) {
@@ -266,7 +256,7 @@ async function closeOrder(req, res) {
         req,
         'سُلّمت الصيانة للعميل وأُغلق الأمر',
         `أمر الصيانة #${row.maintenanceId} سُلّم للعميل وأُغلق.`,
-        row.transactionId,
+        row.maintenanceId,
       ),
       ['AccountManager', 'Sales', 'DeliveryOfficer'],
     );

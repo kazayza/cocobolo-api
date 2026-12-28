@@ -46,12 +46,12 @@ async function runDaily(todayIso) {
     if (overdue) {
       const lateDays = Math.round((today - due) / 86400000);
       title = '🚨 تصعيد: أمر صيانة تجاوز موعد الحل';
-      message = `أمر صيانة #${order.maintenanceId} على الفاتورة ${invoiceRef} تجاوز موعد الحل ${logic.slashDate(due)} بمتأخر ${lateDays} يوم ولم يُغلق بعد.\nالعيب: ${order.issueDescription}`;
+      message = `أمر صيانة #${order.maintenanceId} للعميل ${order.clientName || 'عميل غير مسمى'} على الفاتورة ${invoiceRef} تجاوز موعد الحل ${logic.slashDate(due)} بمتأخر ${lateDays} يوم ولم يُغلق بعد.\nالعيب: ${order.issueDescription}`;
       roles = ['GeneralManager', 'AccountManager', 'ProductionManager',
         'FactoryManager', 'DeliveryOfficer', logic.HR_OPERATION_ROLE];
     } else {
       title = '⏰ تذكير: موعد حل صيانة يقترب';
-      message = `أمر صيانة #${order.maintenanceId} على الفاتورة ${invoiceRef} موعد حله ${logic.slashDate(due)}.\nالعيب: ${order.issueDescription}`;
+      message = `أمر صيانة #${order.maintenanceId} للعميل ${order.clientName || 'عميل غير مسمى'} على الفاتورة ${invoiceRef} موعد حله ${logic.slashDate(due)}.\nالعيب: ${order.issueDescription}`;
       roles = ['ProductionManager', 'FactoryManager', 'DeliveryOfficer',
         logic.HR_OPERATION_ROLE];
     }
@@ -62,8 +62,8 @@ async function runDaily(todayIso) {
           message,
           createdBy: 'system',
           formName: logic.FORM,
-          relatedTable: 'Transactions',
-          relatedId: order.transactionId,
+          relatedTable: 'DeliveryMaintenanceItems',
+          relatedId: order.maintenanceId,
         }, role);
       } catch (error) {
         console.error(`maintenance deadline notify ${role}:`, error.message);
