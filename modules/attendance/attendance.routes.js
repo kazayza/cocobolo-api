@@ -42,6 +42,8 @@ router.get('/biometric/:biometricCode', attendanceController.getBiometricLogs);
 router.get('/exemptions/:biometricCode', attendanceController.getExemptions);
 
 router.post('/exemptions', attendanceController.createExemption);
+// تعديل طلب قائم — نفس بوابات الإنشاء داخل المتحكم
+router.put('/exemptions/:id', attendanceController.updateExemption);
 // اعتماد / رفض استثناء (مديرو الإعفاءات فقط — الحارس داخل المتحكم)
 // POST /api/attendance/exemptions/:id/approve | /reject
 router.post('/exemptions/:id/approve', attendanceController.approveExemption);

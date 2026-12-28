@@ -511,6 +511,122 @@ async function createExemption(req, res) {
   }
 }
 
+// تعديل طلب قائم — نفس حقول وبوابات الإنشاء: الموظف يعدّل طلبه هو
+// وهو قيد الاعتماد فقط (إذن/انصراف مبكر بالساعات حتمًا، بلا خصم أو
+// ملاحظات من عنده)، وصاحب بوابة الإضافة لغيره أو الاعتماد/التعديل
+// يعدّل ضمن نطاقه. الحالة والمعتمِد لا يتغيران بالتعديل؛ المعتمد
+// يُعاد انعكاسه على الحضور، والمرفوض لا يُعدَّل (يُنشأ طلب جديد).
+async function updateExemption(req, res) {
+  try {
+    const body = req.body || {};
+    if (!body.exemptionDate || !body.reasonCode) {
+      return errorResponse(res, 'بيانات الطلب غير مكتملة', 400);
+    }
+    if (!EXEMPTION_TYPES.includes(String(body.reasonCode).trim())) {
+      return errorResponse(res, 'نوع الطلب يجب أن يكون: إذن، مأمورية، مهمة رسمية، أو انصراف مبكر.', 400);
+    }
+    const id = parseInt(req.params.id, 10);
+    const existing = await attendanceQueries.getExemptionById(id);
+    if (!existing) return errorResponse(res, 'الطلب غير موجود.', 404);
+    const status = attendanceQueries.inferExemptionStatus(existing);
+    if (status === 'Rejected') {
+      return errorResponse(res, 'لا يمكن تعديل طلب مرفوض. أنشئ طلبًا جديدًا.', 400);
+    }
+
+    const canAddForOthers = canAddExemptionForOthers(req.auth);
+    const canApprove = canApproveExemptions(req.auth);
+    const ownEmployee = await attendanceQueries.getOwnEmployeeForUser(req.auth.userId);
+    const isOwn = !!ownEmployee
+      && Number(existing.BioEmployeeID) === Number(ownEmployee.BioEmployeeID);
+    const managerEdit = canAddForOthers || canApprove;
+    if (!managerEdit && !(isOwn && status === 'Pending')) {
+      return errorResponse(res, 'ليس لديك صلاحية تعديل هذا الطلب.', 403);
+    }
+
+    // المستهدف: صاحب بوابة الإضافة لغيره وحده يغيّر الموظف؛ غيره
+    // يبقى موظف الطلب القائم كما هو.
+    let employee = null;
+    if (canAddForOthers && body.employeeId
+      && Number(body.employeeId) !== Number(existing.EmployeeID)) {
+      employee = await attendanceQueries.getEmployeeForExemption(Number(body.employeeId));
+      if (!employee) return errorResponse(res, 'الموظف غير موجود.', 400);
+      if (!employee.BioEmployeeID) {
+        return errorResponse(res, 'الموظف ليس لديه كود بصمة.', 400);
+      }
+    } else if (existing.EmployeeID) {
+      employee = await attendanceQueries.getEmployeeForExemption(existing.EmployeeID);
+    }
+    const bioEmployeeId = employee?.BioEmployeeID || existing.BioEmployeeID;
+    const employeeId = employee?.EmployeeID || existing.EmployeeID;
+
+    const selfHourly = !managerEdit
+      && ['إذن', 'انصراف مبكر'].includes(String(body.reasonCode).trim());
+    const isFullDay = selfHourly ? false : body.isFullDay !== false;
+    if (!isFullDay && !(Number(body.hours) > 0)) {
+      return errorResponse(res, 'يرجى تحديد عدد الساعات للطلب الجزئي.', 400);
+    }
+
+    const duplicate = await attendanceQueries.findDuplicateExemption(
+      bioEmployeeId, body.exemptionDate, id,
+    );
+    if (duplicate) {
+      return errorResponse(res, 'يوجد طلب مسجل بالفعل لهذا الموظف في هذا اليوم.', 400);
+    }
+
+    const shift = employeeId
+      ? await attendanceQueries.getCurrentShiftOffDays(employeeId, body.exemptionDate)
+      : null;
+    if (shift) {
+      const dayOfWeek = new Date(body.exemptionDate).getDay();
+      const offDays = [shift.OffDay1, shift.OffDay2].filter((d) => d != null).map(Number);
+      if (offDays.includes(dayOfWeek)) {
+        return errorResponse(res, 'هذا اليوم هو راحة أسبوعية للموظف - لا حاجة لطلب.', 400);
+      }
+    }
+
+    const updated = await attendanceQueries.updateExemption(id, {
+      bioEmployeeId,
+      employeeId,
+      exemptionDate: body.exemptionDate,
+      reasonCode: body.reasonCode,
+      description: body.description || null,
+      isFullDay,
+      hours: body.hours,
+      // الخصم والملاحظات لبوابة الإدارة فقط؛ تعديل الموظف لطلبه
+      // يُبقي قيمتيهما القائمتين كما هما.
+      isDeducted: managerEdit ? body.isDeducted : existing.IsDeducted,
+      notes: managerEdit ? (body.notes || null) : existing.Notes,
+    });
+
+    if (status === 'Approved') {
+      const moved = Number(existing.BioEmployeeID) !== Number(bioEmployeeId)
+        || String(existing.ExemptionDate).slice(0, 10)
+          !== String(body.exemptionDate).slice(0, 10);
+      if (moved) {
+        await attendanceQueries.deleteLinkedExemptionAttendance(existing);
+      }
+      await attendanceQueries.applyExemptionAttendance(updated);
+    }
+
+    if (!managerEdit && status === 'Pending') {
+      await notifyExemptionManagers(req, {
+        title: 'تم تعديل طلب في الأذونات والإجازات',
+        message: `عدّل الموظف ${ownEmployee?.FullName || req.auth.username} طلب ${body.reasonCode} بتاريخ ${exemptionDateText(body.exemptionDate)} وهو الآن قيد الاعتماد.`,
+        exemptionId: id,
+      });
+    }
+
+    return res.json({
+      success: true,
+      exemptionId: id,
+      status,
+      message: 'تم حفظ تعديلات الطلب بنجاح.',
+    });
+  } catch (err) {
+    return errorResponse(res, 'فشل تعديل الطلب', 500, err.message);
+  }
+}
+
 // اعتماد إعفاء — مرآة ApproveExemptionAsync:2175 مع حراس الحالة النهائية
 async function approveExemption(req, res) {
   try {
@@ -609,11 +725,14 @@ async function getExemptionsList(req, res) {
           : null,
       employeeId: req.query.employeeId ? Number(req.query.employeeId) : null,
     };
-    if (!canViewAllExemptions(req.auth)) {
+    // قائمة واحدة بنطاق صلاحية: غير صاحب العرض الكامل طلباته فقط،
+    // وصاحب النطاق يضيّقها لطلباته هو بـ scope=mine (فرض خادمي).
+    if (!canViewAllExemptions(req.auth) || req.query.scope === 'mine') {
       const ownBio = await attendanceQueries.getBioCodeByUserId(req.auth.userId);
       if (!ownBio) return errorResponse(res, 'لا توجد صلاحية لعرض الأذونات والإجازات.', 403);
       filters.bioEmployeeId = ownBio;
       delete filters.employeeName;
+      delete filters.employeeId;
     }
     const data = await attendanceQueries.getAllExemptions(filters);
     return res.json(data.map((row) => ({
@@ -1115,6 +1234,7 @@ module.exports = {
   getBiometricLogs,
   getExemptions,
   createExemption,
+  updateExemption,
   approveExemption,
   rejectExemption,
   getCalendar,

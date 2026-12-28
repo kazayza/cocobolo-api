@@ -324,6 +324,65 @@ async function createExemption(data) {
   };
 }
 
+// تعديل طلب قائم — نفس حقول الإنشاء؛ الحالة والمعتمِد والمنشئ
+// لا يتغيرون هنا (القرار منفصل باعتماد/رفض كما في الإنشاء).
+async function updateExemption(id, data) {
+  const pool = await connectDB();
+  const isDeducted = data.isDeducted != null ? data.isDeducted : defaultIsDeducted(data.reasonCode);
+  const isFullDay = data.isFullDay !== false;
+  await pool.request()
+    .input('id', sql.Int, id)
+    .input('bioEmployeeId', sql.Int, data.bioEmployeeId)
+    .input('employeeId', sql.Int, data.employeeId || null)
+    .input('exemptionDate', sql.DateTime, data.exemptionDate)
+    .input('reasonCode', sql.NVarChar(100), data.reasonCode)
+    .input('description', sql.NVarChar(sql.MAX), data.description || null)
+    .input('isFullDay', sql.Bit, isFullDay)
+    .input('hours', sql.Decimal(5, 2), isFullDay ? null : (data.hours || null))
+    .input('isDeducted', sql.Bit, isDeducted)
+    .input('notes', sql.NVarChar(500), data.notes || null)
+    .query(`
+      UPDATE DailyExemptions
+      SET BioEmployeeID = @bioEmployeeId,
+          EmployeeID = @employeeId,
+          ExemptionDate = @exemptionDate,
+          ReasonCode = @reasonCode,
+          Description = @description,
+          IsFullDay = @isFullDay,
+          Hours = @hours,
+          IsDeducted = @isDeducted,
+          Notes = @notes
+      WHERE ExemptionID = @id
+    `);
+  return {
+    ExemptionID: id,
+    BioEmployeeID: data.bioEmployeeId,
+    EmployeeID: data.employeeId || null,
+    ExemptionDate: data.exemptionDate,
+    ReasonCode: data.reasonCode,
+    IsDeducted: isDeducted,
+  };
+}
+
+// حذف سجل الحضور المرتبط بطلب معتمد (نفس بصمة وتاريخ وحالة من
+// حالات الطلب الثلاث) — يُستخدم عند حذف الطلب أو نقل تاريخه/موظفه.
+async function deleteLinkedExemptionAttendance(exemption) {
+  const pool = await connectDB();
+  await pool.request()
+    .input('bioCode', sql.Int, exemption.BioEmployeeID)
+    .input('exemptionDate', sql.Date, exemption.ExemptionDate)
+    .query(`
+      DELETE FROM Attendance
+      WHERE AttendanceID = (
+        SELECT TOP 1 AttendanceID FROM Attendance
+        WHERE BiometricCode = @bioCode
+          AND CAST(LogDate AS DATE) = CAST(@exemptionDate AS DATE)
+          AND Status IN (N'مأمورية', N'إذن', N'خروج مبكر')
+      )
+    `);
+  return true;
+}
+
 async function getExemptionById(id) {
   const pool = await connectDB();
   const result = await pool.request()
@@ -537,18 +596,7 @@ async function getAllExemptions(filters = {}) {
 async function deleteExemption(id, exemption) {
   const pool = await connectDB();
   if (exemption && inferExemptionStatus(exemption) === 'Approved') {
-    await pool.request()
-      .input('bioCode', sql.Int, exemption.BioEmployeeID)
-      .input('exemptionDate', sql.Date, exemption.ExemptionDate)
-      .query(`
-        DELETE FROM Attendance
-        WHERE AttendanceID = (
-          SELECT TOP 1 AttendanceID FROM Attendance
-          WHERE BiometricCode = @bioCode
-            AND CAST(LogDate AS DATE) = CAST(@exemptionDate AS DATE)
-            AND Status IN (N'مأمورية', N'إذن', N'خروج مبكر')
-        )
-      `);
+    await deleteLinkedExemptionAttendance(exemption);
   }
   await pool.request()
     .input('id', sql.Int, id)
@@ -600,17 +648,19 @@ async function getOwnEmployeeForUser(userId) {
 
 // فحص التكرار — مرآة CreateExemptionAsync: استثناء قائم لنفس البصمة
 // واليوم بحالة غير «مرفوض» (الصفوف القديمة بلا حالة تُعد قائمة).
-async function findDuplicateExemption(bioCode, exemptionDate) {
+async function findDuplicateExemption(bioCode, exemptionDate, excludeId = null) {
   const pool = await connectDB();
   const result = await pool.request()
     .input('bioCode', sql.Int, bioCode)
     .input('exemptionDate', sql.Date, exemptionDate)
+    .input('excludeId', sql.Int, excludeId)
     .query(`
       SELECT TOP 1 ExemptionID
       FROM DailyExemptions
       WHERE BioEmployeeID = @bioCode
         AND CAST(ExemptionDate AS DATE) = CAST(@exemptionDate AS DATE)
         AND (Status IS NULL OR Status <> N'Rejected')
+        AND (@excludeId IS NULL OR ExemptionID <> @excludeId)
     `);
   return result.recordset[0] || null;
 }
@@ -1406,6 +1456,8 @@ module.exports = {
   getBiometricLogs,
   getDailyExemptions,
   createExemption,
+  updateExemption,
+  deleteLinkedExemptionAttendance,
   getExemptionById,
   setExemptionDecision,
   applyExemptionAttendance,
