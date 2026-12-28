@@ -194,8 +194,10 @@ function sampleData() {
       costByItem: { 2: 4500 },
       penalties: {
         3: {
-          penaltyType: 'Days', daysCount: 1, fixedAmount: null,
-          computedAmount: 300, status: 'Pending',
+          employeeId: 12, penaltyType: 'Days', daysCount: 1,
+          fixedAmount: null, computedAmount: 300, status: 'Pending',
+          targetMonth: '2026-12', reason: 'عيب تصنيع في السرير',
+          createdAt: '2026-12-16', approvedAt: null,
         },
       },
       tx: {
@@ -286,10 +288,14 @@ test('المبيعات في المركز: لا خامات ولا ربحية وت
     'stages', 'delays', 'load', 'maintenance', 'samples',
   ]);
   const maintenance = report(center, 'maintenance');
-  assert.equal(maintenance.rows[0].cells[9], 'محجوبة');
-  assert.equal(maintenance.rows[0].cells[10], 'محجوب');
-  assert.equal(maintenance.rows[0].cells[11], 'محجوب');
-  assert.equal(maintenance.rows[0].cells[12], 'محجوبة');
+  assert.equal(maintenance.rows[0].cells[4], 'عيب تصنيع');
+  assert.equal(maintenance.rows[0].cells[9], '2026/12/15');
+  assert.equal(maintenance.rows[0].cells[11], 'محجوبة');
+  assert.equal(maintenance.rows[0].cells[12], 'محجوب');
+  assert.equal(maintenance.rows[0].cells[13], 'محجوب');
+  assert.equal(maintenance.rows[0].cells[14], 'محجوبة');
+  assert.equal(maintenance.rows[0].detail, null);
+  assert.equal(JSON.stringify(maintenance).includes('عيب تصنيع في السرير'), false);
   assert.match(maintenance.indicator, /التكلفة محجوبة/);
   const samples = report(center, 'samples');
   assert.equal(samples.rows[0].cells[8], 'محجوب');
@@ -326,10 +332,19 @@ test('مدير الموارد: جزاء ومتسبب ظاهرين والتكلف
   assert.equal(center.showDashboard, false);
   assert.deepEqual(center.reports.map((r) => r.key), ['maintenance']);
   const row = report(center, 'maintenance').rows[0];
-  assert.equal(row.cells[9], 'محجوبة');
-  assert.equal(row.cells[10], 'المتسبب');
-  assert.equal(row.cells[11], '1 يوم');
-  assert.equal(row.cells[12], 'Pending');
+  assert.equal(row.cells[11], 'محجوبة');
+  assert.equal(row.cells[12], 'المتسبب');
+  assert.equal(row.cells[13], '1 يوم');
+  assert.equal(row.cells[14], 'بانتظار الاعتماد');
+  assert.equal(row.detail.responsible, 'المتسبب');
+  assert.equal(row.detail.decision, 'جزاء على المتسبب');
+  assert.equal(row.detail.type, 'أيام');
+  assert.equal(row.detail.daysCount, '1');
+  assert.equal(row.detail.computedAmount, '300');
+  assert.equal(row.detail.status, 'بانتظار الاعتماد');
+  assert.equal(row.detail.reason, 'عيب تصنيع في السرير');
+  assert.equal(row.detail.targetMonth, '2026-12');
+  assert.equal(row.detail.createdAt, '2026/12/16');
 });
 
 test('مدير الإنتاج: تكلفة صيانة ظاهرة ولا تقرير خامات', () => {
@@ -338,7 +353,7 @@ test('مدير الإنتاج: تكلفة صيانة ظاهرة ولا تقري�
   );
   assert.equal(report(center, 'materials'), undefined);
   const maintenance = report(center, 'maintenance');
-  assert.equal(maintenance.rows[0].cells[9], '4,500');
+  assert.equal(maintenance.rows[0].cells[11], '4,500');
   assert.match(maintenance.indicator, /على الشركة: 1 أوامر بتكلفة 4,500/);
 });
 
@@ -516,4 +531,23 @@ test('إدارة المراحل: قيم سالبة أو كسرية أو حقل �
     logic.stageSettingDecision(auth('Admin'), 1, 'standardDays', 2.5).ok,
     false,
   );
+});
+
+test('بحث الصيانة: المتسبب وسبب الجزاء لا يُكشفان بالبحث لغير أصحابهما', () => {
+  const byResponsible = { ...FILTER, search: 'المتسبب' };
+  const sales = logic.buildCenter(auth('Sales'), sampleData(), byResponsible, TODAY);
+  assert.equal(report(sales, 'maintenance').rows.length, 0);
+  const hr = logic.buildCenter(auth('HrManager'), sampleData(), byResponsible, TODAY);
+  assert.equal(report(hr, 'maintenance').rows.length, 1);
+  const byReason = { ...FILTER, search: 'عيب تصنيع' };
+  const salesByReason = logic.buildCenter(auth('Sales'), sampleData(), byReason, TODAY);
+  assert.equal(report(salesByReason, 'maintenance').rows.length, 1);
+});
+
+test('بحث تشغيلي: إنتاجية المراحل وعبء الأقسام يفلتران بالبحث', () => {
+  const center = logic.buildCenter(
+    auth('Admin'), sampleData(), { ...FILTER, search: 'دهانات' }, TODAY,
+  );
+  assert.ok(report(center, 'stages').rows.every((r) => r.cells[0] === 'دهانات'));
+  assert.ok(report(center, 'load').rows.every((r) => r.cells[0] === 'دهانات'));
 });

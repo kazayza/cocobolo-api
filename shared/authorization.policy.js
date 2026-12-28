@@ -743,12 +743,19 @@ const employeePenalties = {
     || roles.generalManager(a)
     || roles.accountManager(a)
     || roles.productionManager(a),
-  // رؤية الكل في القوائم: الأدوار الأربعة + مدير الموارد البشرية.
+  // رؤية الكل في القوائم: الأدوار الأربعة + مدير الموارد البشرية
+  // + عمليات الموارد البشرية (بيومى): HrOperation يرى كل الجزاءات
+  // عرضًا فقط — لا اعتماد ولا رفض ولا تعديل/إلغاء ولا إنشاء، ولو
+  // حمل مطالبة توقيع مباشر أو كان مديرًا مباشرًا/منشئًا للصف.
   canViewAll: (a) => roles.admin(a)
     || roles.generalManager(a)
     || roles.accountManager(a)
     || roles.productionManager(a)
-    || roles.hrManager(a),
+    || roles.hrManager(a)
+    || roles.hrOperation(a),
+  // مشاهد فقط بحكم الدور: يُفرض في متحكم الجزاءات على كل مسار
+  // كتابة (إنشاء/اعتماد/رفض/إلغاء/محاكاة) قبل أي بوابة أخرى.
+  isReadOnlyViewer: (a) => roles.hrOperation(a),
   // ── «التوقيع المباشر» (frm_EmployeePenalties:DirectSign) ──────────
   // حقيقة نظام المطالبات (موثقة في الدراسة §١.٣/§١.٤): المطالبات تُبنى
   // لكل طلب في core/auth.middleware.js من UserPermissions ⨝ Permissions

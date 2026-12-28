@@ -52,9 +52,20 @@ async function notifyUsernames(usernames, { title, message, createdBy, relatedId
   }
 }
 
+// بوابة المشاهد فقط (HrOperation — بند بيومى): يرى كل الجزاءات،
+// ولا يعتمد ولا يرفض ولا يعدّل/يلغي ولا ينشئ — تُفحص قبل بوابات
+// التوقيع المباشر والمدير المباشر والمنشئ حتى لا تتجاوزها مطالبة
+// ممنوحة لشخصه أو علاقة بيانات. ترجع true إن كُتب الرد (403).
+function rejectReadOnlyViewer(req, res) {
+  if (!policies.employeePenalties.isReadOnlyViewer(req.auth)) return false;
+  errorResponse(res, 'دور عمليات الموارد البشرية يعرض الجزاءات فقط ولا يعتمد أو يرفض أو يعدّل.', 403);
+  return true;
+}
+
 // إنشاء جزاء — POST /api/employee-penalties
 async function create(req, res) {
   try {
+    if (rejectReadOnlyViewer(req, res)) return undefined;
     const body = req.body || {};
     const employeeId = Number(body.employeeId);
     if (!Number.isInteger(employeeId) || employeeId <= 0) {
@@ -245,6 +256,7 @@ async function loadPenalty(req, res) {
 // (ولو كان الموقع منشئ الجزاء نفسه) — قاعدة صانع/مدقق جديدة بالنظام.
 async function approve(req, res) {
   try {
+    if (rejectReadOnlyViewer(req, res)) return undefined;
     const row = await loadPenalty(req, res);
     if (!row) return undefined;
     if (Number(row.CreatedBy) === Number(req.auth.userId)) {
@@ -309,6 +321,7 @@ async function approve(req, res) {
 // كما هو في Reason ولا يُستبدل ولا يُلحق به شيء في هذه المرحلة.
 async function reject(req, res) {
   try {
+    if (rejectReadOnlyViewer(req, res)) return undefined;
     const row = await loadPenalty(req, res);
     if (!row) return undefined;
     if (Number(row.CreatedBy) === Number(req.auth.userId)) {
@@ -347,6 +360,7 @@ async function reject(req, res) {
 // راتبًا محفوظًا (Applied)؛ ومن الحالات Pending/Approved فقط.
 async function cancel(req, res) {
   try {
+    if (rejectReadOnlyViewer(req, res)) return undefined;
     const row = await loadPenalty(req, res);
     if (!row) return undefined;
     if (row.Status === 'Applied') {
@@ -373,9 +387,39 @@ async function cancel(req, res) {
   }
 }
 
+// جزاء واحد بعينه — GET /api/employee-penalties/:id
+// مسار فتح إشعار الجزاء على الجزاء نفسه: صاحب التوقيع المباشر
+// بالمطالبة قد لا يظهر له الصف في القائمة العامة (نطاقها مرؤوسوه
+// وما أنشأه)، فيُجلب الصف مباشرة ببوابة رؤية صريحة: رؤية الكل
+// (ومنها HrOperation عرضًا فقط) أو الموظف نفسه أو مديره المباشر
+// أو منشئ الصف أو حامل مطالبة التوقيع المباشر.
+async function getById(req, res) {
+  try {
+    const row = await loadPenalty(req, res);
+    if (!row) return undefined;
+    const myEmployeeId = req.auth.employeeId;
+    const visible = policies.employeePenalties.canViewAll(req.auth)
+      || policies.employeePenalties.hasDirectSignClaim(req.auth)
+      || Number(row.CreatedBy) === Number(req.auth.userId)
+      || (myEmployeeId != null && Number(myEmployeeId) === Number(row.EmployeeID))
+      || (myEmployeeId != null && row.DirectManagerID != null
+        && Number(myEmployeeId) === Number(row.DirectManagerID));
+    if (!visible) {
+      return errorResponse(res, 'غير مصرح لك بعرض هذا الجزاء.', 403);
+    }
+    return res.json({ success: true, data: row });
+  } catch (err) {
+    console.error('employee-penalties.getById:', err);
+    return errorResponse(res, 'فشل تحميل الجزاء', 500, err.message);
+  }
+}
+
 // محاكاة قيمة اليوم — GET /api/employee-penalties/preview?employeeId=&month=&days=
 async function preview(req, res) {
   try {
+    // المحاكاة جزء من مسار الإنشاء وتكشف قيمة يوم الموظف:
+    // المشاهد فقط لا يستخدمها.
+    if (rejectReadOnlyViewer(req, res)) return undefined;
     const employeeId = Number(req.query.employeeId);
     if (!Number.isInteger(employeeId) || employeeId <= 0) {
       return errorResponse(res, 'معرف الموظف مطلوب ويجب أن يكون رقمًا صحيحًا موجبًا.', 400);
@@ -414,6 +458,7 @@ module.exports = {
   list,
   listPending,
   getByEmployee,
+  getById,
   approve,
   reject,
   cancel,

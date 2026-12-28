@@ -119,6 +119,85 @@ async function notifyOverrun(pool, auth, executionOrderId, stage) {
   }
 }
 
+
+// إشعار مسؤولي المراحل التالية بعد انتهاء مرحلة (أو اكتمال
+// اعتماداتها): التالية ببوابة السابقات نفسها من منطق نقي، ولكل
+// مرحلة إشعارها بمواعيدها. فشل الإشعار لا يُسقط الإجراء نفسه.
+async function notifyNextStages(pool, auth, stage, ctx, ready = false) {
+  try {
+    const stages = await queries.stagesOfPlans(pool, [stage.planId]);
+    const [dependencies, modes] = await Promise.all([
+      queries.dependenciesByStage(pool, stages.map((x) => x.stageId)),
+      queries.startModes(pool, stage.planId),
+    ]);
+    const next = logic.nextStagesAfter(
+      stage, stages, dependencies, modes, ctx.isMaintenance,
+    );
+    if (next.length === 0) return [];
+    const usernames = await queries.usernamesOfUsers(
+      pool, next.map((x) => x.workerUserId),
+    );
+    for (const candidate of next) {
+      await sendNotices(logic.notifyNextStage({
+        executionOrderId: stage.executionOrderId,
+        planId: stage.planId,
+        isMaintenance: ctx.isMaintenance,
+        maintenanceId: stage.maintenanceId,
+        finishedStageName: stage.stageName,
+        nextStage: candidate,
+        workerUsername: usernames.get(Number(candidate.workerUserId)) || null,
+        ready,
+      }), auth.username, candidate.stageId);
+    }
+    return next.map((x) => ({
+      stageId: x.stageId, stageName: x.stageName,
+    }));
+  } catch (err) {
+    console.error('manufacturing next stage notices:', err.message);
+    return [];
+  }
+}
+
+// سجل تغيير مواعيد مرحلة في Audit_Log الموجود (نفس جدول سجل
+// اعتماد أمر التنفيذ وتعيين مهندسه) داخل معاملة التغيير نفسها:
+// من غيّر ومتى والمواعيد قبل وبعد وسبب الترحيل، بلا جدول جديد.
+async function insertStageDateAudit(transaction, {
+  stage, oldStart, oldEnd, newStart, newEnd, cause, deltaDays,
+  requestId, reason, requestedBy, actor, executionOrderId,
+}) {
+  await transaction.request()
+    .input('stageKey', sql.NVarChar(200), String(stage.stageId))
+    .input('oldData', sql.NVarChar(sql.MAX), JSON.stringify({
+      StageId: Number(stage.stageId),
+      StageName: stage.stageName,
+      PlannedStart: logic.isoDate(oldStart),
+      PlannedEnd: logic.isoDate(oldEnd),
+      DatesSetBy: stage.datesSetBy || null,
+      DatesSetAt: logic.isoDateTime(stage.datesSetAt),
+    }))
+    .input('newData', sql.NVarChar(sql.MAX), JSON.stringify({
+      StageId: Number(stage.stageId),
+      StageName: stage.stageName,
+      PlanId: Number(stage.planId),
+      ExecutionOrderId: executionOrderId ?? null,
+      PlannedStart: logic.isoDate(newStart),
+      PlannedEnd: logic.isoDate(newEnd),
+      Cause: cause,
+      DeltaDays: deltaDays,
+      DateChangeRequestId: requestId,
+      Reason: reason || null,
+      RequestedBy: requestedBy || null,
+      ChangedBy: actor,
+    }))
+    .input('actor', sql.NVarChar(100), actor)
+    .query(`INSERT INTO [dbo].[Audit_Log]
+              (TableName, ActionType, PrimaryKeyValue, OldData, NewData,
+               ActionDate, LoginName, AppName, AccessUserName)
+            VALUES (N'ProductionStages', N'StageDatesChanged', @stageKey,
+                    @oldData, @newData, GETDATE(), @actor,
+                    N'COCOBOLO Flutter', @actor)`);
+}
+
 // ─── تشكيل الردود ────────────────────────────────────────────
 function shapeSubStages(subStages) {
   return (subStages || []).map((sub) => ({
@@ -883,8 +962,11 @@ async function completeStage(req, res) {
         (name) => name.toLowerCase() !== String(auth.username || '').toLowerCase(),
       ),
     }), auth.username, stageId);
+    // إشعار مسؤول المرحلة التالية بانتهاء سابقتها ومواعيد مرحلته.
+    const nextStages = await notifyNextStages(pool, auth, stage, ctx);
     return ok(res, {
       stage: await shapeOneStage(pool, auth, stageId),
+      nextStages,
     }, ctx.isMaintenance
       ? `انتهت مرحلة «${stage.stageName}» وبانتظار الاعتماد.`
       : `انتهت مرحلة ${stage.stageName}. بانتظار الاعتمادات الأربعة.`);
@@ -958,6 +1040,13 @@ async function approveStage(req, res) {
         stageName: stage.stageName,
       }), auth.username, stageId);
     }
+    // اكتمال الاعتمادات بهذا الاعتماد: إشعار مسؤول التالية أنها
+    // أصبحت قابلة للبدء (بوابة السابقات فتحت باكتمال سابقتها).
+    const fresh = await queries.getStageContext(pool, stageId);
+    let nextStages = [];
+    if (fresh && logic.fullyClosed(fresh, ctx.isMaintenance)) {
+      nextStages = await notifyNextStages(pool, auth, fresh, ctx, true);
+    }
     const messages = ctx.isMaintenance ? {
       factory: 'سُجّل الاعتماد.',
       production: 'سُجّل الاعتماد.',
@@ -971,7 +1060,7 @@ async function approveStage(req, res) {
         ? 'تم الاعتماد بدل الجودة. اعتماد مدير المصنع ضغطة مستقلة.'
         : `تم اعتماد جودة ${stage.stageName}.`,
     };
-    return ok(res, { stage: await shapeOneStage(pool, auth, stageId) }, messages[kind]);
+    return ok(res, { stage: await shapeOneStage(pool, auth, stageId), nextStages }, messages[kind]);
   } catch (err) {
     console.error('manufacturing approveStage:', err);
     return fail(res, 500, 'تعذر تسجيل الاعتماد.');
@@ -1073,6 +1162,8 @@ async function listDateChangeRequests(req, res) {
         reason: row.reason,
         requestedBy: row.requestedBy,
         requestedAt: logic.isoDateTime(row.requestedAt),
+        decidedBy: row.decidedBy || null,
+        decidedAt: logic.isoDateTime(row.decidedAt),
         status: row.status,
       })),
     });
@@ -1109,6 +1200,63 @@ async function decideDateChange(req, res) {
 
     const oldStart = stage.plannedStart;
     const oldEnd = stage.plannedEnd;
+    const actor = actorName(auth);
+    // خطة الترحيل كاملة قبل المعاملة: المرتبطة بطريقة بدء تتحرك
+    // محترمة طريقتها، وباقي اللاحقة غير البادئة تُرحَّل بنفس فرق
+    // نهاية المرحلة، وتابعو النجارة عبر الاعتماديات ولو لم يكونوا
+    // لاحقين بالترتيب. الجارية والمنتهية لا تُمسّ أبدًا.
+    let plan = null;
+    if (approve) {
+      const newStart = logic.dateOnly(request.newStart);
+      const newEnd = logic.dateOnly(request.newEnd);
+      const duration = logic.inclusiveDays(newStart, newEnd);
+      const deltaDays = logic.dateDeltaDays(oldStart, oldEnd, newStart, newEnd);
+      const planStages = await queries.stagesOfPlans(pool, [stage.planId]);
+      const oldById = new Map(planStages.map((x) => [Number(x.stageId), x]));
+      const updatedStages = planStages.map((x) => (
+        Number(x.stageId) === Number(stage.stageId)
+          ? { ...x, plannedStart: newStart, plannedEnd: newEnd, durationDays: duration }
+          : x
+      ));
+      const modes = await queries.startModes(pool, stage.planId);
+      const moved = [];
+      const movedIds = new Set([Number(stage.stageId)]);
+      const addMoved = (list, cause) => {
+        for (const item of list) {
+          if (movedIds.has(Number(item.stageId))) continue;
+          movedIds.add(Number(item.stageId));
+          moved.push({ ...item, cause });
+        }
+      };
+      addMoved(
+        logic.cascadeDependents(updatedStages, modes),
+        'LinkedCascade',
+      );
+      addMoved(
+        logic.shiftSubsequentStages(updatedStages, stage.stageId, deltaDays),
+        'SubsequentShift',
+      );
+      if (logic.isCarpentryStage(stage)) {
+        const dependencies = await queries.stageDependencies(
+          pool, planStages.map((x) => x.stageId),
+        );
+        addMoved(
+          logic.shiftFollowers(
+            updatedStages, dependencies, stage.stageId, oldEnd, newEnd,
+          ),
+          'CarpentryFollower',
+        );
+      }
+      const [carpentryLinesReady, carpentrySubStagesReady] = await Promise.all([
+        queries.tableReady(pool, 'ProductionCarpentryLines'),
+        queries.tableReady(pool, 'ProductionCarpentrySubStages'),
+      ]);
+      plan = {
+        newStart, newEnd, duration, deltaDays, planStages, oldById,
+        moved, carpentryLinesReady, carpentrySubStagesReady,
+      };
+    }
+
     const changedStages = [];
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
@@ -1126,86 +1274,136 @@ async function decideDateChange(req, res) {
         return fail(res, 409, 'بُتّ في طلب تغيير التاريخ من قبل.');
       }
       if (approve) {
-        const newStart = logic.dateOnly(request.newStart);
-        const newEnd = logic.dateOnly(request.newEnd);
-        const duration = logic.inclusiveDays(newStart, newEnd);
-        await transaction.request()
+        const {
+          newStart, newEnd, duration, deltaDays, oldById, moved,
+        } = plan;
+        // المرحلة نفسها بختم من غيّر ومتى، وبحارس مواعيدها القديمة
+        // حتى لا يُكتب فوق تغيير متزامن.
+        const mainUpdated = await transaction.request()
           .input('stageId', sql.Int, stage.stageId)
           .input('start', sql.Date, newStart)
           .input('end', sql.Date, newEnd)
           .input('duration', sql.Int, duration)
+          .input('oldStart', sql.Date, logic.dateOnly(oldStart))
+          .input('oldEnd', sql.Date, logic.dateOnly(oldEnd))
+          .input('by', sql.NVarChar(100), actor)
           .query(`
             UPDATE ProductionStages
-            SET PlannedStart = @start, PlannedEnd = @end, DurationDays = @duration
-            WHERE StageId = @stageId`);
-        changedStages.push({ ...stage, plannedStart: newStart, plannedEnd: newEnd, durationDays: duration });
+            SET PlannedStart = @start, PlannedEnd = @end,
+                DurationDays = @duration,
+                DatesSetBy = @by, DatesSetAt = GETDATE()
+            WHERE StageId = @stageId
+              AND ((@oldStart IS NULL AND PlannedStart IS NULL)
+                   OR PlannedStart = @oldStart)
+              AND ((@oldEnd IS NULL AND PlannedEnd IS NULL)
+                   OR PlannedEnd = @oldEnd)`);
+        if ((mainUpdated.rowsAffected?.[0] || 0) === 0) {
+          await transaction.rollback();
+          return fail(res, 409, 'تغيّرت مواعيد المرحلة أثناء الحفظ. حدّث الشاشة وحاول مرة أخرى.');
+        }
+        await insertStageDateAudit(transaction, {
+          stage, oldStart, oldEnd, newStart, newEnd,
+          cause: 'ApprovedDateChange', deltaDays,
+          requestId, reason: request.reason,
+          requestedBy: request.requestedBy, actor,
+          executionOrderId: stage.executionOrderId,
+        });
+        changedStages.push({
+          ...stage, plannedStart: newStart, plannedEnd: newEnd,
+          durationDays: duration, cause: 'ApprovedDateChange',
+          oldPlannedStart: oldStart, oldPlannedEnd: oldEnd,
+        });
 
-        // المراحل المرتبطة بطريقة بدء تتحرك محترمة طريقتها.
-        const planStages = await queries.stagesOfPlans(pool, [stage.planId]);
-        const updatedStages = planStages.map((s) => (
-          Number(s.stageId) === Number(stage.stageId)
-            ? { ...s, plannedStart: newStart, plannedEnd: newEnd, durationDays: duration }
-            : s
-        ));
-        const modes = await queries.startModes(pool, stage.planId);
-        const cascaded = logic.cascadeDependents(updatedStages, modes)
-          .filter((s) => Number(s.stageId) !== Number(stage.stageId));
-        for (const moved of cascaded) {
-          await transaction.request()
-            .input('stageId', sql.Int, moved.stageId)
-            .input('start', sql.Date, logic.dateOnly(moved.plannedStart))
-            .input('end', sql.Date, logic.dateOnly(moved.plannedEnd))
-            .input('duration', sql.Int, moved.durationDays)
-            .input('by', sql.NVarChar(100), actorName(auth))
+        for (const item of moved) {
+          const before = oldById.get(Number(item.stageId)) || item;
+          const itemDelta = logic.dateDeltaDays(
+            before.plannedStart, before.plannedEnd,
+            item.plannedStart, item.plannedEnd,
+          );
+          const updated = await transaction.request()
+            .input('stageId', sql.Int, item.stageId)
+            .input('start', sql.Date, logic.dateOnly(item.plannedStart))
+            .input('end', sql.Date, logic.dateOnly(item.plannedEnd))
+            .input('duration', sql.Int, item.durationDays)
+            .input('oldStart', sql.Date, logic.dateOnly(before.plannedStart))
+            .input('oldEnd', sql.Date, logic.dateOnly(before.plannedEnd))
+            .input('by', sql.NVarChar(100), actor)
             .query(`
               UPDATE ProductionStages
               SET PlannedStart = @start, PlannedEnd = @end,
-                  DurationDays = @duration, DatesSetBy = @by, DatesSetAt = GETDATE()
-              WHERE StageId = @stageId`);
-          changedStages.push(moved);
-        }
-
-        if (logic.isCarpentryStage(stage)) {
-          // صفوف توزيع النجارة داخل نافذتها الجديدة، وتابعوها عبر
-          // الاعتماديات ينزاحون بفرق النهاية (عدا من حرّكهم الربط).
-          if (await queries.tableReady(pool, 'ProductionCarpentryLines')) {
-            const lines = await transaction.request()
-              .input('stageId', sql.Int, stage.stageId)
-              .query(`
-                SELECT LineId AS lineId, DurationDays AS durationDays
-                FROM ProductionCarpentryLines WHERE StageId = @stageId`);
-            for (const line of lines.recordset) {
-              const lineDays = Math.min(
-                Math.max(1, Number(line.durationDays) || 1), duration,
-              );
+                  DurationDays = @duration,
+                  DatesSetBy = @by, DatesSetAt = GETDATE()
+              WHERE StageId = @stageId
+                AND Status = 'Pending' AND ActualStart IS NULL
+                AND ((@oldStart IS NULL AND PlannedStart IS NULL)
+                     OR PlannedStart = @oldStart)
+                AND ((@oldEnd IS NULL AND PlannedEnd IS NULL)
+                     OR PlannedEnd = @oldEnd)`);
+          if ((updated.rowsAffected?.[0] || 0) === 0) {
+            await transaction.rollback();
+            return fail(res, 409, `تغيّرت مرحلة ${item.stageName} أثناء الحفظ. حدّث الشاشة وحاول مرة أخرى.`);
+          }
+          await insertStageDateAudit(transaction, {
+            stage: before,
+            oldStart: before.plannedStart, oldEnd: before.plannedEnd,
+            newStart: item.plannedStart, newEnd: item.plannedEnd,
+            cause: item.cause, deltaDays: itemDelta,
+            requestId, reason: request.reason,
+            requestedBy: request.requestedBy, actor,
+            executionOrderId: stage.executionOrderId,
+          });
+          // فرعيتا النجارة وصفوف توزيعها لمرحلة نجارة مُرحَّلة
+          // ينزاحان بفرقها نفسه حتى لا تنفصل عن نافذتها.
+          if (logic.isCarpentryStage(item) && itemDelta !== 0) {
+            if (plan.carpentrySubStagesReady) {
               await transaction.request()
-                .input('lineId', sql.Int, line.lineId)
-                .input('start', sql.Date, newStart)
-                .input('end', sql.Date, logic.addDays(newStart, lineDays - 1))
+                .input('stageId', sql.Int, item.stageId)
+                .input('delta', sql.Int, itemDelta)
+                .query(`
+                  UPDATE ProductionCarpentrySubStages
+                  SET PlannedStart = DATEADD(DAY, @delta, PlannedStart),
+                      PlannedEnd = DATEADD(DAY, @delta, PlannedEnd)
+                  WHERE StageId = @stageId
+                    AND PlannedStart IS NOT NULL AND PlannedEnd IS NOT NULL`);
+            }
+            if (plan.carpentryLinesReady) {
+              await transaction.request()
+                .input('stageId', sql.Int, item.stageId)
+                .input('delta', sql.Int, itemDelta)
                 .query(`
                   UPDATE ProductionCarpentryLines
-                  SET PlannedStart = @start, PlannedEnd = @end
-                  WHERE LineId = @lineId`);
+                  SET PlannedStart = DATEADD(DAY, @delta, PlannedStart),
+                      PlannedEnd = DATEADD(DAY, @delta, PlannedEnd)
+                  WHERE StageId = @stageId
+                    AND PlannedStart IS NOT NULL AND PlannedEnd IS NOT NULL`);
             }
           }
-          const dependencies = await queries.stageDependencies(
-            pool, planStages.map((s) => s.stageId),
-          );
-          const cascadedIds = new Set(cascaded.map((s) => Number(s.stageId)));
-          const shifted = logic.shiftFollowers(
-            updatedStages, dependencies, stage.stageId, oldEnd, newEnd,
-          ).filter((s) => !cascadedIds.has(Number(s.stageId)));
-          for (const moved of shifted) {
+          changedStages.push({
+            ...item,
+            oldPlannedStart: before.plannedStart,
+            oldPlannedEnd: before.plannedEnd,
+          });
+        }
+
+        if (logic.isCarpentryStage(stage) && plan.carpentryLinesReady) {
+          // صفوف توزيع النجارة داخل نافذتها الجديدة كما كانت.
+          const lines = await transaction.request()
+            .input('stageId', sql.Int, stage.stageId)
+            .query(`
+              SELECT LineId AS lineId, DurationDays AS durationDays
+              FROM ProductionCarpentryLines WHERE StageId = @stageId`);
+          for (const line of lines.recordset) {
+            const lineDays = Math.min(
+              Math.max(1, Number(line.durationDays) || 1), duration,
+            );
             await transaction.request()
-              .input('stageId', sql.Int, moved.stageId)
-              .input('start', sql.Date, logic.dateOnly(moved.plannedStart))
-              .input('end', sql.Date, logic.dateOnly(moved.plannedEnd))
-              .input('duration', sql.Int, moved.durationDays)
+              .input('lineId', sql.Int, line.lineId)
+              .input('start', sql.Date, newStart)
+              .input('end', sql.Date, logic.addDays(newStart, lineDays - 1))
               .query(`
-                UPDATE ProductionStages
-                SET PlannedStart = @start, PlannedEnd = @end, DurationDays = @duration
-                WHERE StageId = @stageId`);
-            changedStages.push(moved);
+                UPDATE ProductionCarpentryLines
+                SET PlannedStart = @start, PlannedEnd = @end
+                WHERE LineId = @lineId`);
           }
         }
       }
@@ -1215,9 +1413,37 @@ async function decideDateChange(req, res) {
       throw err;
     }
 
+    const shiftedStages = changedStages.slice(1).map((x) => ({
+      stageId: x.stageId,
+      stageName: x.stageName,
+      cause: x.cause,
+      oldStart: logic.isoDate(x.oldPlannedStart),
+      oldEnd: logic.isoDate(x.oldPlannedEnd),
+      newStart: logic.isoDate(x.plannedStart),
+      newEnd: logic.isoDate(x.plannedEnd),
+      datesSetBy: actor,
+    }));
     if (approve) {
       for (const changed of changedStages) {
         await notifyOverrun(pool, auth, stage.executionOrderId, changed);
+      }
+      // إشعار مسؤول كل مرحلة تغيّرت مواعيدها بمواعيدها قبل وبعد.
+      const usernames = await queries.usernamesOfUsers(
+        pool, changedStages.map((x) => x.workerUserId),
+      );
+      for (const changed of changedStages) {
+        await sendNotices(logic.notifyStageDatesChanged({
+          executionOrderId: stage.executionOrderId,
+          stageName: changed.stageName,
+          oldStart: changed.oldPlannedStart,
+          oldEnd: changed.oldPlannedEnd,
+          newStart: changed.plannedStart,
+          newEnd: changed.plannedEnd,
+          causeStageName: stage.stageName,
+          actorName: actor,
+          workerUsername: usernames.get(Number(changed.workerUserId)) || null,
+          isMain: Number(changed.stageId) === Number(stage.stageId),
+        }), auth.username, changed.stageId);
       }
     }
     await sendNotices(logic.notifyDateChangeDecision({
@@ -1226,10 +1452,29 @@ async function decideDateChange(req, res) {
       approve,
       requestedBy: request.requestedBy,
     }), auth.username, stage.stageId);
-    const decision = approve
-      ? 'تمت الموافقة وتحدّث تاريخ المرحلة.'
-      : 'رُفض الطلب. التاريخ القديم ما زال ساريًا.';
-    return ok(res, { requestId, status: approve ? 'Approved' : 'Rejected' }, decision);
+    let decision = 'رُفض الطلب. التاريخ القديم ما زال ساريًا.';
+    if (approve) {
+      decision = 'تمت الموافقة وتحدّث تاريخ المرحلة.';
+      if (shiftedStages.length > 0) {
+        decision += ` ورُحّلت ${shiftedStages.length} مرحلة لاحقة غير بادئة وأُشعر مسؤولوها.`;
+      }
+      const due = logic.dateOnly(stage.deliveryDate);
+      const beyond = due
+        ? shiftedStages.filter(
+          (x) => logic.dateOnly(x.newEnd) && logic.dateOnly(x.newEnd) > due,
+        ).length
+        : 0;
+      if (beyond > 0) {
+        decision += ` تنبيه: ${beyond} منها أصبحت نهايتها بعد تاريخ التنفيذ ${logic.slashDate(due)}.`;
+      }
+    }
+    return ok(res, {
+      requestId,
+      status: approve ? 'Approved' : 'Rejected',
+      deltaDays: approve ? plan.deltaDays : 0,
+      shiftedStages,
+      datesSetBy: approve ? actor : null,
+    }, decision);
   } catch (err) {
     console.error('manufacturing decideDateChange:', err);
     return fail(res, 500, 'تعذر البت في طلب تغيير التاريخ.');

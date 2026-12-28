@@ -260,9 +260,12 @@ async function loadMaintenance(pool, filter, gates, parties) {
       .map((m) => m.penaltyId);
     if (penaltyIds.length) {
       const penaltyRows = await rows(pool, `
-        SELECT Id AS id, PenaltyType AS penaltyType,
+        SELECT Id AS id, EmployeeID AS employeeId,
+               PenaltyType AS penaltyType,
                DaysCount AS daysCount, FixedAmount AS fixedAmount,
-               ComputedAmount AS computedAmount, Status AS status
+               ComputedAmount AS computedAmount, Status AS status,
+               TargetMonth AS targetMonth, Reason AS reason,
+               CreatedAt AS createdAt, ApprovedAt AS approvedAt
         FROM EmployeePenalties WHERE Id IN (${intList(penaltyIds)})`);
       penalties = Object.fromEntries(penaltyRows.map((p) => [p.id, p]));
     }

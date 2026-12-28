@@ -241,12 +241,13 @@ test('ملاءمة التواريخ: النهاية بعد البداية ولا
 });
 
 test('تسلسل المراحل المرتبطة: «بعد» تتبع النهاية و«مع» تتوازى واليدوية ثابتة', () => {
+  const pending = { status: 'Pending', actualStart: null };
   const stages = [
     stage({ stageId: 1, stageName: 'نجارة', plannedStart: '2026-12-01', plannedEnd: '2026-12-10', durationDays: 10 }),
-    stage({ stageId: 2, stageName: 'دهانات', plannedStart: '2026-12-05', plannedEnd: '2026-12-09', durationDays: 5 }),
-    stage({ stageId: 3, stageName: 'تنجيد', plannedStart: '2026-12-05', plannedEnd: '2026-12-07', durationDays: 3 }),
-    stage({ stageId: 4, stageName: 'تغليف', plannedStart: '2026-12-11', plannedEnd: '2026-12-12', durationDays: 2 }),
-    stage({ stageId: 5, stageName: 'جوده-بروفا', plannedStart: '2026-12-13', plannedEnd: '2026-12-13', durationDays: 1 }),
+    stage({ ...pending, stageId: 2, stageName: 'دهانات', plannedStart: '2026-12-05', plannedEnd: '2026-12-09', durationDays: 5 }),
+    stage({ ...pending, stageId: 3, stageName: 'تنجيد', plannedStart: '2026-12-05', plannedEnd: '2026-12-07', durationDays: 3 }),
+    stage({ ...pending, stageId: 4, stageName: 'تغليف', plannedStart: '2026-12-11', plannedEnd: '2026-12-12', durationDays: 2 }),
+    stage({ ...pending, stageId: 5, stageName: 'جوده-بروفا', plannedStart: '2026-12-13', plannedEnd: '2026-12-13', durationDays: 1 }),
   ];
   const modes = new Map([
     [2, { mode: 'After', refStageId: 1 }],
@@ -795,4 +796,144 @@ test('إبلاغ التعذر لمدير الإنتاج وعمليات المو�
   assert.match(maintenance[0].message, /^صيانة #2: دهان/);
   assert.equal(maintenance[0].formName, 'factory/maintenance-plans');
   assert.equal(maintenance[0].relatedId, 19);
+});
+
+// ═══════════════ بندا بيومى: التالية والترحيل ═══════════════
+
+test('المرحلة التالية: المتوازيتان بعد النجارة معًا، وما بعدهما لا يُشعَر قبل اكتمالهما', () => {
+  const approved = {
+    qualityStatus: 'Approved',
+    productionApprovedAt: '2026-12-01T10:00:00',
+    factoryApprovedAt: '2026-12-01T11:00:00',
+    executionApprovedAt: '2026-12-01T12:00:00',
+  };
+  const stages = [
+    stage({ stageId: 1, stageName: 'نجارة', sortOrder: 1, status: 'Done', ...approved }),
+    stage({ stageId: 2, stageName: 'دهانات', sortOrder: 2, status: 'Pending', actualStart: null }),
+    stage({ stageId: 3, stageName: 'تنجيد', sortOrder: 3, status: 'Pending', actualStart: null }),
+    stage({ stageId: 4, stageName: 'تغليف', sortOrder: 4, status: 'Pending', actualStart: null }),
+  ];
+  const afterCarpentry = logic.nextStagesAfter(stages[0], stages, null, null);
+  assert.deepEqual(afterCarpentry.map((x) => x.stageId), [2, 3]);
+
+  const paintDone = stages.map((x) => (x.stageId === 2
+    ? { ...x, status: 'Done', actualStart: '2026-12-02T09:00:00' }
+    : x));
+  // التغليف ممنوع بالتنجيد أيضًا فلا إشعار له عند انتهاء الدهانات.
+  assert.deepEqual(
+    logic.nextStagesAfter(paintDone[1], paintDone, null, null), [],
+  );
+
+  const bothDone = paintDone.map((x) => (x.stageId === 3
+    ? { ...x, status: 'Done', actualStart: '2026-12-02T09:00:00', ...approved }
+    : x));
+  assert.deepEqual(
+    logic.nextStagesAfter(bothDone[1], bothDone, null, null)
+      .map((x) => x.stageId),
+    [4],
+  );
+});
+
+test('المرحلة التالية: البدأت والمنتهية لا تُشعَر، والاعتماديات الصريحة تحكم', () => {
+  const stages = [
+    stage({ stageId: 1, stageName: 'نجارة', sortOrder: 1, status: 'Done' }),
+    stage({ stageId: 2, stageName: 'دهانات', sortOrder: 2, status: 'Started' }),
+    stage({ stageId: 3, stageName: 'تغليف', sortOrder: 3, status: 'Pending', actualStart: null }),
+  ];
+  const deps = new Map([[3, [1]]]);
+  assert.deepEqual(
+    logic.nextStagesAfter(stages[0], stages, deps, null).map((x) => x.stageId),
+    [3],
+  );
+});
+
+test('إشعار المرحلة التالية لمسؤولها بمواعيدها، وبلا مسؤول لمدير الإنتاج', () => {
+  const nextStage = stage({
+    stageId: 2, stageName: 'دهانات',
+    plannedStart: '2026-12-11', plannedEnd: '2026-12-15',
+  });
+  const notice = logic.notifyNextStage({
+    executionOrderId: 92, planId: 7, finishedStageName: 'نجارة',
+    nextStage, workerUsername: 'paint1',
+  });
+  assert.deepEqual(notice[0].targets, ['paint1']);
+  assert.equal(notice[0].title, 'المرحلة التالية');
+  assert.match(notice[0].message, /انتهت مرحلة نجارة وبانتظار الاعتمادات، ومرحلتك التالية دهانات/);
+  assert.match(notice[0].message, /2026\/12\/11–2026\/12\/15/);
+  assert.equal(notice[0].relatedId, 92);
+
+  const ready = logic.notifyNextStage({
+    executionOrderId: 92, planId: 7, finishedStageName: 'نجارة',
+    nextStage, workerUsername: 'paint1', ready: true,
+  });
+  assert.equal(ready[0].title, 'مرحلتك جاهزة للبدء');
+
+  const unassigned = logic.notifyNextStage({
+    executionOrderId: 92, planId: 7, finishedStageName: 'نجارة',
+    nextStage, workerUsername: null,
+  });
+  assert.deepEqual(unassigned[0].targets, ['ProductionManager']);
+  assert.match(unassigned[0].message, /بلا مسؤول مُسند/);
+});
+
+test('ترحيل اللاحقة غير البادئة بنفس الفرق: الجارية والمنتهية والسابقة وبلا مواعيد ثابتة', () => {
+  const stages = [
+    stage({ stageId: 1, stageName: 'نجارة', sortOrder: 1, status: 'Started', plannedStart: '2026-12-01', plannedEnd: '2026-12-10' }),
+    stage({ stageId: 2, stageName: 'دهانات', sortOrder: 2, status: 'Pending', actualStart: null, plannedStart: '2026-12-11', plannedEnd: '2026-12-15', durationDays: 5 }),
+    stage({ stageId: 3, stageName: 'تنجيد', sortOrder: 3, status: 'Started', plannedStart: '2026-12-11', plannedEnd: '2026-12-13' }),
+    stage({ stageId: 4, stageName: 'تغليف', sortOrder: 4, status: 'Done', plannedStart: '2026-12-16', plannedEnd: '2026-12-17' }),
+    stage({ stageId: 5, stageName: 'جوده-بروفا', sortOrder: 5, status: 'Pending', actualStart: null, plannedStart: null, plannedEnd: null }),
+    stage({ stageId: 6, stageName: 'تسليم', sortOrder: 6, status: 'Pending', actualStart: null, plannedStart: '2026-12-18', plannedEnd: '2026-12-18', durationDays: 1 }),
+  ];
+  const shifted = logic.shiftSubsequentStages(stages, 1, 3);
+  assert.deepEqual(shifted.map((x) => x.stageId), [2, 6]);
+  assert.equal(logic.isoDate(shifted[0].plannedStart), '2026-12-14');
+  assert.equal(logic.isoDate(shifted[0].plannedEnd), '2026-12-18');
+  assert.equal(logic.isoDate(shifted[0].oldPlannedStart), '2026-12-11');
+  assert.equal(shifted[0].durationDays, 5);
+  // فرق سالب يقدّم المواعيد، وصفر لا يحرّك شيئًا.
+  assert.equal(
+    logic.isoDate(logic.shiftSubsequentStages(stages, 1, -2)[0].plannedStart),
+    '2026-12-09',
+  );
+  assert.deepEqual(logic.shiftSubsequentStages(stages, 1, 0), []);
+});
+
+test('فرق التغيير بفرق النهاية، وتسلسل المرتبطة لا يمسّ من بدأت', () => {
+  assert.equal(
+    logic.dateDeltaDays('2026-12-01', '2026-12-10', '2026-12-01', '2026-12-13'),
+    3,
+  );
+  assert.equal(
+    logic.dateDeltaDays('2026-12-01', null, '2026-12-03', '2026-12-12'),
+    2,
+  );
+  const stages = [
+    stage({ stageId: 1, stageName: 'نجارة', plannedStart: '2026-12-01', plannedEnd: '2026-12-13', durationDays: 13 }),
+    stage({ stageId: 2, stageName: 'دهانات', status: 'Started', plannedStart: '2026-12-11', plannedEnd: '2026-12-15', durationDays: 5 }),
+    stage({ stageId: 3, stageName: 'تنجيد', status: 'Pending', actualStart: null, plannedStart: '2026-12-11', plannedEnd: '2026-12-13', durationDays: 3 }),
+  ];
+  const modes = new Map([
+    [2, { mode: 'After', refStageId: 1 }],
+    [3, { mode: 'After', refStageId: 1 }],
+  ]);
+  const changed = logic.cascadeDependents(stages, modes);
+  assert.deepEqual(changed.map((x) => x.stageId), [3]);
+  assert.equal(logic.isoDate(changed[0].plannedStart), '2026-12-14');
+});
+
+test('إشعار تغيّر مواعيد مرحلة لمسؤولها قبل وبعد وبمن غيّر', () => {
+  const notice = logic.notifyStageDatesChanged({
+    executionOrderId: 92, stageName: 'دهانات',
+    oldStart: '2026-12-11', oldEnd: '2026-12-15',
+    newStart: '2026-12-14', newEnd: '2026-12-18',
+    causeStageName: 'نجارة', actorName: 'مدير الإنتاج',
+    workerUsername: 'paint1',
+  });
+  assert.deepEqual(notice[0].targets, ['paint1']);
+  assert.match(notice[0].message, /أصبحت 2026\/12\/14–2026\/12\/18 بدل 2026\/12\/11–2026\/12\/15/);
+  assert.match(notice[0].message, /ترحيلًا مع تغيير موعد مرحلة نجارة بواسطة مدير الإنتاج/);
+  assert.deepEqual(logic.notifyStageDatesChanged({
+    executionOrderId: 92, stageName: 'دهانات', workerUsername: null,
+  }), []);
 });

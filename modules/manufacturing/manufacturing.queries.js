@@ -185,6 +185,27 @@ async function usernameOfUser(pool, userId) {
   return result.recordset[0]?.Username || null;
 }
 
+
+// أسماء مستخدمي مجموعة مسؤولي مراحل دفعة واحدة (لإشعارات
+// المرحلة التالية وترحيل المواعيد بلا استعلام لكل مرحلة).
+async function usernamesOfUsers(pool, userIds) {
+  const ids = [...new Set((userIds || []).map(Number).filter((id) => id > 0))];
+  const map = new Map();
+  if (ids.length === 0) return map;
+  const request = pool.request();
+  const names = ids.map((id, i) => {
+    request.input(`u${i}`, sql.Int, id);
+    return `@u${i}`;
+  });
+  const result = await request.query(`
+    SELECT UserID AS userId, Username AS username
+    FROM Users WHERE UserID IN (${names.join(',')})`);
+  for (const row of result.recordset) {
+    if (row.username) map.set(Number(row.userId), row.username);
+  }
+  return map;
+}
+
 // ─── مقعدا مهندس التصميم/التنفيذ (JobOrderReviewService) ─────
 // المعيّن على العميل في JobOrderEngineers، وإلا أصحاب الدور في فرع
 // الصفقة (آخر عرض سعر مقبول). الأسماء لا الأدوار.
@@ -1002,6 +1023,7 @@ module.exports = {
   tableReady,
   columnReady,
   usernameOfUser,
+  usernamesOfUsers,
   engineerRecipients,
   isEngineerSeat,
   engineerSeatParties,

@@ -73,6 +73,23 @@ test('employeePenalties: لا توسيع — المحاسب و AccountsManager �
   assert.equal(policies.employeePenalties.canCreateByRole(auth('ProductionManager')), true);
 });
 
+test('employeePenalties: HrOperation يرى الكل عرضًا فقط — لا إنشاء بالدور', () => {
+  // بند بيومى: رؤية كل الجزاءات لدور عمليات الموارد البشرية،
+  // وبوابة المشاهد فقط التي يفرضها المتحكم على الاعتماد/الرفض/
+  // الإلغاء/الإنشاء حتى مع مطالبة التوقيع المباشر.
+  assert.equal(policies.employeePenalties.canViewAll(auth('HrOperation')), true);
+  assert.equal(policies.employeePenalties.isReadOnlyViewer(auth('HrOperation')), true);
+  assert.equal(
+    policies.employeePenalties.isReadOnlyViewer(
+      auth('HrOperation', ['frm_EmployeePenaltiesDirectSign:View']),
+    ),
+    true,
+  );
+  assert.equal(policies.employeePenalties.canCreateByRole(auth('HrOperation')), false);
+  assert.equal(policies.employeePenalties.isReadOnlyViewer(auth('HrManager')), false);
+  assert.equal(policies.employeePenalties.isReadOnlyViewer(auth('Admin')), false);
+});
+
 
 test('alternatives: اقتراح/إضافة بديل للمصنع والأدمن والمحاسب ومدير الحسابات، ومدير المصنع خارجها', () => {
   for (const role of ['factory', 'Admin', 'Account', 'Accountant', 'AccountManager']) {

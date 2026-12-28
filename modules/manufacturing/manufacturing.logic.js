@@ -558,6 +558,9 @@ function cascadeDependents(stages, startModes) {
   for (let pass = 0; pass < stages.length; pass += 1) {
     let moved = false;
     for (const stage of byId.values()) {
+      // غير البادئة فقط: الجارية والمنتهية ومن سُجّل بدؤها لا
+      // تُحرَّك تواريخها قسرًا مهما تحركت مرجعيتها.
+      if (stage.status !== 'Pending' || stage.actualStart) continue;
       const mode = modeOf(stage.stageId);
       if (!mode || (mode.mode !== 'After' && mode.mode !== 'With')
         || !(Number(mode.refStageId) > 0)) continue;
@@ -637,6 +640,84 @@ function shiftFollowers(stages, dependencies, carpentryStageId, oldEnd, newEnd) 
     });
   }
   return result;
+}
+
+
+// فرق تغيير موعد مرحلة بالأيام: بفرق النهاية أساسًا (هو ما يحرّك
+// ما بعدها)، فإن غابت نهاية قديمة أو جديدة فبفرق البداية.
+function dateDeltaDays(oldStart, oldEnd, newStart, newEnd) {
+  const pair = (a, b) => {
+    const da = dateOnly(a);
+    const db = dateOnly(b);
+    return da && db ? Math.round((db.getTime() - da.getTime()) / 86400000) : null;
+  };
+  const byEnd = pair(oldEnd, newEnd);
+  if (byEnd != null) return byEnd;
+  return pair(oldStart, newStart) ?? 0;
+}
+
+// ترحيل المراحل اللاحقة غير البادئة بنفس فرق تغيير موعد مرحلة:
+// اللاحقة بترتيب الخطة (SortOrder ثم StageId)، وغير البادئة =
+// Pending بلا بدء فعلي مسجّل. من بلا مواعيد كاملة لا يُرحَّل (لا
+// موعد يُزاح). تُرجع نسخًا بمواعيدها الجديدة والقديمة معًا للسجل
+// والإشعار، والمدة ثابتة لأن الطرفين ينزاحان بالفرق نفسه.
+function shiftSubsequentStages(stages, changedStageId, deltaDays) {
+  const delta = Number(deltaDays) || 0;
+  if (delta === 0) return [];
+  const ordered = [...(stages || [])].sort(
+    (a, b) => (a.sortOrder - b.sortOrder) || (a.stageId - b.stageId),
+  );
+  const position = ordered.findIndex(
+    (x) => Number(x.stageId) === Number(changedStageId),
+  );
+  if (position < 0) return [];
+  const result = [];
+  for (const stage of ordered.slice(position + 1)) {
+    if (stage.status !== 'Pending' || stage.actualStart) continue;
+    if (!stage.plannedStart || !stage.plannedEnd) continue;
+    const plannedStart = addDays(stage.plannedStart, delta);
+    const plannedEnd = addDays(stage.plannedEnd, delta);
+    result.push({
+      ...stage,
+      oldPlannedStart: stage.plannedStart,
+      oldPlannedEnd: stage.plannedEnd,
+      plannedStart,
+      plannedEnd,
+      durationDays: inclusiveDays(plannedStart, plannedEnd),
+      deltaDays: delta,
+    });
+  }
+  return result;
+}
+
+// المراحل «التالية» بعد انتهاء مرحلة: غير البادئة التي لا يمنع
+// بدؤها إلا هذه المرحلة نفسها (انتهت وبانتظار الاعتمادات) —
+// ببوابة السابقات نفسها، فتشمل المتوازيتين (الدهان والتنجيد بعد
+// النجارة) ولا تُشعر مرحلة ما بعدهما قبل اكتمال كلتيهما، ولا
+// تُشعر من بدأت أو من لا علاقة لها بالمنتهية.
+function nextStagesAfter(completed, stages, dependencies, startModes, isMaintenance = false) {
+  if (!completed) return [];
+  const simulated = (stages || []).map((x) => (
+    Number(x.stageId) === Number(completed.stageId)
+      ? {
+        ...x,
+        status: 'Done',
+        qualityStatus: 'Pending',
+        productionApprovedAt: null,
+        factoryApprovedAt: null,
+        executionApprovedAt: null,
+      }
+      : x
+  ));
+  return simulated.filter((candidate) => {
+    if (Number(candidate.stageId) === Number(completed.stageId)) return false;
+    if (candidate.status !== 'Pending' || candidate.actualStart) return false;
+    const blockers = startBlockers(
+      candidate, simulated, dependencies, startModes, isMaintenance,
+    );
+    return blockers.length === 1
+      && Number(blockers[0].stageId) === Number(completed.stageId);
+  });
 }
 
 // ─── الخامات المتوقعة ────────────────────────────────────────
@@ -867,6 +948,55 @@ function notifyDateChangeDecision({ executionOrderId, stageName, approve, reques
   }];
 }
 
+
+// إشعار مسؤول المرحلة التالية عند انتهاء سابقتها: تنبيه استعداد
+// بمواعيد مرحلته، لا أمر بدء — البدء بعد اكتمال الاعتمادات
+// وبوابة السابقات. وعند اكتمال الاعتمادات (ready) يصله أنها
+// أصبحت قابلة للبدء. بلا مسؤول مُسند يصل مدير الإنتاج للتعيين.
+function notifyNextStage({
+  executionOrderId, planId, isMaintenance, maintenanceId,
+  finishedStageName, nextStage, workerUsername, ready = false,
+}) {
+  if (!nextStage) return [];
+  const number = isMaintenance
+    ? maintenanceLabel(maintenanceId)
+    : orderCode(executionOrderId);
+  const window = nextStage.plannedStart && nextStage.plannedEnd
+    ? ` مواعيدها ${slashDate(nextStage.plannedStart)}–${slashDate(nextStage.plannedEnd)}.`
+    : ' مواعيدها غير محددة بعد.';
+  const assigned = Boolean(workerUsername);
+  const message = ready
+    ? `${number}: اكتملت اعتمادات مرحلة ${finishedStageName}، ومرحلتك التالية ${nextStage.stageName} أصبحت قابلة للبدء من الخطة.${window}`
+    : `${number}: انتهت مرحلة ${finishedStageName} وبانتظار الاعتمادات، ومرحلتك التالية ${nextStage.stageName} تستعد لبدئها بعد اكتمال الاعتمادات.${window}`;
+  return [{
+    title: ready ? 'مرحلتك جاهزة للبدء' : 'المرحلة التالية',
+    message: assigned
+      ? message
+      : `${number}: انتهت مرحلة ${finishedStageName}، والمرحلة التالية ${nextStage.stageName} بلا مسؤول مُسند بعد.${window}`,
+    targets: assigned ? [workerUsername] : ['ProductionManager'],
+    ...planLink({ isMaintenance, planId, executionOrderId }),
+  }];
+}
+
+// إشعار مسؤول مرحلة تغيّرت مواعيدها بموافقة تغيير تاريخ: بمواعيدها
+// قبل وبعد وسبب الترحيل ومن غيّر، ويفتح الخطة مباشرة.
+function notifyStageDatesChanged({
+  executionOrderId, stageName, oldStart, oldEnd, newStart, newEnd,
+  causeStageName, actorName, workerUsername, isMain = false,
+}) {
+  if (!workerUsername) return [];
+  const number = orderCode(executionOrderId);
+  const cause = isMain
+    ? 'بموافقة طلب تغيير تاريخها'
+    : `ترحيلًا مع تغيير موعد مرحلة ${causeStageName}`;
+  return [{
+    title: 'تغيّر موعد مرحلتك',
+    message: `${number}: مواعيد مرحلة ${stageName} أصبحت ${slashDate(newStart)}–${slashDate(newEnd)} بدل ${slashDate(oldStart)}–${slashDate(oldEnd)}، ${cause} بواسطة ${actorName}.`,
+    targets: [workerUsername],
+    formName: FORM_PLANS, relatedTable: 'ExecutionOrders', relatedId: executionOrderId,
+  }];
+}
+
 function notifyMeetingDecision({ employeeName, clientName, approve, creatorUsername }) {
   if (!creatorUsername) return [];
   return [{
@@ -1074,6 +1204,9 @@ module.exports = {
   datesFit,
   cascadeDependents,
   shiftFollowers,
+  dateDeltaDays,
+  shiftSubsequentStages,
+  nextStagesAfter,
   canSeeMaterials,
   canEditStageMaterials,
   canEditMaterial,
@@ -1090,6 +1223,8 @@ module.exports = {
   imageNotices,
   notifyDateChangeRequest,
   notifyDateChangeDecision,
+  notifyNextStage,
+  notifyStageDatesChanged,
   notifyMeetingDecision,
   notifyMeetingApprovedWorkers,
   notifyMaterialRegistered,

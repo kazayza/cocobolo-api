@@ -24,6 +24,10 @@ router.get('/pending', penaltiesController.listPending);
 // GET /api/employee-penalties/employee/:id
 router.get('/employee/:id', penaltiesController.getByEmployee);
 
+// جزاء واحد بعينه (فتح إشعار الجزاء عليه؛ الرؤية داخل المتحكم)
+// GET /api/employee-penalties/:id
+router.get('/:id', penaltiesController.getById);
+
 // قائمة الجزاءات بمرشحات employeeId/status/month
 // GET /api/employee-penalties
 router.get('/', penaltiesController.list);

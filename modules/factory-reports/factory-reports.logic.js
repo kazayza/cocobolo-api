@@ -215,6 +215,18 @@ const MAINTENANCE_SOURCES = {
 
 const COST_BEARERS = { Company: 'على الشركة', Client: 'على العميل' };
 
+// مفردات الجزاء كما في وحدة جزاءات الموظفين: النوع أيام أو مبلغ،
+// والحالة من دورة الاعتماد نفسها، والقرار من أمر الصيانة.
+const PENALTY_TYPES = { Days: 'أيام', Amount: 'مبلغ' };
+const PENALTY_STATUSES = {
+  Pending: 'بانتظار الاعتماد',
+  Approved: 'معتمد',
+  Rejected: 'مرفوض',
+  Cancelled: 'ملغي',
+  Applied: 'مُطبَّق على الراتب',
+};
+const PENALTY_DECISIONS = { Penalty: 'جزاء على المتسبب', Waived: 'إعفاء' };
+
 const INVOICE_STATUSES = {
   Open: 'مفتوحة',
   PartiallyPaid: 'مدفوعة جزئياً',
@@ -673,7 +685,8 @@ function stageProductivityReport(ctx, stageMaxDays) {
       && matchFilter(s.workerName, f.responsible))
     .filter((s) => !f.status
       || stageStatusName(s, t) === f.status
-      || (f.status === 'متأخرة' && reportStageLate(s, t)));
+      || (f.status === 'متأخرة' && reportStageLate(s, t)))
+    .filter((s) => searchMatch(f.search, s.stageName, s.workerName));
 
   const report = {
     key: 'stages', title: 'إنتاجية كل مرحلة', restricted: false,
@@ -819,6 +832,7 @@ function departmentLoadReport(ctx) {
       - Math.min(...b[1].map((s) => num(s.sortOrder))));
   for (const [name, all] of groups) {
     if (!matchFilter(name, f.dept)) continue;
+    if (!searchMatch(f.search, name)) continue;
     const scoped = all.filter((s) => matchFilter(s.workerName, f.responsible));
     if (!scoped.length) continue;
     const upcoming = scoped.filter((s) => !stageDone(s) && s.plannedStart && s.plannedEnd
@@ -881,10 +895,11 @@ function maintenanceReport(ctx, data) {
 
   const report = {
     key: 'maintenance', title: 'الصيانة والجزاءات', restricted: true,
-    description: 'تكلفة صيانة الشركة شهريًا، وأكثر المتسببين وأسباب الخطأ.',
-    indicator: '', columns: ['أمر الصيانة', 'العميل', 'الفاتورة', 'المنتج', 'المصدر',
-      'متحمّل التكلفة', 'الحالة', 'مراحل الخطة', 'الموعد', 'التكلفة', 'المتسبب',
-      'الجزاء', 'حالة الجزاء'],
+    description: 'أوامر الصيانة بسبب الخطأ وموعدها، وتكلفة الشركة '
+      + 'وأكثر المتسببين وتفاصيل الجزاء لأصحابها.',
+    indicator: '', columns: ['أمر الصيانة', 'العميل', 'الفاتورة', 'المنتج',
+      'سبب الخطأ', 'المصدر', 'متحمّل التكلفة', 'الحالة', 'مراحل الخطة',
+      'تاريخ الإنشاء', 'الموعد', 'التكلفة', 'المتسبب', 'الجزاء', 'حالة الجزاء'],
     rows: [],
     deptOptions: distinctSorted(items.map((m) => nameOf(REASON_CLASSES, m.reasonClass))),
     responsibleOptions: canPenalty
@@ -903,25 +918,71 @@ function maintenanceReport(ctx, data) {
     if (canPenalty && !matchFilter(nameOfEmployee(m.responsibleEmployeeId), f.responsible)) continue;
     if (f.responsible && !canPenalty) continue;
     if (f.status && statusName !== f.status) continue;
-    if (!searchMatch(f.search, client, String(m.maintenanceId))) continue;
+    // البحث في الحقول التشغيلية الظاهرة للجميع فقط؛ المتسبب
+    // وسبب الجزاء لا يدخلان البحث إلا لصاحب تفاصيل الجزاء،
+    // فلا يتحول البحث إلى مسبار يكشف المحجوب، والتكلفة لا
+    // تُبحث أصلًا.
+    const penaltyForSearch = canPenalty && m.penaltyId != null
+      ? penalties[m.penaltyId] : null;
+    const invoiceForSearch = tx[m.transactionId];
+    if (!searchMatch(
+      f.search,
+      client,
+      String(m.maintenanceId),
+      invoiceForSearch
+        ? (String(invoiceForSearch.referenceNumber || '').trim()
+          || `#${invoiceForSearch.transactionId}`)
+        : null,
+      m.productId != null ? products[m.productId] : null,
+      nameOf(REASON_CLASSES, m.reasonClass),
+      statusName,
+      canPenalty ? nameOfEmployee(m.responsibleEmployeeId) : null,
+      canPenalty ? penaltyForSearch?.reason : null,
+    )) continue;
 
     const cost = costByItem[m.maintenanceId] != null
       ? costByItem[m.maintenanceId] : m.repairCost;
-    const penalty = canPenalty && m.penaltyId != null ? penalties[m.penaltyId] : null;
+    const penalty = penaltyForSearch;
     const invoice = tx[m.transactionId];
     report.rows.push({
       link: maintenanceLink(m.maintenanceId),
+      // تفاصيل الجزاء المنظمة لأصحابها فقط: لغيرهم null صراحة،
+      // فلا تصل الشاشة ولا التصدير أي قيمة جزاء أصلًا.
+      detail: canPenalty ? {
+        maintenanceId: m.maintenanceId,
+        reasonClass: nameOf(REASON_CLASSES, m.reasonClass) || '—',
+        responsible: nameOfEmployee(m.responsibleEmployeeId),
+        decision: m.penaltyDecision
+          ? nameOf(PENALTY_DECISIONS, m.penaltyDecision)
+          : 'لم يُحسم',
+        type: penalty ? nameOf(PENALTY_TYPES, penalty.penaltyType) : '—',
+        daysCount: penalty?.penaltyType === 'Days'
+          ? qty(penalty.daysCount) : '—',
+        fixedAmount: penalty?.fixedAmount != null
+          ? money(penalty.fixedAmount) : '—',
+        computedAmount: penalty?.computedAmount != null
+          ? money(penalty.computedAmount) : '—',
+        status: penalty
+          ? nameOf(PENALTY_STATUSES, penalty.status)
+          : (m.penaltyDecision === 'Waived' ? 'إعفاء' : 'لم يُحسم'),
+        reason: String(penalty?.reason || '').trim() || '—',
+        targetMonth: String(penalty?.targetMonth || '').trim() || '—',
+        createdAt: penalty ? slashDate(penalty.createdAt) : '—',
+        approvedAt: penalty ? slashDate(penalty.approvedAt) : '—',
+      } : null,
       cells: [
         `#${m.maintenanceId}`, client,
         invoice
           ? (String(invoice.referenceNumber || '').trim() || `#${invoice.transactionId}`)
           : '—',
         m.productId != null && products[m.productId] ? products[m.productId] : '—',
+        nameOf(REASON_CLASSES, m.reasonClass) || '—',
         nameOf(MAINTENANCE_SOURCES, m.source),
         String(m.costBearer || '').trim()
           ? nameOf(COST_BEARERS, m.costBearer) : 'لم يُحدد',
         statusName,
         stageProgress[m.maintenanceId] || 'لا خطة مراحل',
+        slashDate(m.createdAt),
         slashDate(m.dueDate),
         canCost ? money(cost) : 'محجوبة',
         canPenalty ? nameOfEmployee(m.responsibleEmployeeId) : 'محجوب',
@@ -932,7 +993,12 @@ function maintenanceReport(ctx, data) {
                 ? `${qty(penalty.daysCount)} يوم`
                 : money(penalty.computedAmount ?? penalty.fixedAmount))
           : 'محجوب',
-        canPenalty ? (penalty?.status || m.penaltyDecision || '—') : 'محجوبة',
+        canPenalty
+          ? (penalty
+            ? nameOf(PENALTY_STATUSES, penalty.status)
+            : (m.penaltyDecision
+              ? nameOf(PENALTY_DECISIONS, m.penaltyDecision) : '—'))
+          : 'محجوبة',
       ],
     });
   }
@@ -1647,5 +1713,8 @@ module.exports = {
   MAINTENANCE_STATUSES,
   MAINTENANCE_SOURCES,
   COST_BEARERS,
+  PENALTY_TYPES,
+  PENALTY_STATUSES,
+  PENALTY_DECISIONS,
   INVOICE_STATUSES,
 };
