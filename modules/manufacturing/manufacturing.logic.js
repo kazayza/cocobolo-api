@@ -661,9 +661,7 @@ function dateDeltaDays(oldStart, oldEnd, newStart, newEnd) {
 // Pending بلا بدء فعلي مسجّل. من بلا مواعيد كاملة لا يُرحَّل (لا
 // موعد يُزاح). تُرجع نسخًا بمواعيدها الجديدة والقديمة معًا للسجل
 // والإشعار، والمدة ثابتة لأن الطرفين ينزاحان بالفرق نفسه.
-function shiftSubsequentStages(stages, changedStageId, deltaDays) {
-  const delta = Number(deltaDays) || 0;
-  if (delta === 0) return [];
+function eligibleSubsequentStages(stages, changedStageId) {
   const ordered = [...(stages || [])].sort(
     (a, b) => (a.sortOrder - b.sortOrder) || (a.stageId - b.stageId),
   );
@@ -671,13 +669,19 @@ function shiftSubsequentStages(stages, changedStageId, deltaDays) {
     (x) => Number(x.stageId) === Number(changedStageId),
   );
   if (position < 0) return [];
-  const result = [];
-  for (const stage of ordered.slice(position + 1)) {
-    if (stage.status !== 'Pending' || stage.actualStart) continue;
-    if (!stage.plannedStart || !stage.plannedEnd) continue;
+  return ordered.slice(position + 1).filter(
+    (stage) => stage.status === 'Pending' && !stage.actualStart
+      && stage.plannedStart && stage.plannedEnd,
+  );
+}
+
+function shiftStagesByDelta(stages, deltaDays) {
+  const delta = Number(deltaDays) || 0;
+  if (delta === 0) return [];
+  return (stages || []).map((stage) => {
     const plannedStart = addDays(stage.plannedStart, delta);
     const plannedEnd = addDays(stage.plannedEnd, delta);
-    result.push({
+    return {
       ...stage,
       oldPlannedStart: stage.plannedStart,
       oldPlannedEnd: stage.plannedEnd,
@@ -685,9 +689,85 @@ function shiftSubsequentStages(stages, changedStageId, deltaDays) {
       plannedEnd,
       durationDays: inclusiveDays(plannedStart, plannedEnd),
       deltaDays: delta,
-    });
+    };
+  });
+}
+
+function shiftSubsequentStages(stages, changedStageId, deltaDays) {
+  return shiftStagesByDelta(
+    eligibleSubsequentStages(stages, changedStageId), deltaDays,
+  );
+}
+
+// تصحيح بيومى: لا ترحيل صامتًا أبدًا. اعتماد تغيير موعد مرحلة
+// يحتاج اختيارًا صريحًا واحدًا: كل اللاحقة غير البادئة، أو مراحل
+// محددة يختارها المستخدم من اللاحقة غير البادئة نفسها، أو عدم
+// ترحيل أي مرحلة لاحقة. غياب الاختيار أو اختيار مرحلة غير مؤهلة
+// يُرفض خادميًا ولا يُفسَّر ترحيلًا ضمنيًا.
+const SHIFT_MODES = ['all', 'selected', 'none'];
+
+function parseShiftChoice(body) {
+  const mode = String(body?.shiftMode || '').trim();
+  if (!SHIFT_MODES.includes(mode)) {
+    return {
+      ok: false,
+      message: 'اختر صراحة: ترحيل كل المراحل اللاحقة، أو مراحل محددة، أو عدم ترحيل أي مرحلة لاحقة.',
+    };
   }
-  return result;
+  const rawIds = body?.selectedStageIds;
+  if (rawIds != null && !Array.isArray(rawIds)) {
+    return { ok: false, message: 'المراحل المحددة للترحيل غير صحيحة.' };
+  }
+  const selectedStageIds = [...new Set(
+    (rawIds || []).map(Number),
+  )];
+  if (selectedStageIds.some((id) => !Number.isInteger(id) || id <= 0)) {
+    return { ok: false, message: 'المراحل المحددة للترحيل غير صحيحة.' };
+  }
+  if (mode === 'selected' && selectedStageIds.length === 0) {
+    return { ok: false, message: 'حدد مرحلة لاحقة واحدة على الأقل للترحيل.' };
+  }
+  if (mode !== 'selected' && selectedStageIds.length > 0) {
+    return {
+      ok: false,
+      message: 'تحديد مراحل بعينها يكون مع اختيار «مراحل محددة» فقط.',
+    };
+  }
+  return { ok: true, mode, selectedStageIds };
+}
+
+function resolveShiftChoice(stages, changedStageId, deltaDays, choice) {
+  const eligible = eligibleSubsequentStages(stages, changedStageId);
+  if (choice.mode === 'none') return { ok: true, eligible, shifted: [] };
+  if (choice.mode === 'all') {
+    return {
+      ok: true,
+      eligible,
+      shifted: shiftStagesByDelta(eligible, deltaDays),
+    };
+  }
+  const eligibleById = new Map(
+    eligible.map((stage) => [Number(stage.stageId), stage]),
+  );
+  const invalid = choice.selectedStageIds.filter(
+    (id) => !eligibleById.has(Number(id)),
+  );
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      eligible,
+      shifted: [],
+      message: 'المراحل المحددة يجب أن تكون لاحقة غير بادئة ولها مواعيد مخططة.',
+    };
+  }
+  return {
+    ok: true,
+    eligible,
+    shifted: shiftStagesByDelta(
+      choice.selectedStageIds.map((id) => eligibleById.get(Number(id))),
+      deltaDays,
+    ),
+  };
 }
 
 // المراحل «التالية» بعد انتهاء مرحلة: غير البادئة التي لا يمنع
@@ -982,17 +1062,24 @@ function notifyNextStage({
 // قبل وبعد وسبب الترحيل ومن غيّر، ويفتح الخطة مباشرة.
 function notifyStageDatesChanged({
   executionOrderId, stageName, oldStart, oldEnd, newStart, newEnd,
-  causeStageName, actorName, workerUsername, isMain = false,
+  causeStageName, actorName, workerUsername, qualityUsername,
+  reason, shiftMode, isMain = false,
 }) {
-  if (!workerUsername) return [];
+  const targets = [...new Set(
+    [workerUsername, qualityUsername].filter(Boolean),
+  )];
+  if (targets.length === 0) return [];
   const number = orderCode(executionOrderId);
   const cause = isMain
     ? 'بموافقة طلب تغيير تاريخها'
-    : `ترحيلًا مع تغيير موعد مرحلة ${causeStageName}`;
+    : `ترحيلًا مختارًا صراحة (${shiftMode === 'all' ? 'كل المراحل اللاحقة' : 'مراحل محددة'}) مع تغيير موعد مرحلة ${causeStageName}`;
+  const reasonText = String(reason || '').trim()
+    ? ` سبب التغيير: ${String(reason).trim()}.`
+    : '';
   return [{
     title: 'تغيّر موعد مرحلتك',
-    message: `${number}: مواعيد مرحلة ${stageName} أصبحت ${slashDate(newStart)}–${slashDate(newEnd)} بدل ${slashDate(oldStart)}–${slashDate(oldEnd)}، ${cause} بواسطة ${actorName}.`,
-    targets: [workerUsername],
+    message: `${number}: مواعيد مرحلة ${stageName} أصبحت ${slashDate(newStart)}–${slashDate(newEnd)} بدل ${slashDate(oldStart)}–${slashDate(oldEnd)}، ${cause} بواسطة ${actorName}.${reasonText}`,
+    targets,
     formName: FORM_PLANS, relatedTable: 'ExecutionOrders', relatedId: executionOrderId,
   }];
 }
@@ -1226,7 +1313,10 @@ module.exports = {
   cascadeDependents,
   shiftFollowers,
   dateDeltaDays,
+  eligibleSubsequentStages,
   shiftSubsequentStages,
+  parseShiftChoice,
+  resolveShiftChoice,
   nextStagesAfter,
   canSeeMaterials,
   canEditStageMaterials,

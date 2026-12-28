@@ -164,6 +164,7 @@ async function notifyNextStages(pool, auth, stage, ctx, ready = false) {
 async function insertStageDateAudit(transaction, {
   stage, oldStart, oldEnd, newStart, newEnd, cause, deltaDays,
   requestId, reason, requestedBy, actor, executionOrderId,
+  shiftMode, selectedStageIds,
 }) {
   await transaction.request()
     .input('stageKey', sql.NVarChar(200), String(stage.stageId))
@@ -184,6 +185,8 @@ async function insertStageDateAudit(transaction, {
       PlannedEnd: logic.isoDate(newEnd),
       Cause: cause,
       DeltaDays: deltaDays,
+      ShiftMode: shiftMode || null,
+      SelectedStageIds: selectedStageIds || [],
       DateChangeRequestId: requestId,
       Reason: reason || null,
       RequestedBy: requestedBy || null,
@@ -1201,6 +1204,43 @@ async function listDateChangeRequests(req, res) {
     }
     const status = req.query.status == null ? 'Pending' : String(req.query.status);
     const rows = await queries.listDateChangeRequests(status);
+    // المراحل اللاحقة المؤهلة للترحيل مع كل طلب معلّق، حتى يختار
+    // صاحب القرار صراحة: الكل أو مراحل محددة منها أو لا شيء.
+    const pool = await connectDB();
+    const planIds = [...new Set(rows.map((row) => Number(row.planId)))];
+    const planStages = planIds.length > 0
+      ? await queries.stagesOfPlans(pool, planIds)
+      : [];
+    const stagesByPlan = new Map();
+    for (const stage of planStages) {
+      const key = Number(stage.planId);
+      if (!stagesByPlan.has(key)) stagesByPlan.set(key, []);
+      stagesByPlan.get(key).push(stage);
+    }
+    const subsequentOf = (row) => {
+      if (row.status !== 'Pending') return [];
+      const stages = stagesByPlan.get(Number(row.planId)) || [];
+      const current = stages.find(
+        (x) => Number(x.stageId) === Number(row.stageId),
+      );
+      const deltaDays = logic.dateDeltaDays(
+        current?.plannedStart || row.oldStart,
+        current?.plannedEnd || row.oldEnd,
+        row.newStart,
+        row.newEnd,
+      );
+      return logic.eligibleSubsequentStages(stages, row.stageId)
+        .map((stage) => ({
+          stageId: stage.stageId,
+          stageName: stage.stageName,
+          workerName: stage.workerName || null,
+          qualityUserName: stage.qualityUserName || null,
+          oldStart: logic.isoDate(stage.plannedStart),
+          oldEnd: logic.isoDate(stage.plannedEnd),
+          newStart: logic.isoDate(logic.addDays(stage.plannedStart, deltaDays)),
+          newEnd: logic.isoDate(logic.addDays(stage.plannedEnd, deltaDays)),
+        }));
+    };
     return ok(res, {
       requests: rows.map((row) => ({
         requestId: row.requestId,
@@ -1225,6 +1265,7 @@ async function listDateChangeRequests(req, res) {
         decidedBy: row.decidedBy || null,
         decidedAt: logic.isoDateTime(row.decidedAt),
         status: row.status,
+        subsequentStages: subsequentOf(row),
       })),
     });
   } catch (err) {
@@ -1245,6 +1286,11 @@ async function decideDateChange(req, res) {
     if (!policy.manufacturing.canApproveDate(auth)) {
       return fail(res, 403, 'قرار طلب تغيير التاريخ لمدير الإنتاج أو الأدمن فقط.');
     }
+    // لا ترحيل صامتًا: الاعتماد بلا اختيار صريح يُرفض قبل أي كتابة.
+    const shiftChoice = approve ? logic.parseShiftChoice(req.body) : null;
+    if (approve && !shiftChoice.ok) {
+      return fail(res, 400, shiftChoice.message);
+    }
     const pool = await connectDB();
     const request = await queries.getDateChangeRequest(pool, requestId);
     if (!request) return fail(res, 404, 'طلب تغيير التاريخ غير موجود.');
@@ -1261,10 +1307,11 @@ async function decideDateChange(req, res) {
     const oldStart = stage.plannedStart;
     const oldEnd = stage.plannedEnd;
     const actor = actorName(auth);
-    // خطة الترحيل كاملة قبل المعاملة: المرتبطة بطريقة بدء تتحرك
-    // محترمة طريقتها، وباقي اللاحقة غير البادئة تُرحَّل بنفس فرق
-    // نهاية المرحلة، وتابعو النجارة عبر الاعتماديات ولو لم يكونوا
-    // لاحقين بالترتيب. الجارية والمنتهية لا تُمسّ أبدًا.
+    // خطة الترحيل كاملة قبل المعاملة وبحسب الاختيار الصريح وحده:
+    // «الكل» يرحّل اللاحقة غير البادئة كلها (المرتبطة بطريقة بدء
+    // محترمة طريقتها وباقيها بنفس الفرق)، و«محددة» يرحّل المختارة
+    // فقط بنفس الفرق بلا توسع، و«لا شيء» لا يرحّل أي مرحلة.
+    // الجارية والمنتهية لا تُمسّ أبدًا في أي اختيار.
     let plan = null;
     if (approve) {
       const newStart = logic.dateOnly(request.newStart);
@@ -1278,34 +1325,43 @@ async function decideDateChange(req, res) {
           ? { ...x, plannedStart: newStart, plannedEnd: newEnd, durationDays: duration }
           : x
       ));
-      const modes = await queries.startModes(pool, stage.planId);
+      const resolved = logic.resolveShiftChoice(
+        planStages, stage.stageId, deltaDays, shiftChoice,
+      );
+      if (!resolved.ok) return fail(res, 400, resolved.message);
+      const eligibleIds = new Set(
+        resolved.eligible.map((x) => Number(x.stageId)),
+      );
       const moved = [];
       const movedIds = new Set([Number(stage.stageId)]);
       const addMoved = (list, cause) => {
         for (const item of list) {
           if (movedIds.has(Number(item.stageId))) continue;
+          if (!eligibleIds.has(Number(item.stageId))) continue;
           movedIds.add(Number(item.stageId));
           moved.push({ ...item, cause });
         }
       };
-      addMoved(
-        logic.cascadeDependents(updatedStages, modes),
-        'LinkedCascade',
-      );
-      addMoved(
-        logic.shiftSubsequentStages(updatedStages, stage.stageId, deltaDays),
-        'SubsequentShift',
-      );
-      if (logic.isCarpentryStage(stage)) {
-        const dependencies = await queries.stageDependencies(
-          pool, planStages.map((x) => x.stageId),
-        );
+      if (shiftChoice.mode === 'all') {
+        const modes = await queries.startModes(pool, stage.planId);
         addMoved(
-          logic.shiftFollowers(
-            updatedStages, dependencies, stage.stageId, oldEnd, newEnd,
-          ),
-          'CarpentryFollower',
+          logic.cascadeDependents(updatedStages, modes),
+          'LinkedCascade',
         );
+        addMoved(resolved.shifted, 'SubsequentShift');
+        if (logic.isCarpentryStage(stage)) {
+          const dependencies = await queries.stageDependencies(
+            pool, planStages.map((x) => x.stageId),
+          );
+          addMoved(
+            logic.shiftFollowers(
+              updatedStages, dependencies, stage.stageId, oldEnd, newEnd,
+            ),
+            'CarpentryFollower',
+          );
+        }
+      } else if (shiftChoice.mode === 'selected') {
+        addMoved(resolved.shifted, 'SelectedShift');
       }
       const [carpentryLinesReady, carpentrySubStagesReady] = await Promise.all([
         queries.tableReady(pool, 'ProductionCarpentryLines'),
@@ -1367,6 +1423,8 @@ async function decideDateChange(req, res) {
           requestId, reason: request.reason,
           requestedBy: request.requestedBy, actor,
           executionOrderId: stage.executionOrderId,
+          shiftMode: shiftChoice.mode,
+          selectedStageIds: shiftChoice.selectedStageIds,
         });
         changedStages.push({
           ...stage, plannedStart: newStart, plannedEnd: newEnd,
@@ -1411,6 +1469,8 @@ async function decideDateChange(req, res) {
             requestId, reason: request.reason,
             requestedBy: request.requestedBy, actor,
             executionOrderId: stage.executionOrderId,
+            shiftMode: shiftChoice.mode,
+            selectedStageIds: shiftChoice.selectedStageIds,
           });
           // فرعيتا النجارة وصفوف توزيعها لمرحلة نجارة مُرحَّلة
           // ينزاحان بفرقها نفسه حتى لا تنفصل عن نافذتها.
@@ -1487,9 +1547,11 @@ async function decideDateChange(req, res) {
       for (const changed of changedStages) {
         await notifyOverrun(pool, auth, stage.executionOrderId, changed);
       }
-      // إشعار مسؤول كل مرحلة تغيّرت مواعيدها بمواعيدها قبل وبعد.
+      // إشعار مسؤول كل مرحلة متأثرة ومسؤول جودتها بمواعيدها
+      // قبل وبعد وسبب التغيير، في كل اختيار من الاختيارات الثلاثة.
       const usernames = await queries.usernamesOfUsers(
-        pool, changedStages.map((x) => x.workerUserId),
+        pool,
+        changedStages.flatMap((x) => [x.workerUserId, x.qualityUserId]),
       );
       for (const changed of changedStages) {
         await sendNotices(logic.notifyStageDatesChanged({
@@ -1502,6 +1564,9 @@ async function decideDateChange(req, res) {
           causeStageName: stage.stageName,
           actorName: actor,
           workerUsername: usernames.get(Number(changed.workerUserId)) || null,
+          qualityUsername: usernames.get(Number(changed.qualityUserId)) || null,
+          reason: request.reason,
+          shiftMode: shiftChoice.mode,
           isMain: Number(changed.stageId) === Number(stage.stageId),
         }), auth.username, changed.stageId);
       }
@@ -1515,8 +1580,12 @@ async function decideDateChange(req, res) {
     let decision = 'رُفض الطلب. التاريخ القديم ما زال ساريًا.';
     if (approve) {
       decision = 'تمت الموافقة وتحدّث تاريخ المرحلة.';
-      if (shiftedStages.length > 0) {
-        decision += ` ورُحّلت ${shiftedStages.length} مرحلة لاحقة غير بادئة وأُشعر مسؤولوها.`;
+      if (shiftChoice.mode === 'none') {
+        decision += ' ولم تُرحَّل أي مرحلة لاحقة بحسب اختيارك.';
+      } else if (shiftedStages.length > 0) {
+        decision += ` ورُحّلت ${shiftedStages.length} مرحلة لاحقة غير بادئة بحسب اختيارك وأُشعر مسؤولوها ومسؤولو جودتها.`;
+      } else {
+        decision += ' ولا مراحل لاحقة غير بادئة للترحيل.';
       }
       const due = logic.dateOnly(stage.deliveryDate);
       const beyond = due
@@ -1532,6 +1601,8 @@ async function decideDateChange(req, res) {
       requestId,
       status: approve ? 'Approved' : 'Rejected',
       deltaDays: approve ? plan.deltaDays : 0,
+      shiftMode: approve ? shiftChoice.mode : null,
+      selectedStageIds: approve ? shiftChoice.selectedStageIds : [],
       shiftedStages,
       datesSetBy: approve ? actor : null,
     }, decision);

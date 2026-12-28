@@ -932,7 +932,7 @@ test('إشعار تغيّر مواعيد مرحلة لمسؤولها قبل وب
   });
   assert.deepEqual(notice[0].targets, ['paint1']);
   assert.match(notice[0].message, /أصبحت 2026\/12\/14–2026\/12\/18 بدل 2026\/12\/11–2026\/12\/15/);
-  assert.match(notice[0].message, /ترحيلًا مع تغيير موعد مرحلة نجارة بواسطة مدير الإنتاج/);
+  assert.match(notice[0].message, /ترحيلًا مختارًا صراحة \(مراحل محددة\) مع تغيير موعد مرحلة نجارة بواسطة مدير الإنتاج/);
   assert.deepEqual(logic.notifyStageDatesChanged({
     executionOrderId: 92, stageName: 'دهانات', workerUsername: null,
   }), []);
@@ -971,4 +971,51 @@ test('تحذير اعتماد التنفيذ: بقاء اعتماد المسند
       name,
     );
   }
+});
+
+
+test('تصحيح بيومى: لا ترحيل صامتًا والاختيارات الثلاثة صريحة', () => {
+  const stages = [
+    stage({ stageId: 1, stageName: 'نجارة', sortOrder: 1, status: 'Started', plannedStart: '2026-12-01', plannedEnd: '2026-12-10' }),
+    stage({ stageId: 2, stageName: 'دهانات', sortOrder: 2, status: 'Pending', actualStart: null, plannedStart: '2026-12-11', plannedEnd: '2026-12-15' }),
+    stage({ stageId: 3, stageName: 'تنجيد', sortOrder: 3, status: 'Started', plannedStart: '2026-12-11', plannedEnd: '2026-12-13' }),
+    stage({ stageId: 4, stageName: 'تغليف', sortOrder: 4, status: 'Pending', actualStart: null, plannedStart: '2026-12-16', plannedEnd: '2026-12-17' }),
+  ];
+  assert.equal(logic.parseShiftChoice({}).ok, false);
+  assert.equal(logic.parseShiftChoice({ shiftMode: 'auto' }).ok, false);
+  assert.equal(logic.parseShiftChoice({ shiftMode: 'selected' }).ok, false);
+  assert.equal(logic.parseShiftChoice({ shiftMode: 'none', selectedStageIds: [2] }).ok, false);
+
+  const none = logic.resolveShiftChoice(stages, 1, 3, logic.parseShiftChoice({ shiftMode: 'none' }));
+  assert.deepEqual(none.shifted, []);
+  assert.deepEqual(none.eligible.map((x) => x.stageId), [2, 4]);
+
+  const all = logic.resolveShiftChoice(stages, 1, 3, logic.parseShiftChoice({ shiftMode: 'all' }));
+  assert.deepEqual(all.shifted.map((x) => x.stageId), [2, 4]);
+
+  const selected = logic.resolveShiftChoice(
+    stages, 1, 3,
+    logic.parseShiftChoice({ shiftMode: 'selected', selectedStageIds: [4] }),
+  );
+  assert.deepEqual(selected.shifted.map((x) => x.stageId), [4]);
+  assert.equal(logic.isoDate(selected.shifted[0].plannedStart), '2026-12-19');
+
+  const invalid = logic.resolveShiftChoice(
+    stages, 1, 3,
+    logic.parseShiftChoice({ shiftMode: 'selected', selectedStageIds: [3] }),
+  );
+  assert.equal(invalid.ok, false);
+});
+
+test('إشعار المرحلة المتأثرة لمسؤولها ومسؤول جودتها مع السبب', () => {
+  const notice = logic.notifyStageDatesChanged({
+    executionOrderId: 92, stageName: 'دهانات',
+    oldStart: '2026-12-11', oldEnd: '2026-12-15',
+    newStart: '2026-12-14', newEnd: '2026-12-18',
+    causeStageName: 'نجارة', actorName: 'مدير الإنتاج',
+    workerUsername: 'paint1', qualityUsername: 'quality1',
+    reason: 'تأخر الخامة', shiftMode: 'selected',
+  });
+  assert.deepEqual(notice[0].targets, ['paint1', 'quality1']);
+  assert.match(notice[0].message, /سبب التغيير: تأخر الخامة/);
 });
