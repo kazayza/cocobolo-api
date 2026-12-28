@@ -115,6 +115,48 @@ function canApproveExemptions(auth) {
   return isExemptionManager(auth) || hasExemptionClaim(auth, 'Edit');
 }
 const EXEMPTION_TYPES = ['إذن', 'مأمورية', 'مهمة رسمية', 'انصراف مبكر'];
+// وقت الطلب بالساعات «من/إلى»: لا عمود مخصص في DailyExemptions،
+// ولا سكريبت إضافي على أحمد — يُحفظ بصيغة واضحة في أول Notes
+// (تظهر في الويب كنص مفهوم) وتُقرأ هنا فترجع FromTime/ToTime
+// منفصلة وNotes نظيفة للفرونت. المدة تُحسب خادميًا من النطاق.
+const EXEMPTION_TIME_MARKER = /\[وقت الطلب: من (\d{2}:\d{2}) إلى (\d{2}:\d{2})\]\s*/;
+function parseExemptionTimeRange(body, isFullDay) {
+  if (isFullDay) return { ok: true, fromTime: null, toTime: null, hours: null };
+  const fromTime = String(body.fromTime || '').trim();
+  const toTime = String(body.toTime || '').trim();
+  if (!fromTime && !toTime) {
+    // توافق مع عميل قديم يرسل عدد الساعات فقط.
+    return { ok: Number(body.hours) > 0, fromTime: null, toTime: null, hours: Number(body.hours) || null, legacy: true };
+  }
+  const valid = /^\d{2}:\d{2}$/;
+  if (!valid.test(fromTime) || !valid.test(toTime)) {
+    return { ok: false, message: 'اختر ساعة البداية وساعة النهاية للطلب بالساعات.' };
+  }
+  const toMinutes = (t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+  const minutes = toMinutes(toTime) - toMinutes(fromTime);
+  if (minutes < 30 || minutes > 12 * 60) {
+    return { ok: false, message: 'ساعة النهاية يجب أن تكون بعد ساعة البداية، والمدة بين نصف ساعة و12 ساعة.' };
+  }
+  return { ok: true, fromTime, toTime, hours: Math.round((minutes / 60) * 100) / 100 };
+}
+function stripExemptionTimeMarker(notes) {
+  return String(notes || '').replace(EXEMPTION_TIME_MARKER, '').trim();
+}
+function composeExemptionNotes(range, notes) {
+  const clean = stripExemptionTimeMarker(notes);
+  if (!range.fromTime || !range.toTime) return clean || null;
+  const marker = `[وقت الطلب: من ${range.fromTime} إلى ${range.toTime}]`;
+  return clean ? `${marker} ${clean}` : marker;
+}
+function exemptionTimeFields(row) {
+  const match = String(row.Notes || '').match(EXEMPTION_TIME_MARKER);
+  return {
+    FromTime: match ? match[1] : null,
+    ToTime: match ? match[2] : null,
+    Notes: stripExemptionTimeMarker(row.Notes) || null,
+  };
+}
+
 
 // تسجيل الحضور — الهوية من التوكن فقط؛ userId الجسم يُتجاهل
 async function checkIn(req, res) {
@@ -446,8 +488,9 @@ async function createExemption(req, res) {
 
     const selfHourly = !manager && ['إذن', 'انصراف مبكر'].includes(String(body.reasonCode).trim());
     const isFullDay = selfHourly ? false : body.isFullDay !== false;
-    if (!isFullDay && !(Number(body.hours) > 0)) {
-      return errorResponse(res, 'يرجى تحديد عدد الساعات للطلب الجزئي.', 400);
+    const timeRange = parseExemptionTimeRange(body, isFullDay);
+    if (!timeRange.ok) {
+      return errorResponse(res, timeRange.message || 'يرجى اختيار الساعات من وإلى للطلب بالساعات.', 400);
     }
 
     const duplicate = await attendanceQueries.findDuplicateExemption(bioEmployeeId, body.exemptionDate);
@@ -472,9 +515,9 @@ async function createExemption(req, res) {
       reasonCode: body.reasonCode,
       description: body.description || null,
       isFullDay,
-      hours: body.hours,
+      hours: timeRange.hours,
       isDeducted: manager ? body.isDeducted : undefined,
-      notes: manager ? (body.notes || null) : null,
+      notes: composeExemptionNotes(timeRange, manager ? body.notes : null),
       createdBy: req.auth.username,
       status,
       approvedBy: manager ? req.auth.username : null,
@@ -562,8 +605,9 @@ async function updateExemption(req, res) {
     const selfHourly = !managerEdit
       && ['إذن', 'انصراف مبكر'].includes(String(body.reasonCode).trim());
     const isFullDay = selfHourly ? false : body.isFullDay !== false;
-    if (!isFullDay && !(Number(body.hours) > 0)) {
-      return errorResponse(res, 'يرجى تحديد عدد الساعات للطلب الجزئي.', 400);
+    const timeRange = parseExemptionTimeRange(body, isFullDay);
+    if (!timeRange.ok) {
+      return errorResponse(res, timeRange.message || 'يرجى اختيار الساعات من وإلى للطلب بالساعات.', 400);
     }
 
     const duplicate = await attendanceQueries.findDuplicateExemption(
@@ -591,11 +635,12 @@ async function updateExemption(req, res) {
       reasonCode: body.reasonCode,
       description: body.description || null,
       isFullDay,
-      hours: body.hours,
+      hours: timeRange.hours,
       // الخصم والملاحظات لبوابة الإدارة فقط؛ تعديل الموظف لطلبه
-      // يُبقي قيمتيهما القائمتين كما هما.
+      // يُبقي قيمتيهما القائمتين كما هما، ووقت من/إلى يتجدد وحده.
       isDeducted: managerEdit ? body.isDeducted : existing.IsDeducted,
-      notes: managerEdit ? (body.notes || null) : existing.Notes,
+      notes: composeExemptionNotes(
+        timeRange, managerEdit ? body.notes : existing.Notes),
     });
 
     if (status === 'Approved') {
@@ -737,6 +782,7 @@ async function getExemptionsList(req, res) {
     const data = await attendanceQueries.getAllExemptions(filters);
     return res.json(data.map((row) => ({
       ...row,
+      ...exemptionTimeFields(row),
       Status: attendanceQueries.inferExemptionStatus(row),
     })));
   } catch (err) {
