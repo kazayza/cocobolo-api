@@ -1101,12 +1101,16 @@ async function catalogImages(pool, productIds) {
   const ids = [...new Set((productIds || []).map(Number).filter((id) => id > 0))];
   if (ids.length === 0) return map;
   const hasPrimary = await columnReady(pool, 'ProductImages', 'IsPrimary');
+  const hasContent = await columnReady(pool, 'ProductImages', 'ImageProduct');
   const request = pool.request();
   const list = inParams(request, 'ci', ids);
   const result = await request.query(`
     SELECT ProductID AS productId, ProductImagesID AS catalogImageId,
            ImagePath AS path, ImageNote AS note
            ${hasPrimary ? ', IsPrimary AS isPrimary' : ''}
+           ${hasContent ? `, CASE WHEN ImageProduct IS NOT NULL
+             AND DATALENGTH(ImageProduct) > 0 THEN 1 ELSE 0 END
+             AS hasContent` : ''}
     FROM ProductImages
     WHERE ProductID IN (${list})
     ORDER BY ${hasPrimary ? 'IsPrimary DESC, ' : ''}ProductImagesID`);
@@ -1115,13 +1119,34 @@ async function catalogImages(pool, productIds) {
     const images = map.get(key) || [];
     images.push({
       catalogImageId: row.catalogImageId,
-      path: row.path || null,
+      path: String(row.path || '').trim() || null,
       note: row.note || null,
       isPrimary: row.isPrimary === true || row.isPrimary === 1,
+      // صورة كتالوج كاملة قد تعيش محتوىً في ImageProduct
+      // بلا مسار؛ التبني ينسخ محتواها حتى تظهر ويب وموبايل.
+      hasContent: row.hasContent === 1 || row.hasContent === true,
     });
     map.set(key, images);
   }
   return map;
+}
+
+// محتوى صورة كتالوج منتج بعينها لنسخه عند التبني إن لم
+// يكن لها مسار، حتى لا يُحفظ صف بلا صورة ولا يكسر قيدًا.
+async function catalogImageContent(pool, productId, catalogImageId) {
+  if (!(await columnReady(pool, 'ProductImages', 'ImageProduct'))) {
+    return null;
+  }
+  const result = await pool.request()
+    .input('productId', sql.Int, productId)
+    .input('catalogImageId', sql.Int, catalogImageId)
+    .query(`
+      SELECT CAST(ImageProduct AS VARBINARY(MAX)) AS content
+      FROM ProductImages
+      WHERE ProductID = @productId
+        AND ProductImagesID = @catalogImageId`);
+  const content = result.recordset[0]?.content;
+  return content && content.length > 0 ? content : null;
 }
 
 // صور كتالوج المكونات بمعرفاتها وأنواعها ومساراتها كاقتراحات
@@ -1188,12 +1213,20 @@ async function lockSlot(transaction, row) {
   const resource = 'JobOrderImage:'
     + `${row.invoiceId}:${row.detailId}:`
     + `${row.componentId ?? 'null'}:${row.kind}`;
-  await transaction.request()
+  const locked = await transaction.request()
     .input('resource', sql.NVarChar(255), resource)
-    .query(`EXEC sp_getapplock @Resource = @resource,
+    .query(`DECLARE @lockResult INT;
+            EXEC @lockResult = sp_getapplock @Resource = @resource,
               @LockMode = 'Exclusive',
               @LockOwner = 'Transaction',
-              @LockTimeout = 10000`);
+              @LockTimeout = 10000;
+            SELECT @lockResult AS lockResult`);
+  if (Number(locked.recordset[0]?.lockResult) < 0) {
+    const err = new Error(
+      'المعرض مشغول بتعديل آخر الآن. حاول مرة أخرى بعد لحظات.');
+    err.statusCode = 409;
+    throw err;
+  }
 }
 
 // إدراج صف خانة جديد (رفع/تبنٍّ/لا ينطبق/إعفاء) في مصدر
@@ -1203,9 +1236,49 @@ async function lockSlot(transaction, row) {
 // الحذف أيضًا هنا بمعناه: supersedeGalleryImage أدناه،
 // لا حذف فيزيائي يكسر السجل.
 async function insertGalleryImage(pool, row) {
-  row = gallery.clipImageRow(row);
+  // تطبيع قبل أي كتابة حتى لا تصل قيمة تكسر قيود
+  // JobOrderImages: نوع معروف بصيغته المكتوبة، وأنواع
+  // المنتج الكامل (WholeKinds) بلا مكوّن، وحالة ومصدر
+  // وحدث من قوائم الويب الحرفية، وكل نص مقصوص لطول عموده.
+  const kind = gallery.normalizeKind(row.kind);
+  if (!kind) {
+    const err = new Error('نوع الصورة غير معروف.');
+    err.statusCode = 400;
+    throw err;
+  }
+  row = gallery.clipImageRow({
+    ...row,
+    kind,
+    componentId: gallery.isWholeKind(kind)
+      ? null : (row.componentId ?? null),
+    status: Object.values(gallery.STATUS).includes(row.status)
+      ? row.status : gallery.STATUS.Ready,
+    source: Object.values(gallery.SOURCE).includes(row.source)
+      ? row.source : gallery.SOURCE.Upload,
+    eventAction: Object.values(gallery.EVENT).includes(row.eventAction)
+      ? row.eventAction : gallery.EVENT.Upload,
+    supersedeNote: gallery.clip(row.supersedeNote, 1000),
+    eventNote: gallery.clip(row.eventNote, 1000),
+  });
   await requireWebGallery(pool);
   await ensureGalleryMigrated(pool, { strict: true });
+  // تعارض خانة من كاتب ويب متزامن أو deadlock: محاولة
+  // ثانية واحدة تعيد استبدال الحي وحساب VersionNo بدل
+  // إرجاع خطأ للمستخدم، وما بعدها رسالة عربية واضحة.
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await insertGalleryImageOnce(pool, row);
+    } catch (err) {
+      lastError = err;
+      if (![2601, 2627, 1205].includes(Number(err.number))
+        || attempt === 1) throw err;
+    }
+  }
+  throw lastError;
+}
+
+async function insertGalleryImageOnce(pool, row) {
   // صفوف الويب القديمة Main/Reference هي نفس خانتي
   // Model3D/Gallery عند الاستبدال وحساب VersionNo.
   const kindAliases = {
@@ -1546,10 +1619,19 @@ async function migrateLegacyGallery(pool) {
   const transaction = new sql.Transaction(pool);
   await transaction.begin();
   try {
-    await transaction.request().query(`
-      EXEC sp_getapplock @Resource = N'JobOrderImagesMigration',
+    const locked = await transaction.request().query(`
+      DECLARE @lockResult INT;
+      EXEC @lockResult = sp_getapplock
+        @Resource = N'JobOrderImagesMigration',
         @LockMode = 'Exclusive', @LockOwner = 'Transaction',
-        @LockTimeout = 30000`);
+        @LockTimeout = 30000;
+      SELECT @lockResult AS lockResult`);
+    if (Number(locked.recordset[0]?.lockResult) < 0) {
+      const err = new Error(
+        'تعذر تجهيز معرض صور الجوب أوردر. تواصل مع الإدارة.');
+      err.statusCode = 409;
+      throw err;
+    }
     const legacyImages = hasLegacyImages
       ? (await transaction.request().query(`
           SELECT g.GalleryImageId AS legacyId,
@@ -1749,6 +1831,7 @@ module.exports = {
   galleryRows,
   galleryRowsForInvoices,
   catalogImages,
+  catalogImageContent,
   componentCatalogImages,
   insertGalleryImage,
   supersedeGalleryImage,

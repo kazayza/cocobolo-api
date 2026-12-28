@@ -1079,3 +1079,96 @@ test('قص قيم المعرض لأطوال أعمدة الويب الحرفية
   assert.equal(gallery.clip(null, 20), null);
   assert.equal(gallery.clip('قصير', 20), 'قصير');
 });
+
+test('صور الجوب أوردر: WholeKinds وتبنّي صورة كاملة النوع', () => {
+  assert.deepEqual(gallery.WHOLE_KINDS, ['Model3D', 'Gallery']);
+  assert.equal(gallery.isWholeKind('Model3D'), true);
+  assert.equal(gallery.isWholeKind('Main'), true);
+  assert.equal(gallery.isWholeKind('Drawing'), false);
+  // Whole للمنتج خانته Model3D، وللمكوّن صورته النهائية،
+  // ولا تُكتب باسمها أبدًا في JobOrderImages.
+  assert.equal(gallery.validateGalleryKind({ kind: 'Whole' }).kind,
+    'Model3D');
+  assert.equal(gallery.validateGalleryKind({
+    kind: 'Whole', componentId: 9,
+  }).kind, 'Final');
+  assert.equal(gallery.normalizeKind('Whole', { read: true }), 'Model3D');
+  assert.equal(gallery.catalogComponentKind('Whole'), 'Final');
+  assert.equal(gallery.catalogComponentKind('Model3D'), 'Final');
+  assert.equal(gallery.catalogComponentKind('Drawing'), 'Drawing');
+  assert.equal(gallery.catalogComponentKind('مجهول'), 'Final');
+});
+
+test('صور الجوب أوردر: ترحيل لا يكسر اقتران النوع ولا يوقف الكل', () => {
+  const plan = gallery.planMigration({
+    details: [{ invoiceId: 1, detailId: 101, productId: 7, partyId: 3 }],
+    webRows: [],
+    legacyImages: [
+      {
+        // Model3D قديمة بمكوّن مرافق: تُرحَّل لخانة المنتج
+        legacyId: 1, invoiceId: 1, productId: 7, componentId: 11,
+        kind: 'ThreeD', hasContent: true,
+        createdBy: 'eng', createdAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        // بلا محتوى وبلا مسار: تبقى موثقة ولا تمنع غيرها
+        legacyId: 2, invoiceId: 1, productId: 7, componentId: null,
+        kind: 'Gallery', hasContent: false,
+        createdBy: 'eng', createdAt: '2026-12-20T10:00:00Z',
+      },
+      {
+        legacyId: 3, invoiceId: 1, productId: 7, componentId: 11,
+        kind: 'Drawing', catalogImageId: null,
+        componentImageId: 44, componentPath: '/uploads/d.jpg',
+        createdBy: 'eng', createdAt: '2026-12-20T10:00:00Z',
+      },
+    ],
+    legacySlotStates: [{
+      legacyId: 9, invoiceId: 1, productId: 7, componentId: 11,
+      kind: 'Model3D', state: 'NotApplicable', reason: 'بلا 3D',
+      createdBy: 'eng', createdAt: '2026-12-20T10:00:00Z',
+    }],
+  });
+  const model = plan.inserts.find((row) => row.legacyId === 1);
+  assert.equal(model.kind, 'Model3D');
+  assert.equal(model.componentId, null);
+  assert.deepEqual(plan.orphaned,
+    [{ legacyId: 2, reason: 'no-image-data' }]);
+  const drawing = plan.inserts.find((row) => row.legacyId === 3);
+  assert.equal(drawing.componentId, 11);
+  const slot = plan.inserts.find((row) => row.legacyId === 9);
+  assert.equal(slot.componentId, null);
+});
+
+test('صور الجوب أوردر: قصّ لأطوال أعمدة الويب ورسائل عربية بلا خام', () => {
+  const long = 'x'.repeat(2000);
+  const row = gallery.clipImageRow({
+    kind: 'Model3D', status: 'Ready', source: 'CatalogProduct',
+    sourcePath: long, fileName: long, mimeType: long, note: long,
+    actor: long, uploadedBy: long, approvedBy: long,
+  });
+  assert.equal(row.sourcePath.length, 500);
+  assert.equal(row.fileName.length, 260);
+  assert.equal(row.mimeType.length, 100);
+  assert.equal(row.note.length, 1000);
+  assert.equal(row.actor.length, 100);
+  const event = gallery.clipImageEvent({
+    kind: 'Model3D', action: 'Adopt', fromStatus: null,
+    toStatus: 'Ready', note: long, actor: long,
+  });
+  assert.equal(event.note.length, 1000);
+  assert.equal(event.actor.length, 100);
+  // تعارض خانة/قيد/قصّ: عربي واضح بلا اسم جدول أو قيد أو SQL
+  for (const number of [2601, 2627, 547, 8152, 2628, 1205, 208]) {
+    const mapped = gallery.arabicDbError({
+      number,
+      message: 'Violation of UNIQUE KEY constraint JobOrderImages',
+    });
+    assert.ok(mapped, String(number));
+    assert.doesNotMatch(mapped.message,
+      /JobOrderImages|constraint|UNIQUE|SQL/i);
+    assert.match(mapped.message, /[\u0600-\u06FF]/);
+  }
+  assert.equal(gallery.arabicDbError(new Error('boom')), null);
+  assert.equal(gallery.arabicDbError({ number: 99999 }), null);
+});

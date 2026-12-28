@@ -75,6 +75,20 @@ const KIND = {
   Final: 'Final',
 };
 
+// أنواع المنتج الكامل (WholeKinds في الويب): خاناتها على
+// المنتج نفسه دائمًا ComponentId=NULL، وأي مكوّن مرافق لها
+// في طلب أو صف قديم يُتجاهل حتى لا يكسر قيد الاقتران في
+// JobOrderImages. وأنواع المكوّن على مكوّنها، أو على المنتج
+// نفسه إن لم تكن له مكونات.
+const WHOLE_KINDS = [KIND.Model3D, KIND.Gallery];
+const COMPONENT_KINDS = [
+  KIND.Drawing, KIND.Manufacturing, KIND.Final,
+];
+
+function isWholeKind(kind) {
+  return WHOLE_KINDS.includes(normalizeKind(kind, { read: true }));
+}
+
 const KIND_LABELS = {
   Model3D: 'صورة 3D',
   Gallery: 'معرض إضافي',
@@ -89,6 +103,10 @@ const READ_KIND_ALIASES = {
   main: KIND.Model3D,
   reference: KIND.Gallery,
   threed: KIND.Model3D,
+  // صورة المنتج الكاملة في كتالوج الويب (Whole) هي خانة
+  // Model3D للمنتج، وتُقرأ كذلك ولا تُكتب باسمها أبدًا.
+  whole: KIND.Model3D,
+  wholeproduct: KIND.Model3D,
 };
 
 const STATUS = {
@@ -173,6 +191,54 @@ function isCompleteStatus(status) {
   return COMPLETE_STATUSES.includes(status);
 }
 
+// نوع صورة كتالوج مكوّن كما هو مخزن في ComponentImages:
+// Whole/Model3D/Gallery صورة كاملة للمكوّن فخانتها Final،
+// والمجهول Final كما كان، حتى لا يُرفض تبنّي صورة كاملة
+// النوع بخطأ اقتران نوع/مكوّن.
+function catalogComponentKind(value) {
+  const kind = normalizeKind(value, { read: true });
+  return COMPONENT_KINDS.includes(kind) ? kind : KIND.Final;
+}
+
+// رسالة عربية واضحة لأي خطأ قاعدة بيانات في صور الجوب
+// أوردر، بلا أي نص خام من SQL Server أو اسم جدول/قيد.
+// null يعني: ليست رسالة معروفة فاستعمل رسالة العملية العامة.
+function arabicDbError(err) {
+  const number = Number(err?.number);
+  if (!Number.isInteger(number)) return null;
+  if (number === 2601 || number === 2627) {
+    return {
+      status: 409,
+      message: 'تغيّرت صورة الخانة للتو. حدّث المعرض وحاول مرة أخرى.',
+    };
+  }
+  if (number === 1205 || number === 1222) {
+    return {
+      status: 409,
+      message: 'المعرض مشغول بتعديل آخر الآن. حاول مرة أخرى بعد لحظات.',
+    };
+  }
+  if (number === 547) {
+    return {
+      status: 409,
+      message: 'تعذر حفظ الصورة لأن بيانات الخانة تغيّرت أو لم تعد مطابقة للفاتورة. حدّث المعرض وحاول مرة أخرى.',
+    };
+  }
+  if ([515, 245, 8114, 8152, 2628].includes(number)) {
+    return {
+      status: 400,
+      message: 'بيانات الصورة غير مكتملة أو أطول من المسموح. راجع الصورة والملاحظة وحاول مرة أخرى.',
+    };
+  }
+  if (number === 208) {
+    return {
+      status: 409,
+      message: 'معرض صور الجوب أوردر غير مفعّل بعد. تواصل مع الإدارة لتفعيله.',
+    };
+  }
+  return null;
+}
+
 // خانات هدف واحد: مكوّن، أو منتج بمكونات، أو منتج بلا مكونات.
 function slotsFor({ componentId = null, hasComponents = true } = {}) {
   if (componentId) {
@@ -217,7 +283,12 @@ function validateGalleryKind({
   if (raw.toLowerCase() === 'sample') {
     return { error: 'لا توجد خانة عينة في معرض صور الجوب أوردر.' };
   }
-  let normalized = normalizeKind(raw);
+  // Whole من كتالوج الويب: صورة كاملة للمنتج فخانتها
+  // Model3D، وإن جاءت على مكوّن فهي صورته النهائية.
+  let normalized = raw.toLowerCase() === 'whole'
+    || raw.toLowerCase() === 'wholeproduct'
+    ? (componentId ? KIND.Final : KIND.Model3D)
+    : normalizeKind(raw);
   if (!componentId && hasComponents && normalized === KIND.Final) {
     normalized = KIND.Gallery;
   }
@@ -489,6 +560,15 @@ function legacyKindOf(row) {
   return kind;
 }
 
+// مكوّن صف الترحيل بعد اقتران النوع: أنواع المنتج الكامل
+// (Model3D/Gallery) على المنتج نفسه دائمًا، فمكوّن مرافق
+// لها في صف قديم يُسقط ولا يكسر قيد JobOrderImages ولا
+// يوقف الترحيل كله ومن ورائه كل رفع/تبنٍّ.
+function legacyComponentId(row, kind) {
+  if (WHOLE_KINDS.includes(kind)) return null;
+  return row.componentId ?? null;
+}
+
 function planMigration({
   legacyImages = [], legacySlotStates = [],
   webRows = [], details = [],
@@ -553,6 +633,13 @@ function planMigration({
   };
 
   for (const row of legacyImages) {
+    // صورة قديمة بلا محتوى وبلا مسار كتالوج: إدراجها صفًا
+    // حيًا يكسر قيد الصورة ويوقف الترحيل كله، فتبقى في
+    // جدولها القديم موثقة ولا تُفقد ولا تمنع غيرها.
+    if (!row.hasContent && !row.catalogPath && !row.componentPath) {
+      orphaned.push({ legacyId: row.legacyId, reason: 'no-image-data' });
+      continue;
+    }
     expand(row, 'gallery', (legacy, detail, kind, marker) => ({
       legacyId: legacy.legacyId,
       legacyKind: 'image',
@@ -560,7 +647,7 @@ function planMigration({
       invoiceId: Number(legacy.invoiceId),
       detailId: detail.detailId,
       productId: Number(legacy.productId),
-      componentId: legacy.componentId ?? null,
+      componentId: legacyComponentId(legacy, kind),
       kind,
       status: legacy.approvedBy ? STATUS.Approved : STATUS.Ready,
       source: legacy.catalogImageId != null
@@ -598,7 +685,7 @@ function planMigration({
         invoiceId: Number(legacy.invoiceId),
         detailId: detail.detailId,
         productId: Number(legacy.productId),
-        componentId: legacy.componentId ?? null,
+        componentId: legacyComponentId(legacy, kind),
         kind,
         status,
         source: status === STATUS.ExceptionApproved
@@ -659,6 +746,11 @@ function planMigration({
 }
 
 module.exports = {
+  WHOLE_KINDS,
+  COMPONENT_KINDS,
+  isWholeKind,
+  catalogComponentKind,
+  arabicDbError,
   COLUMN_LENGTHS,
   clip,
   clipImageRow,

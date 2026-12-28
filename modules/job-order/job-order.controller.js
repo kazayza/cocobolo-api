@@ -33,6 +33,13 @@ function publicMessage(err, fallback) {
   if (err && err.statusCode && err.message) return err.message;
   return fallback;
 }
+// خطأ معرض الصور للمستخدم: رسالة عربية واضحة دائمًا،
+// بلا رسالة قاعدة بيانات خام أو اسم جدول/قيد أبدًا.
+function galleryFail(res, err, fallback) {
+  const mapped = gallery.arabicDbError(err);
+  return fail(res, err?.statusCode || mapped?.status || 500,
+    publicMessage(err, mapped?.message || fallback));
+}
 function actorName(auth) {
   return String(auth?.username || '').trim() || 'System';
 }
@@ -408,8 +415,7 @@ async function getExecutionOrder(req, res) {
     // الأساسية (الفاتورة والناس والبنود) تبقى معروضة.
     const optional = async (label, fallback, run) => {
       try { return await run(); } catch (err) {
-        console.error(`execution-order detail ${label} invoice=${invoiceId}:`,
-          err && err.message ? err.message : err);
+        console.error(`execution-order detail ${label} invoice=${invoiceId}:`, err && err.message ? err.message : err);
         return fallback;
       }
     };
@@ -561,8 +567,7 @@ async function getExecutionOrder(req, res) {
       },
     });
   } catch (err) {
-    console.error('execution-order detail failed:',
-      err && err.message ? err.message : err);
+    console.error('execution-order detail failed:', err && err.message ? err.message : err);
     return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل أمر التنفيذ.'));
   }
 }
@@ -3451,6 +3456,7 @@ async function buildGallery(pool, auth, invoice) {
         catalogImageId: image.catalogImageId,
         url: `/api/product-image-by-id/${image.catalogImageId}`,
         path: image.path || null,
+        hasContent: Boolean(image.hasContent),
         note: image.note,
         isPrimary: image.isPrimary,
         approved: shaped.some((img) =>
@@ -3461,9 +3467,11 @@ async function buildGallery(pool, auth, invoice) {
           Number(img.detailId) === Number(detail.detailId)
           && img.catalogImageId != null
           && Number(img.catalogImageId) === Number(image.catalogImageId)),
-        canAdopt: !frozen && ready && gallery.canEditSlot({
-          ...gateArgs, kind: gallery.KIND.Model3D,
-        }),
+        canAdopt: !frozen && ready
+          && Boolean(image.path || image.hasContent)
+          && gallery.canEditSlot({
+            ...gateArgs, kind: gallery.KIND.Model3D,
+          }),
       })),
       missing: productSummary?.missing || [],
       missingLabels: productSummary?.missingLabels || [],
@@ -3514,8 +3522,7 @@ async function buildGallery(pool, auth, invoice) {
             images: componentImages,
             suggestions: (componentCatalog.get(componentId) || [])
               .map((image) => {
-                const kind = gallery.normalizeKind(image.kind)
-                  || gallery.KIND.Final;
+                const kind = gallery.catalogComponentKind(image.kind);
                 return {
                   componentImageId: image.componentImageId,
                   kind,
@@ -3683,7 +3690,7 @@ async function getGallery(req, res) {
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
     return ok(res, data.message || '', { gallery: data });
   } catch (err) {
-    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل معرض صور الجوب أوردر.'));
+    return galleryFail(res, err, 'تعذر تحميل معرض صور الجوب أوردر.');
   }
 }
 
@@ -3698,7 +3705,13 @@ function galleryNoteFields(body) {
 function fileNameOf(filePath) {
   const text = String(filePath || '').split(/[?#]/)[0];
   const name = text.split(/[\\/]/).filter(Boolean).pop();
-  return name ? decodeURIComponent(name).slice(0, 300) : null;
+  if (!name) return null;
+  try {
+    return decodeURIComponent(name).slice(0, 260);
+  } catch (_) {
+    // مسار فيه % غير صالحة للفك: الاسم كما هو، لا خطأ.
+    return name.slice(0, 260);
+  }
 }
 
 function mimeOf(filePath) {
@@ -3769,10 +3782,7 @@ async function addGalleryImage(req, res) {
         gallery: data,
       });
   } catch (err) {
-    if (err.number === 2601 || err.number === 2627) {
-      return fail(res, 409, 'تغيّرت صورة الخانة للتو. حدّث المعرض وحاول مرة أخرى.');
-    }
-    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر إضافة صورة المعرض.'));
+    return galleryFail(res, err, 'تعذر إضافة صورة المعرض.');
   }
 }
 
@@ -3810,8 +3820,15 @@ async function approveCatalogImage(req, res) {
     if (target.error) return fail(res, 400, target.error);
     let kind;
     let sourcePath;
+    let content = null;
+    // Whole (صورة كاملة النوع) مقبولة: للمنتج Model3D
+    // وللمكوّن Final، عبر validateGalleryKind أدناه.
     const wantedKind = req.body?.kind
-      ? gallery.normalizeKind(req.body.kind) : null;
+      ? (gallery.validateGalleryKind({
+        kind: req.body.kind, componentId,
+        hasComponents: target.hasComponents,
+      }).kind || gallery.normalizeKind(req.body.kind, { read: true }))
+      : null;
     if (req.body?.kind && !wantedKind) {
       return fail(res, 400, 'نوع الصورة غير معروف.');
     }
@@ -3822,15 +3839,27 @@ async function approveCatalogImage(req, res) {
       if (!image) return fail(res, 404, 'صورة الكتالوج المقترحة ليست لهذا المنتج.');
       kind = wantedKind || gallery.KIND.Model3D;
       sourcePath = image.path || null;
+      if (!sourcePath) {
+        // صورة كاملة بلا مسار: انسخ محتواها من الكتالوج
+        // حتى تظهر في الويب والموبايل بنفس الخانة والحالة،
+        // ولا يُحفظ صف فارغ يكسر قيود JobOrderImages.
+        content = await q.catalogImageContent(
+          loaded.pool, productId, catalogImageId);
+        if (!content) {
+          return fail(res, 400, 'صورة الكتالوج المقترحة بلا ملف صورة، فلا يمكن تبنيها. اختر صورة أخرى.');
+        }
+      }
     } else {
       const componentCatalog = await q.componentCatalogImages(
         loaded.pool, [componentId]);
       const image = (componentCatalog.get(Number(componentId)) || [])
         .find((img) => Number(img.componentImageId) === Number(componentImageId));
       if (!image) return fail(res, 404, 'صورة الكتالوج المقترحة ليست لهذا المكوّن.');
-      kind = wantedKind || gallery.normalizeKind(image.kind)
-        || gallery.KIND.Final;
+      kind = wantedKind || gallery.catalogComponentKind(image.kind);
       sourcePath = image.path || null;
+      if (!sourcePath) {
+        return fail(res, 400, 'صورة الكتالوج المقترحة بلا ملف صورة، فلا يمكن تبنيها. اختر صورة أخرى.');
+      }
     }
     const kindCheck = gallery.validateGalleryKind({
       kind, componentId, hasComponents: target.hasComponents,
@@ -3856,8 +3885,10 @@ async function approveCatalogImage(req, res) {
         : gallery.SOURCE.CatalogComponent,
       sourceRefId: catalogImageId || componentImageId,
       sourcePath,
+      content,
       fileName: fileNameOf(sourcePath),
-      mimeType: mimeOf(sourcePath),
+      mimeType: mimeOf(sourcePath)
+        || (content ? 'image/jpeg' : null),
       note: composed,
       actor: actorName(req.auth),
       eventAction: gallery.EVENT.Adopt,
@@ -3872,10 +3903,7 @@ async function approveCatalogImage(req, res) {
         gallery: data,
       });
   } catch (err) {
-    if (err.number === 2601 || err.number === 2627) {
-      return fail(res, 409, 'تغيّرت صورة الخانة للتو. حدّث المعرض وحاول مرة أخرى.');
-    }
-    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تبنّي اقتراح الكتالوج.'));
+    return galleryFail(res, err, 'تعذر تبنّي اقتراح الكتالوج.');
   }
 }
 
@@ -3909,7 +3937,7 @@ async function deleteGalleryImage(req, res) {
       gallery: data,
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر حذف صورة المعرض.'));
+    return galleryFail(res, err, 'تعذر حذف صورة المعرض.');
   }
 }
 
@@ -3954,6 +3982,7 @@ async function approveAllCatalog(req, res) {
         && gallery.isCompleteStatus(row.status));
     let adoptedCount = 0;
     let skippedCount = 0;
+    let failedCount = 0;
     for (const detail of details) {
       const productId = Number(detail.productId);
       const productComponents = components
@@ -3966,24 +3995,41 @@ async function approveAllCatalog(req, res) {
           skippedCount += 1;
           return;
         }
-        await q.insertGalleryImage(loaded.pool, {
-          partyId: loaded.invoice.partyId,
-          invoiceId,
-          detailId: detail.detailId,
-          productId,
-          componentId,
-          kind,
-          status: gallery.STATUS.Ready,
-          source,
-          sourceRefId,
-          sourcePath,
-          fileName: fileNameOf(sourcePath),
-          mimeType: mimeOf(sourcePath),
-          actor: actorName(req.auth),
-          eventAction: gallery.EVENT.Adopt,
-          supersedeNote: 'استُبدلت بتبنّي كل مقترحات الكتالوج.',
-        });
-        adoptedCount += 1;
+        // خانة واحدة فاشلة لا تُسقط تبنّي باقي الخانات،
+        // ولا تصل رسالة قاعدة بيانات خام للمستخدم أبدًا.
+        try {
+          let content = null;
+          if (!sourcePath && source === gallery.SOURCE.CatalogProduct) {
+            content = await q.catalogImageContent(
+              loaded.pool, productId, sourceRefId);
+          }
+          if (!sourcePath && !content) {
+            failedCount += 1;
+            return;
+          }
+          await q.insertGalleryImage(loaded.pool, {
+            partyId: loaded.invoice.partyId,
+            invoiceId,
+            detailId: detail.detailId,
+            productId,
+            componentId,
+            kind,
+            status: gallery.STATUS.Ready,
+            source,
+            sourceRefId,
+            sourcePath,
+            content,
+            fileName: fileNameOf(sourcePath),
+            mimeType: mimeOf(sourcePath)
+              || (content ? 'image/jpeg' : null),
+            actor: actorName(req.auth),
+            eventAction: gallery.EVENT.Adopt,
+            supersedeNote: 'استُبدلت بتبنّي كل مقترحات الكتالوج.',
+          });
+          adoptedCount += 1;
+        } catch (_) {
+          failedCount += 1;
+        }
       };
       const suggestions = catalog.get(productId) || [];
       if (suggestions.length > 0) {
@@ -4001,8 +4047,7 @@ async function approveAllCatalog(req, res) {
         for (const kind of [gallery.KIND.Drawing,
           gallery.KIND.Manufacturing]) {
           const suggestion = compSuggestions.find(
-            (img) => (gallery.normalizeKind(img.kind)
-              || gallery.KIND.Final) === kind);
+            (img) => gallery.catalogComponentKind(img.kind) === kind);
           if (!suggestion) continue;
           await adopt({
             componentId: component.componentId,
@@ -4014,6 +4059,9 @@ async function approveAllCatalog(req, res) {
         }
       }
     }
+    if (adoptedCount === 0 && failedCount > 0 && skippedCount === 0) {
+      return fail(res, 409, 'تعذر تبنّي مقترحات الكتالوج الآن. حدّث المعرض وحاول مرة أخرى.');
+    }
     if (adoptedCount === 0 && skippedCount > 0) {
       return fail(res, 403, 'تبنّي مقترحات الكتالوج لهذه الخانات لمدير المصنع أو مدير الإنتاج أو الأدمن أو المهندس المسند المختص فقط.');
     }
@@ -4024,11 +4072,11 @@ async function approveAllCatalog(req, res) {
       approvedCount: adoptedCount,
       adoptedCount,
       skippedCount,
+      failedCount,
       gallery: data,
     });
   } catch (err) {
-    return fail(res, err.statusCode || 500,
-      publicMessage(err, 'تعذر تبنّي مقترحات الكتالوج.'));
+    return galleryFail(res, err, 'تعذر تبنّي مقترحات الكتالوج.');
   }
 }
 
@@ -4059,7 +4107,7 @@ async function approveGalleryImage(req, res) {
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
     return ok(res, `اعتُمدت ${gallery.kindLabel(row.kind)}.`, { gallery: data });
   } catch (err) {
-    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر اعتماد الصورة.'));
+    return galleryFail(res, err, 'تعذر اعتماد الصورة.');
   }
 }
 
@@ -4132,8 +4180,7 @@ async function setGallerySlotState(req, res) {
         gallery: data,
       });
   } catch (err) {
-    return fail(res, err.statusCode || 500,
-      publicMessage(err, 'تعذر تسجيل حالة خانة الصورة.'));
+    return galleryFail(res, err, 'تعذر تسجيل حالة خانة الصورة.');
   }
 }
 
@@ -4170,8 +4217,7 @@ async function clearGallerySlotState(req, res) {
     const data = await buildGallery(loaded.pool, req.auth, loaded.invoice);
     return ok(res, 'أُلغيت حالة الخانة وعادت مطلوبة.', { gallery: data });
   } catch (err) {
-    return fail(res, err.statusCode || 500,
-      publicMessage(err, 'تعذر إلغاء حالة خانة الصورة.'));
+    return galleryFail(res, err, 'تعذر إلغاء حالة خانة الصورة.');
   }
 }
 
@@ -4193,7 +4239,7 @@ async function galleryImageContent(req, res) {
     res.set('Cache-Control', 'private, max-age=86400');
     return res.send(Buffer.from(row.content));
   } catch (err) {
-    return fail(res, err.statusCode || 500, publicMessage(err, 'تعذر تحميل صورة المعرض.'));
+    return galleryFail(res, err, 'تعذر تحميل صورة المعرض.');
   }
 }
 
