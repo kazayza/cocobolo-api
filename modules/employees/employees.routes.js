@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const employeesController = require('./employees.controller');
+const { getMyProfile } = require('./my-profile');
 const { authenticate, requirePolicy } = require('../../core/auth.middleware');
 const policies = require('../../shared/authorization.policy');
 // Phase 0: deny-by-default — كل مسارات الوحدة تتطلب جلسة صالحة.
@@ -21,6 +22,12 @@ router.get('/lookups', employeesController.getLookups);
 // جلب الموظفين النشطين
 // GET /api/employees/active
 router.get('/active', employeesController.getActive);
+
+// ملفي الشخصي — بيانات موظف الجلسة نفسه فقط، بلا معرف من العميل
+// (employeeId مختلف يُرفض 403 داخل المعالج). قبل /:id حتى لا
+// تُلتقط «me» كمعرف موظف.
+// GET /api/employees/me/profile
+router.get('/me/profile', getMyProfile);
 
 // جلب كل الموظفين
 // GET /api/employees
