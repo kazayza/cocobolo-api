@@ -346,17 +346,14 @@ const jobOrder = {
     || roles.factoryManager(a)
     || roles.productionManager(a)
     || roles.productionOfficer(a)
-    || roles.designEngineer(a)
-    || roles.executionEngineer(a)
     || hasClaim(a, 'frm_JobOrders:View'),
-  // عرض مراجعة الجوب أوردر لكل فاتورة (بوابة JobSpec).
+  // عرض مراجعة الجوب أوردر: المهندس بالمقعد الصريح على العميل
+  // وحده (فحص صفي في المتحكم)، لا بالدور لكل العملاء.
   canViewReview: (a) => jobOrder.canApproveExecution(a)
     || roles.factory(a)
     || roles.factoryManager(a)
     || roles.productionManager(a)
     || roles.productionOfficer(a)
-    || roles.designEngineer(a)
-    || roles.executionEngineer(a)
     || hasClaim(a, 'frm_JobOrders:View'),
   // ورقة الجوب أوردر بالأدوار (JobOrderSheetAccess) — وموظف
   // مبيعات العميل نفسه فحص صفي في المتحكم. مدير الحسابات أُضيف
@@ -368,8 +365,6 @@ const jobOrder = {
     || roles.factoryManager(a)
     || roles.factory(a)
     || roles.productionOfficer(a)
-    || roles.designEngineer(a)
-    || roles.executionEngineer(a)
     || hasClaim(a, 'frm_JobOrderSheet:View'),
   // اختيار منتجات لورقة الجوب أوردر بلا ربط إلزامي بفاتورة
   // وطباعتها (بند بيومى 3): نفس بوابة الورقة تمامًا — أصحاب
@@ -377,7 +372,11 @@ const jobOrder = {
   // ومدير الحسابات والأدمن — مضافًا إليها موظف المبيعات محصورًا
   // في عملائه فقط (النطاق الصفي في job-order.logic والاستعلام،
   // والفرض على الخادم قبل أي بحث أو بناء ورقة).
+  // اختيار بلا فاتورة/عميل: لا مقعد يقيّده، فيبقى للمهندسين
+  // بالدور؛ ورقة فاتورة بعينها بالمقعد الصريح على عميلها.
   canSelectSheetProducts: (a) => jobOrder.canViewSheetByRole(a)
+    || roles.designEngineer(a)
+    || roles.executionEngineer(a)
     || roles.sales(a),
   // تعيين/تغيير مهندس التنفيذ بالأدوار (بند بيومى 2): الأدمن
   // ومدير المصنع دائمًا، قبل اعتماد العميل وبعده. مهندس التصميم
@@ -984,9 +983,9 @@ const manufacturing = {
     || hasClaim(a, 'frm_ProductionPlans:View'),
   // _canView في متابعة المراحل: نفس المجموعة + مهندسا التصميم والتنفيذ،
   // ومن عداهم يرى مراحله المعيّن عليها فقط (تُصفّى داخل الوحدة).
-  canViewAllStages: (a) => manufacturing.canViewAllPlans(a)
-    || roles.designEngineer(a)
-    || roles.executionEngineer(a),
+  // مهندسا التصميم والتنفيذ بالمقعد الصريح على العميل وحده،
+  // لا رؤية كل المراحل بالدور.
+  canViewAllStages: (a) => manufacturing.canViewAllPlans(a),
   // رؤية خطة الصيانة (MaintenanceStagePlanService.CanViewPlan +
   // DeliveryPermissions.CanViewMaintenance في بلازور): أصحاب المتابعة
   // أو صلاحية عرض الصيانة لشخص بعينه. مسؤول المرحلة/الجودة يراها

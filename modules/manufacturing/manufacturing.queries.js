@@ -206,9 +206,14 @@ async function usernamesOfUsers(pool, userIds) {
   return map;
 }
 
-// ─── مقعدا مهندس التصميم/التنفيذ (JobOrderReviewService) ─────
-// المعيّن على العميل في JobOrderEngineers، وإلا أصحاب الدور في فرع
-// الصفقة (آخر عرض سعر مقبول). الأسماء لا الأدوار.
+// ─── مقعدا مهندس التصميم/التنفيذ ───────────────────────────
+// آخر تعديل بيومى: المقعد الصريح بمعرف الموظف في
+// JobOrderEngineers هو الحاكم وحده في الخطط والمهام ومتابعة
+// المراحل والمراجعة والاعتماد والصور والصيانة. لا دور ولا فرع
+// ولا أول اسم مستخدم يعرض العمل لغير المسند. إن فرغ مقعد
+// التنفيذ أُنشئت مهمة إسناد مفتوحة واحدة لكل مدير مسؤول
+// (مدير المصنع، وإلا الأدمن) على CRM_Tasks القائمة، بلا جدول
+// أو سكريبت جديد، ولا تتكرر ما دامت مفتوحة.
 async function assignedEngineerEmployee(pool, partyId, column) {
   if (!(partyId > 0) || !(await tableReady(pool, 'JobOrderEngineers'))) return null;
   const result = await pool.request()
@@ -218,69 +223,19 @@ async function assignedEngineerEmployee(pool, partyId, column) {
   return id == null ? null : Number(id);
 }
 
-async function dealBranch(pool, partyId) {
-  const quoteResult = await pool.request()
-    .input('partyId', sql.Int, partyId)
-    .query(`
-      SELECT TOP 1 EmpId, CreatedBy, WarehouseID
-      FROM Quotations
-      WHERE PartyID = @partyId AND Status = 'Accepted'
-      ORDER BY QuotationID DESC`);
-  const quote = quoteResult.recordset[0];
-  if (!quote) return null;
-  if (quote.EmpId != null) {
-    const branch = await employeeBranch(pool, quote.EmpId);
-    if (branch != null) return branch;
-  }
-  if (quote.CreatedBy) {
-    const userResult = await pool.request()
-      .input('username', sql.NVarChar(100), quote.CreatedBy)
-      .query(`SELECT employeeID, DefaultBranchID FROM Users WHERE Username = @username`);
-    const user = userResult.recordset[0];
-    if (user?.employeeID != null) {
-      const branch = await employeeBranch(pool, user.employeeID);
-      if (branch != null) return branch;
-    }
-    if (user?.DefaultBranchID != null) return Number(user.DefaultBranchID);
-  }
-  if (quote.WarehouseID != null) {
-    const whResult = await pool.request()
-      .input('warehouseId', sql.Int, quote.WarehouseID)
-      .query(`SELECT BranchID FROM Warehouses WHERE WarehouseID = @warehouseId`);
-    const branch = whResult.recordset[0]?.BranchID;
-    return branch ? Number(branch) : null;
-  }
-  return null;
-}
-
-async function employeeBranch(pool, employeeId) {
+async function engineerSeats(pool, partyId) {
+  const seats = { designEmployeeId: null, executionEmployeeId: null };
+  if (!(partyId > 0) || !(await tableReady(pool, 'JobOrderEngineers'))) return seats;
   const result = await pool.request()
-    .input('employeeId', sql.Int, employeeId)
-    .query(`SELECT BranchID FROM Employees WHERE EmployeeID = @employeeId`);
-  const branch = result.recordset[0]?.BranchID;
-  return branch == null ? null : Number(branch);
-}
-
-async function roleUsernamesInBranch(pool, role, branchId) {
-  const result = await pool.request().query(`
-    SELECT u.Username, u.Role, u.employeeID, u.DefaultBranchID, e.BranchID AS EmployeeBranchID
-    FROM Users u
-    LEFT JOIN Employees e ON e.EmployeeID = u.employeeID
-    WHERE (u.IsActive IS NULL OR u.IsActive = 1)
-      AND u.Username IS NOT NULL AND u.Role IS NOT NULL AND u.employeeID IS NOT NULL`);
-  const wanted = role.replace(/\s+/g, '').toLowerCase();
-  return result.recordset
-    .filter((u) => String(u.Role).replace(/\s+/g, '').toLowerCase() === wanted)
-    .filter((u) => {
-      if (branchId == null) return true;
-      const branch = u.EmployeeBranchID != null ? u.EmployeeBranchID : u.DefaultBranchID;
-      return branch != null && Number(branch) === Number(branchId);
-    })
-    .map((u) => u.Username)
-    .filter(Boolean)
-    .filter((name, i, arr) => arr.findIndex(
-      (n) => n.toLowerCase() === name.toLowerCase(),
-    ) === i);
+    .input('partyId', sql.Int, partyId)
+    .query(`SELECT DesignEmployeeId, ExecutionEmployeeId
+            FROM dbo.JobOrderEngineers WHERE PartyId = @partyId`);
+  const row = result.recordset[0];
+  if (row) {
+    seats.designEmployeeId = row.DesignEmployeeId ?? null;
+    seats.executionEmployeeId = row.ExecutionEmployeeId ?? null;
+  }
+  return seats;
 }
 
 // معرف موظف جلسة المستخدم من قاعدة البيانات إن لم يحمله التوكن:
@@ -296,89 +251,174 @@ async function myEmployeeId(pool, auth) {
   return id == null ? null : Number(id);
 }
 
-async function myBranchId(pool, auth, employeeId) {
-  if (employeeId != null) {
-    const branch = await employeeBranch(pool, employeeId);
-    if (branch != null) return branch;
-  }
-  if (!(Number(auth?.userId) > 0)) return null;
-  const result = await pool.request()
-    .input('userId', sql.Int, auth.userId)
-    .query(`SELECT DefaultBranchID FROM Users WHERE UserID = @userId`);
-  const branch = result.recordset[0]?.DefaultBranchID;
-  return branch == null ? null : Number(branch);
+function normalizedRole(value) {
+  return String(value || '').replace(/[\s_-]+/g, '').toLowerCase();
 }
 
-function hasEngineerRole(auth, kind) {
-  const current = String(auth?.role || '').replace(/[\s_-]+/g, '').toLowerCase();
-  if (kind === 'design') {
-    return current === 'designengineer' || current === 'مهندستصميم';
-  }
-  return current === 'executionengineer'
-    || current === 'مهندستنفيذ' || current === 'مهندستنفيد';
+async function assignmentManagers(pool) {
+  const result = await pool.request().query(`
+    SELECT u.Username, u.Role, u.employeeID AS employeeId
+    FROM Users u
+    INNER JOIN Employees e ON e.EmployeeID = u.employeeID
+    WHERE (u.IsActive IS NULL OR u.IsActive = 1)
+      AND u.Username IS NOT NULL AND u.employeeID IS NOT NULL
+      AND (e.Status = N'نشط' OR e.Status = N'Active')`);
+  const byRole = (role) => result.recordset
+    .filter((u) => normalizedRole(u.Role) === role);
+  const factory = byRole('factorymanager');
+  const chosen = factory.length ? factory : byRole('admin');
+  const seen = new Set();
+  return chosen.filter((u) => {
+    const id = Number(u.employeeId);
+    if (!(id > 0) || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  }).map((u) => ({
+    employeeId: Number(u.employeeId), username: u.Username,
+  }));
 }
 
-// أسماء مستخدمي مقعد المهندس على عميل للإشعارات: كل حسابات
-// الموظف المسند، لا أول اسم مستخدم فقط. والفرع احتياطي عند
-// فراغ المقعد وحده.
-async function engineerRecipients(pool, partyId, kind) {
+async function ensureExecutionSeatAssignmentTask(pool, {
+  partyId, partyName = null, actor = 'System',
+} = {}) {
+  const id = Number(partyId) || null;
+  if (!id) return [];
+  try {
+    const assigned = await assignedEngineerEmployee(
+      pool, id, 'ExecutionEmployeeId',
+    );
+    if (assigned != null) return [];
+    if (!(await tableReady(pool, 'CRM_Tasks'))) return [];
+    let name = String(partyName || '').trim();
+    if (!name) {
+      const party = await pool.request()
+        .input('partyId', sql.Int, id)
+        .query(`SELECT PartyName FROM Parties WHERE PartyID = @partyId`);
+      name = String(party.recordset[0]?.PartyName || '').trim() || 'العميل';
+    }
+    const managers = await assignmentManagers(pool);
+    const created = [];
+    const description = `إسناد مهندس تنفيذ للعميل ${name}: مقعد مهندس التنفيذ فارغ، عيّن مهندس التنفيذ المسؤول حتى تظهر له الخطط والمراحل والاعتماد والصور.`;
+    for (const manager of managers) {
+      const result = await pool.request()
+        .input('partyId', sql.Int, id)
+        .input('assignedTo', sql.Int, manager.employeeId)
+        .input('description', sql.NVarChar(sql.MAX), description)
+        .input('title', sql.NVarChar(250), `إسناد مهندس تنفيذ — ${name}`.slice(0, 250))
+        .input('actor', sql.NVarChar(100), String(actor || 'System').slice(0, 100))
+        .query(`
+          DECLARE @InsertedTasks TABLE (TaskID int NOT NULL);
+          INSERT INTO CRM_Tasks (
+            PartyID, AssignedTo, TaskDescription, DueDate, Priority,
+            Status, AssignmentSource, TaskScope, IsActive, CreatedBy,
+            CreatedAt, ReminderEnabled, LinkedEntityType,
+            LinkedEntityId, LinkedEntityTitle
+          )
+          OUTPUT INSERTED.TaskID INTO @InsertedTasks (TaskID)
+          SELECT @partyId, @assignedTo, @description,
+            CAST(GETDATE() AS date), N'High', N'Pending',
+            N'ExecutionSeat', N'General', 1, @actor, GETDATE(), 1,
+            N'Customer', @partyId, @title
+          WHERE NOT EXISTS (
+            SELECT 1 FROM CRM_Tasks
+            WHERE PartyID = @partyId AND AssignedTo = @assignedTo
+              AND AssignmentSource = N'ExecutionSeat'
+              AND ISNULL(TaskScope, N'') = N'General'
+              AND IsActive = 1
+              AND Status NOT IN (N'Completed', N'Cancelled')
+          );
+          SELECT TaskID FROM @InsertedTasks;`);
+      const taskId = result.recordset[0]?.TaskID;
+      if (!taskId) continue;
+      created.push(taskId);
+      try {
+        const notifications = require('../notifications/notifications.queries');
+        await notifications.createNotification({
+          title: 'إسناد مهندس تنفيذ',
+          message: description,
+          recipientUser: manager.username,
+          relatedTable: 'CRM_Tasks',
+          relatedId: taskId,
+          formName: 'crm/general-tasks',
+          createdBy: String(actor || 'System'),
+        });
+      } catch (err) {
+        console.error('execution seat assignment notice:', err.message);
+      }
+    }
+    return created;
+  } catch (err) {
+    // فشل مهمة الإسناد لا يوسّع النطاق ولا يُسقط القراءة الأصلية.
+    console.error('execution seat assignment task:', err.message);
+    return [];
+  }
+}
+
+async function ensureExecutionSeatAssignmentTasks(pool, parties, actor) {
+  const unique = new Map();
+  for (const party of parties || []) {
+    const partyId = Number(party?.partyId ?? party) || null;
+    if (partyId && !unique.has(partyId)) {
+      unique.set(partyId, party?.partyName || party?.clientName || null);
+    }
+  }
+  const created = [];
+  for (const [partyId, partyName] of unique) {
+    created.push(...await ensureExecutionSeatAssignmentTask(pool, {
+      partyId, partyName, actor,
+    }));
+  }
+  return created;
+}
+
+// أسماء مستخدمي مقعد المهندس للإشعارات: كل حسابات الموظف
+// المسند فقط. المقعد الفارغ لا يحوّل الإشعار لأصحاب الدور؛
+// مهمة الإسناد للمدير هي المسار الوحيد.
+async function engineerRecipients(pool, partyId, kind, actor = 'System') {
   if (!(partyId > 0)) return [];
   const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
-  const role = kind === 'design' ? 'DesignEngineer' : 'ExecutionEngineer';
   const assigned = await assignedEngineerEmployee(pool, partyId, column);
-  if (assigned != null) {
-    const result = await pool.request()
-      .input('employeeId', sql.Int, assigned)
-      .query(`
-        SELECT Username FROM Users
-        WHERE employeeID = @employeeId
-          AND (IsActive IS NULL OR IsActive = 1) AND Username IS NOT NULL`);
-    return [...new Set(result.recordset.map((r) => r.Username).filter(Boolean))];
+  if (assigned == null) {
+    if (kind === 'execution') {
+      await ensureExecutionSeatAssignmentTask(pool, { partyId, actor });
+    }
+    return [];
   }
-  const branch = await dealBranch(pool, partyId);
-  if (branch == null) return [];
-  return roleUsernamesInBranch(pool, role, branch);
+  const result = await pool.request()
+    .input('employeeId', sql.Int, assigned)
+    .query(`
+      SELECT Username FROM Users
+      WHERE employeeID = @employeeId
+        AND (IsActive IS NULL OR IsActive = 1) AND Username IS NOT NULL`);
+  return [...new Set(result.recordset.map((r) => r.Username).filter(Boolean))];
 }
 
-// هل المستخدم صاحب مقعد المهندس على هذا العميل؟ المقعد الصريح
-// بمعرف الموظف حاكم بلا شرط دور ولا مطابقة اسم مستخدم، وغير
-// المسند بنفس الدور لا يدخل. الفرع احتياطي عند فراغ المقعد فقط.
 async function isEngineerSeat(pool, auth, partyId, kind) {
   if (!(partyId > 0)) return false;
   const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
   const assigned = await assignedEngineerEmployee(pool, partyId, column);
-  const mine = await myEmployeeId(pool, auth);
-  if (assigned != null) {
-    return logic.engineerSeatDecision({
-      assignedEmployeeId: assigned, myEmployeeId: mine,
+  if (assigned == null && kind === 'execution') {
+    await ensureExecutionSeatAssignmentTask(pool, {
+      partyId, actor: auth?.username || 'System',
     });
   }
-  if (!hasEngineerRole(auth, kind)) return false;
-  const [myBranch, branch] = await Promise.all([
-    myBranchId(pool, auth, mine),
-    dealBranch(pool, partyId),
-  ]);
+  const mine = await myEmployeeId(pool, auth);
   return logic.engineerSeatDecision({
-    assignedEmployeeId: null,
-    myEmployeeId: mine,
-    hasRole: true,
-    myBranchId: myBranch,
-    dealBranchId: branch,
+    assignedEmployeeId: assigned, myEmployeeId: mine,
   });
 }
 
-// عملاء مقعد المهندس من قائمة، بنفس قاعدة المقعد الصريح:
-// المسند بمعرف موظفه ولو اختلف دوره، وغير المسند بنفس الدور
-// خارج مقعد غيره، والفرع احتياطي عند فراغ المقعد وحده.
+// عملاء مقعد المهندس من قائمة، بالمقعد الصريح وحده. فراغ مقعد
+// التنفيذ ينشئ مهمة الإسناد للمدير ولا يضيف العميل لأي صاحب دور.
 async function engineerSeatParties(pool, auth, partyIds, kind) {
   const result = new Set();
-  if (!partyIds.length) return result;
+  const ids = [...new Set((partyIds || []).map(Number).filter((id) => id > 0))];
+  if (!ids.length) return result;
   const column = kind === 'design' ? 'DesignEmployeeId' : 'ExecutionEmployeeId';
   const assigned = new Map();
-  const seatKnown = await tableReady(pool, 'JobOrderEngineers');
-  if (seatKnown) {
+  if (await tableReady(pool, 'JobOrderEngineers')) {
     const request = pool.request();
-    const names = partyIds.map((id, i) => {
+    const names = ids.map((id, i) => {
       request.input(`p${i}`, sql.Int, id);
       return `@p${i}`;
     });
@@ -386,28 +426,24 @@ async function engineerSeatParties(pool, auth, partyIds, kind) {
       SELECT PartyId, ${column} AS employeeId
       FROM dbo.JobOrderEngineers WHERE PartyId IN (${names.join(',')})`);
     for (const row of rows.recordset) {
-      if (row.employeeId != null) assigned.set(Number(row.PartyId), Number(row.employeeId));
+      if (row.employeeId != null) {
+        assigned.set(Number(row.PartyId), Number(row.employeeId));
+      }
     }
   }
   const mine = await myEmployeeId(pool, auth);
-  const hasRole = hasEngineerRole(auth, kind);
-  const myBranch = hasRole ? await myBranchId(pool, auth, mine) : null;
-  for (const partyId of partyIds) {
-    const assignedId = assigned.has(partyId) ? assigned.get(partyId) : null;
-    if (assignedId != null) {
-      if (logic.engineerSeatDecision({
-        assignedEmployeeId: assignedId, myEmployeeId: mine,
-      })) result.add(partyId);
-    } else if (hasRole && myBranch != null
-      && logic.engineerSeatDecision({
-        assignedEmployeeId: null,
-        myEmployeeId: mine,
-        hasRole,
-        myBranchId: myBranch,
-        dealBranchId: await dealBranch(pool, partyId),
-      })) {
-      result.add(partyId);
-    }
+  const empty = [];
+  for (const partyId of ids) {
+    const assignedId = assigned.get(partyId) ?? null;
+    if (logic.engineerSeatDecision({
+      assignedEmployeeId: assignedId, myEmployeeId: mine,
+    })) result.add(partyId);
+    if (assignedId == null && kind === 'execution') empty.push(partyId);
+  }
+  if (empty.length) {
+    await ensureExecutionSeatAssignmentTasks(
+      pool, empty, auth?.username || 'System',
+    );
   }
   return result;
 }
@@ -1135,6 +1171,10 @@ module.exports = {
   columnReady,
   usernameOfUser,
   usernamesOfUsers,
+  engineerSeats,
+  myEmployeeId,
+  ensureExecutionSeatAssignmentTask,
+  ensureExecutionSeatAssignmentTasks,
   engineerRecipients,
   isEngineerSeat,
   engineerSeatParties,

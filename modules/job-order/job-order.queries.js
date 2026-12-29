@@ -8,6 +8,7 @@
 const { sql, connectDB } = require('../../core/database');
 const logic = require('./job-order.logic');
 const gallery = require('./job-order.gallery');
+const imagePolicy = require('../../shared/image-policy');
 
 const readyCache = new Map();
 
@@ -70,6 +71,35 @@ async function usernameForEmployee(pool, employeeId) {
             WHERE employeeID = @employeeId
               AND (IsActive IS NULL OR IsActive = 1) AND Username IS NOT NULL`);
   return result.recordset[0]?.Username || null;
+}
+
+async function usernamesForEmployee(pool, employeeId) {
+  if (employeeId == null) return [];
+  const result = await pool.request()
+    .input('employeeId', sql.Int, employeeId)
+    .query(`SELECT Username FROM Users
+            WHERE employeeID = @employeeId
+              AND (IsActive IS NULL OR IsActive = 1)
+              AND Username IS NOT NULL`);
+  return [...new Set(result.recordset.map((r) => r.Username).filter(Boolean))];
+}
+
+async function myEmployeeId(pool, auth) {
+  const fromAuth = Number(auth?.employeeId) || null;
+  if (fromAuth != null) return fromAuth;
+  if (!(Number(auth?.userId) > 0)) return null;
+  const result = await pool.request()
+    .input('userId', sql.Int, auth.userId)
+    .query(`SELECT employeeID FROM Users WHERE UserID = @userId`);
+  const id = result.recordset[0]?.employeeID;
+  return id == null ? null : Number(id);
+}
+
+async function ensureExecutionSeatTask(pool, partyId, actor = 'System') {
+  const manufacturing = require('../manufacturing/manufacturing.queries');
+  return manufacturing.ensureExecutionSeatAssignmentTask(pool, {
+    partyId, actor,
+  });
 }
 
 async function employeeBranch(pool, employeeId) {
@@ -161,37 +191,27 @@ async function roleUsernamesAll(pool, role) {
     .map((u) => u.Username);
 }
 
+// مستقبلو المقعد الصريح فقط: كل حسابات الموظف المسند، ولا
+// احتياطي دور أو فرع عند فراغ المقعد. فراغ التنفيذ ينشئ مهمة
+// إسناد للمدير المسؤول بدل إشعار كل أصحاب الدور.
 async function designRecipients(pool, partyId) {
   const seats = await engineerSeats(pool, partyId);
-  if (seats.designEmployeeId != null) {
-    const username = await usernameForEmployee(pool, seats.designEmployeeId);
-    return username ? [username] : [];
-  }
-  return roleUsernames(pool, 'DesignEngineer', await dealBranch(pool, partyId));
+  return seats.designEmployeeId == null
+    ? [] : usernamesForEmployee(pool, seats.designEmployeeId);
 }
 
-async function executionRecipients(pool, partyId) {
+async function executionRecipients(pool, partyId, actor = 'System') {
   if (!(partyId > 0)) return [];
   const seats = await engineerSeats(pool, partyId);
-  if (seats.executionEmployeeId != null) {
-    const username = await usernameForEmployee(pool, seats.executionEmployeeId);
-    return username ? [username] : [];
+  if (seats.executionEmployeeId == null) {
+    await ensureExecutionSeatTask(pool, partyId, actor);
+    return [];
   }
-  return roleUsernames(pool, 'ExecutionEngineer', await factoryBranch(pool));
+  return usernamesForEmployee(pool, seats.executionEmployeeId);
 }
 
-// ExecutionReviewRecipientsAsync (دعوة الاجتماع): المعيّن، وإلا
-// أصحاب الدور في فرع الصفقة — وبلا فرع صفقة لا مستقبلين.
-async function executionInviteRecipients(pool, partyId) {
-  if (!(partyId > 0)) return [];
-  const seats = await engineerSeats(pool, partyId);
-  if (seats.executionEmployeeId != null) {
-    const username = await usernameForEmployee(pool, seats.executionEmployeeId);
-    return username ? [username] : [];
-  }
-  const branch = await dealBranch(pool, partyId);
-  if (branch == null) return [];
-  return roleUsernames(pool, 'ExecutionEngineer', branch);
+async function executionInviteRecipients(pool, partyId, actor = 'System') {
+  return executionRecipients(pool, partyId, actor);
 }
 
 async function salesRecipients(pool, partyId) {
@@ -351,10 +371,11 @@ async function peopleNamesBatch(pool, heads) {
 
 // هل المستخدم صاحب مقعد مهندس على أي عميل؟ (UserCanOpenJobAsync)
 async function isEngineerAccount(pool, auth) {
-  if (auth?.employeeId == null) return false;
+  const employeeId = await myEmployeeId(pool, auth);
+  if (employeeId == null) return false;
   if (!(await tableReady(pool, 'JobOrderEngineers'))) return false;
   const result = await pool.request()
-    .input('employeeId', sql.Int, auth.employeeId)
+    .input('employeeId', sql.Int, employeeId)
     .query(`SELECT TOP 1 1 AS ok FROM dbo.JobOrderEngineers
             WHERE DesignEmployeeId = @employeeId
                OR ExecutionEmployeeId = @employeeId`);
@@ -1236,6 +1257,18 @@ async function lockSlot(transaction, row) {
 // الحذف أيضًا هنا بمعناه: supersedeGalleryImage أدناه،
 // لا حذف فيزيائي يكسر السجل.
 async function insertGalleryImage(pool, row) {
+  if (row.content) {
+    const imageError = imagePolicy.imageContentError(row.content, {
+      fileName: row.fileName || '',
+      mimeType: row.mimeType || '',
+      label: 'الصورة',
+    });
+    if (imageError) {
+      const err = new Error(imageError);
+      err.statusCode = 400;
+      throw err;
+    }
+  }
   // تطبيع قبل أي كتابة حتى لا تصل قيمة تكسر قيود
   // JobOrderImages: نوع معروف بصيغته المكتوبة، وأنواع
   // المنتج الكامل (WholeKinds) بلا مكوّن، وحالة ومصدر
@@ -1793,6 +1826,9 @@ module.exports = {
   inParams,
   engineerSeats,
   usernameForEmployee,
+  usernamesForEmployee,
+  myEmployeeId,
+  ensureExecutionSeatTask,
   dealBranch,
   factoryBranch,
   roleUsernames,

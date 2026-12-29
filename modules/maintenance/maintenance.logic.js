@@ -153,7 +153,11 @@ const perms = {
 
 function capabilities(auth) {
   return {
-    canViewMaintenance: perms.canView(auth),
+    // المهندس يدخل بنطاق مقعده الصريح على العميل وحده
+    // (تصفية صفية في الاستعلامات)، لا بكل أوامر الصيانة.
+    canViewMaintenance: perms.canView(auth)
+      || policy.roles.designEngineer(auth)
+      || policy.roles.executionEngineer(auth),
     canCreateMaintenanceOrder: perms.canCreateOrder(auth),
     canTransitionMaintenance: perms.canTransition(auth),
     canCloseMaintenanceByReplacement: perms.canCloseByReplacement(auth),
@@ -168,13 +172,15 @@ function capabilities(auth) {
     canDecideMaintenancePenalty: perms.canDecidePenalty(auth),
     canOverrideMaintenancePayment: perms.canOverridePayment(auth),
     canCreateMaintenancePlan: perms.canCreatePlan(auth),
-    canViewMaintenancePlan: perms.canViewPlan(auth),
+    canViewMaintenancePlan: perms.canViewPlan(auth)
+      || policy.roles.designEngineer(auth)
+      || policy.roles.executionEngineer(auth),
   };
 }
 
 // أعلام إجراءات أمر بعينه — الخادم يقرر، والتطبيق يعرض فقط.
 // order: صف مُطبَّع (camelCase)؛ plan: { planId, openStageName } أو null.
-function orderActions(auth, order, plan = null) {
+function orderActions(auth, order, plan = null, seat = false) {
   const terminal = TERMINAL.includes(order.status);
   const open = !terminal;
   const bearer = order.costBearer || null;
@@ -209,7 +215,7 @@ function orderActions(auth, order, plan = null) {
       && order.status === 'ReadyForRedelivery',
     canOverridePayment: perms.canOverridePayment(auth),
     canCreatePlan: open && perms.canCreatePlan(auth) && !plan,
-    canViewPlan: Boolean(plan) && perms.canViewPlan(auth),
+    canViewPlan: Boolean(plan) && (perms.canViewPlan(auth) || seat),
   };
 }
 

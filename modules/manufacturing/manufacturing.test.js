@@ -63,9 +63,9 @@ test('رؤية كل الخطط: أدوار صفحة الخطة، والمحاس�
   }
 });
 
-test('متابعة المراحل تضيف مهندسي التصميم والتنفيذ لرؤية الكل', () => {
-  assert.equal(policy.manufacturing.canViewAllStages(auth('DesignEngineer')), true);
-  assert.equal(policy.manufacturing.canViewAllStages(auth('ExecutionEngineer')), true);
+test('متابعة المراحل: المهندس بالمقعد الصريح وحده لا رؤية الكل بالدور', () => {
+  assert.equal(policy.manufacturing.canViewAllStages(auth('DesignEngineer')), false);
+  assert.equal(policy.manufacturing.canViewAllStages(auth('ExecutionEngineer')), false);
   assert.equal(policy.manufacturing.canViewAllStages(auth('Account')), false);
 });
 
@@ -167,11 +167,11 @@ test('مقعد التنفيذ الصريح بمعرف الموظف حاكم: ا�
   }), false);
 });
 
-test('فراغ مقعد التنفيذ: نطاق الفرع احتياطي لصاحب الدور وحده', () => {
+test('فراغ مقعد التنفيذ: لا أحد يدخل بالدور أو الفرع، ومهمة الإسناد للمدير هي المسار', () => {
   assert.equal(logic.engineerSeatDecision({
     assignedEmployeeId: null, myEmployeeId: 43, hasRole: true,
     myBranchId: 2, dealBranchId: 2,
-  }), true);
+  }), false);
   assert.equal(logic.engineerSeatDecision({
     assignedEmployeeId: null, myEmployeeId: 43, hasRole: true,
     myBranchId: 1, dealBranchId: 2,
@@ -1052,4 +1052,28 @@ test('إشعار المرحلة المتأثرة لمسؤولها ومسؤول �
   });
   assert.deepEqual(notice[0].targets, ['paint1', 'quality1']);
   assert.match(notice[0].message, /سبب التغيير: تأخر الخامة/);
+});
+
+// سياسة الصور: 5 ميغابايت بعد الضغط وأطول ضلع 2560.
+test('الصورة: حد 5 ميغابايت بعد الضغط وأطول ضلع 2560 برسائل عربية', () => {
+  const png = (w, h, extra = 0) => {
+    const b = Buffer.alloc(33 + extra);
+    b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    b.writeUInt32BE(13, 8); b.write('IHDR', 12, 'ascii');
+    b.writeUInt32BE(w, 16); b.writeUInt32BE(h, 20);
+    return b;
+  };
+  assert.equal(logic.imageFileError(
+    { buffer: png(2560, 100), originalname: 'a.png', mimetype: 'image/png' },
+    'الصورة'), null);
+  assert.match(logic.imageFileError(
+    { buffer: png(2561, 100), originalname: 'a.png', mimetype: 'image/png' },
+    'الصورة'), /2560/);
+  const over = png(100, 100, 5 * 1024 * 1024);
+  assert.match(logic.imageFileError(
+    { buffer: over, originalname: 'a.png', mimetype: 'image/png' },
+    'الصورة'), /5 ميغابايت/);
+  assert.match(logic.imageFileError(
+    { buffer: Buffer.from('not an image'), originalname: 'a.gif', mimetype: 'image/gif' },
+    'الصورة'), /JPG أو PNG أو WEBP/);
 });

@@ -7,6 +7,7 @@
 // ============================================================
 
 const policy = require('../../shared/authorization.policy');
+const imagePolicy = require('../../shared/image-policy');
 
 const FORM_PLANS = 'factory/production-plans';
 const FORM_MAINTENANCE_PLANS = 'factory/maintenance-plans';
@@ -825,19 +826,15 @@ function canEditMaterial(auth, material, stage) {
 }
 
 // ─── مقعد مهندس التنفيذ/التصميم ─────────────────────────────
-// تصحيح بيومى: المقعد الصريح بمعرف الموظف هو الحاكم، لا الدور
-// ولا أول اسم مستخدم يطابق الموظف. فالمسند يرى ويعتمد ولو اختلف
-// اسم دوره، وغير المسند بنفس الدور لا يدخل على مقعد غيره.
-// الاحتياطي الوحيد عند فراغ المقعد: صاحب الدور في فرع الصفقة.
-function engineerSeatDecision({
-  assignedEmployeeId, myEmployeeId, hasRole, myBranchId, dealBranchId,
-} = {}) {
+// آخر تعديل بيومى: المقعد الصريح بمعرف الموظف هو الحاكم وحده،
+// لا الدور ولا الفرع ولا أول اسم مستخدم. المسند يرى ويعتمد ولو
+// اختلف اسم دوره، وغير المسند بنفس الدور لا يدخل على مقعد غيره،
+// والمقعد الفارغ لا يعرض العمل لأحد؛ تُنشأ له مهمة إسناد للمدير
+// المسؤول في الاستعلامات بدل احتياطي الفرع السابق.
+function engineerSeatDecision({ assignedEmployeeId, myEmployeeId } = {}) {
   const assigned = Number(assignedEmployeeId) || null;
   const mine = Number(myEmployeeId) || null;
-  if (assigned != null) return mine != null && assigned === mine;
-  return Boolean(hasRole)
-    && myBranchId != null && dealBranchId != null
-    && Number(myBranchId) === Number(dealBranchId);
+  return assigned != null && mine != null && assigned === mine;
 }
 
 // ─── رؤية الخطة ──────────────────────────────────────────────
@@ -876,32 +873,12 @@ function parseSlotKey(slotKey) {
   return { productId, componentId };
 }
 
-const IMAGE_TYPES = {
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.webp': 'image/webp',
-};
+const IMAGE_TYPES = imagePolicy.IMAGE_TYPES;
+const MAX_IMAGE_BYTES = imagePolicy.MAX_IMAGE_BYTES;
+const MAX_IMAGE_LONGEST_SIDE = imagePolicy.MAX_IMAGE_LONGEST_SIDE;
 
-// ContentMatchesType في خدمة الصور: البصمة تطابق الامتداد.
-function contentMatchesType(buffer, ext) {
-  if (!buffer || buffer.length < 12) return false;
-  switch (String(ext || '').toLowerCase()) {
-    case '.jpg':
-    case '.jpeg':
-      return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-    case '.png':
-      return buffer[0] === 0x89 && buffer[1] === 0x50
-        && buffer[2] === 0x4e && buffer[3] === 0x47;
-    case '.webp':
-      return buffer[0] === 0x52 && buffer[1] === 0x49
-        && buffer[2] === 0x46 && buffer[3] === 0x46
-        && buffer[8] === 0x57 && buffer[9] === 0x45
-        && buffer[10] === 0x42 && buffer[11] === 0x50;
-    default:
-      return false;
-  }
-}
+const contentMatchesType = imagePolicy.contentMatchesType;
+const imageFileError = imagePolicy.imageFileError;
 
 // ─── إشعارات (نصوص بلازور حرفيًا) ────────────────────────────
 // كل إشعار: { title, message, targets: [دور أو اسم مستخدم],
@@ -1343,7 +1320,10 @@ module.exports = {
   slotKeyOf,
   parseSlotKey,
   IMAGE_TYPES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_LONGEST_SIDE,
   contentMatchesType,
+  imageFileError,
   planLink,
   notifyFinishStage,
   notifyQualityApproved,

@@ -11,6 +11,8 @@
 
 const { sql, connectDB } = require('../../core/database');
 const logic = require('./maintenance.logic');
+const policy = require('../../shared/authorization.policy');
+const seatsQ = require('../manufacturing/manufacturing.queries');
 
 const { perms } = logic;
 const SQL_INT_MAX = 2147483647;
@@ -66,6 +68,25 @@ function normalizedColumn(column) {
 }
 function escapeLike(value) {
   return String(value).replace(/[\\%_[\]]/g, (c) => `\\${c}`);
+}
+
+function isEngineerRole(auth) {
+  return policy.roles.designEngineer(auth)
+    || policy.roles.executionEngineer(auth);
+}
+
+// نطاق مقعد المهندس في الصيانة: تصميم/تنفيذ المسند صراحة
+// للعميل وحده؛ فارغ التنفيذ ينشئ مهمة إسناد للمدير ولا يفتح
+// العمل لأصحاب الدور.
+async function seatPartyIds(pool, auth, partyIds) {
+  const ids = [...new Set((partyIds || []).filter((id) => id != null)
+    .map(Number))];
+  if (!ids.length) return new Set();
+  const [exec, design] = await Promise.all([
+    seatsQ.engineerSeatParties(pool, auth, ids, 'execution'),
+    seatsQ.engineerSeatParties(pool, auth, ids, 'design'),
+  ]);
+  return new Set([...exec, ...design]);
 }
 
 // ─── قراءة الأوامر ───────────────────────────────────────────
@@ -143,7 +164,7 @@ const ORDER_SELECT = `
   LEFT JOIN ProductionPlans pp
     ON pp.PlanKind = 'Maintenance' AND pp.MaintenanceId = m.MaintenanceId`;
 
-function decorateOrder(auth, row, costLines = []) {
+function decorateOrder(auth, row, costLines = [], seat = false) {
   const order = { ...row };
   order.billable = Boolean(order.billable);
   order.isVoided = Boolean(order.isVoided);
@@ -166,7 +187,7 @@ function decorateOrder(auth, row, costLines = []) {
   order.costLinesTotal = costLines.reduce((sum, l) => sum + num(l.amount), 0);
   const plan = order.planId ? { planId: order.planId } : null;
   const masked = logic.maskOrder(auth, order);
-  masked.actions = logic.orderActions(auth, masked, plan);
+  masked.actions = logic.orderActions(auth, masked, plan, seat);
   return masked;
 }
 
@@ -198,7 +219,9 @@ async function loadCostLines(pool, maintenanceIds) {
 // المنتهية بالأحدث إغلاقًا، بسقف 500 — كما في GetQueueAsync،
 // مع مرشحي المصدر والمتحمّل اللذين تعرضهما شاشة بلازور.
 async function listOrders(filters = {}, auth) {
-  if (!perms.canView(auth)) throw fail('غير مصرح بعرض صيانة التسليمات.', 403);
+  if (!perms.canView(auth) && !isEngineerRole(auth)) {
+    throw fail('غير مصرح بعرض صيانة التسليمات.', 403);
+  }
   const pool = await connectDB();
   try {
     const request = pool.request();
@@ -235,11 +258,22 @@ async function listOrders(filters = {}, auth) {
       WHERE ${clauses.join(' AND ')}
       ORDER BY m.CreatedAt
     `);
-    const rows = result.recordset;
+    let rows = result.recordset;
+    const seatOnly = !perms.canView(auth);
+    let seatIds = new Set();
+    if (seatOnly) {
+      seatIds = await seatPartyIds(pool, auth, rows.map((r) => r.partyId));
+      rows = rows.filter((r) => seatIds.has(Number(r.partyId)));
+    } else {
+      // مقعد تنفيذ فارغ على عمل صيانة قائم: مهمة إسناد للمدير.
+      await seatsQ.engineerSeatParties(
+        pool, auth, rows.map((r) => r.partyId), 'execution');
+    }
     const linesById = perms.canSeeRepairCost(auth)
       ? await loadCostLines(pool, rows.map((r) => r.maintenanceId))
       : new Map();
-    const orders = rows.map((r) => decorateOrder(auth, r, linesById.get(r.maintenanceId) || []));
+    const orders = rows.map((r) => decorateOrder(
+      auth, r, linesById.get(r.maintenanceId) || [], seatOnly));
     orders.sort((a, b) => {
       const ta = a.isTerminal ? 1 : 0;
       const tb = b.isTerminal ? 1 : 0;
@@ -255,7 +289,9 @@ async function listOrders(filters = {}, auth) {
 }
 
 async function getOrder(maintenanceId, auth) {
-  if (!perms.canView(auth)) throw fail('غير مصرح بعرض صيانة التسليمات.', 403);
+  if (!perms.canView(auth) && !isEngineerRole(auth)) {
+    throw fail('غير مصرح بعرض صيانة التسليمات.', 403);
+  }
   const id = assertId(maintenanceId, 'معرّف أمر الصيانة');
   const pool = await connectDB();
   try {
@@ -264,9 +300,19 @@ async function getOrder(maintenanceId, auth) {
       .query(`${ORDER_SELECT} WHERE m.MaintenanceId = @mid AND m.IsVoided = 0`);
     const row = result.recordset[0];
     if (!row) return null;
+    const seatOnly = !perms.canView(auth);
+    if (seatOnly) {
+      const allowed = await seatPartyIds(pool, auth, [row.partyId]);
+      if (!allowed.has(Number(row.partyId))) {
+        throw fail('أمر الصيانة لمهندس التصميم أو التنفيذ المسند صراحة لهذا العميل فقط.', 403);
+      }
+    } else {
+      await seatsQ.engineerSeatParties(
+        pool, auth, [row.partyId], 'execution');
+    }
     const linesById = perms.canSeeRepairCost(auth)
       ? await loadCostLines(pool, [id]) : new Map();
-    return decorateOrder(auth, row, linesById.get(id) || []);
+    return decorateOrder(auth, row, linesById.get(id) || [], seatOnly);
   } catch (error) {
     if (isMissingStorageError(error)) throw fail(MISSING_MSG);
     throw error;
@@ -1395,6 +1441,7 @@ async function loadPlan(pool, planId, auth) {
              m.IssueDescription AS issue, m.CostBearer AS costBearer,
              m.DueDate AS dueDate, m.Status AS orderStatus,
              m.TransactionId AS transactionId,
+             COALESCE(m.PartyId, t.PartyID) AS partyId,
              COALESCE(party.PartyName, txParty.PartyName) AS clientName
       FROM ProductionPlans p
       INNER JOIN DeliveryMaintenanceItems m ON m.MaintenanceId = p.MaintenanceId
@@ -1428,7 +1475,10 @@ async function getPlanById(planId, auth) {
       (stage) => Number(stage.workerUserId) === Number(auth.userId)
         || Number(stage.qualityUserId) === Number(auth.userId),
     );
-    if (!perms.canViewPlan(auth) && !assigned) {
+    const seat = isEngineerRole(auth)
+      && (await seatPartyIds(pool, auth, [plan.partyId]))
+        .has(Number(plan.partyId));
+    if (!perms.canViewPlan(auth) && !assigned && !seat) {
       throw fail('غير مصرح بعرض خطة مراحل الصيانة.', 403);
     }
     return plan;
@@ -1439,7 +1489,9 @@ async function getPlanById(planId, auth) {
 }
 
 async function getPlanForOrder(maintenanceId, auth) {
-  if (!perms.canViewPlan(auth)) throw fail('غير مصرح بعرض خطة مراحل الصيانة.', 403);
+  if (!perms.canViewPlan(auth) && !isEngineerRole(auth)) {
+    throw fail('غير مصرح بعرض خطة مراحل الصيانة.', 403);
+  }
   const id = assertId(maintenanceId, 'معرّف أمر الصيانة');
   const pool = await connectDB();
   try {
@@ -1451,7 +1503,18 @@ async function getPlanForOrder(maintenanceId, auth) {
       `);
     const row = result.recordset[0];
     if (!row) return null;
-    return await loadPlan(pool, row.planId, auth);
+    const plan = await loadPlan(pool, row.planId, auth);
+    if (!perms.canViewPlan(auth)) {
+      const assigned = plan.stages.some(
+        (stage) => Number(stage.workerUserId) === Number(auth.userId)
+          || Number(stage.qualityUserId) === Number(auth.userId));
+      const seat = (await seatPartyIds(pool, auth, [plan.partyId]))
+        .has(Number(plan.partyId));
+      if (!assigned && !seat) {
+        throw fail('غير مصرح بعرض خطة مراحل الصيانة.', 403);
+      }
+    }
+    return plan;
   } catch (error) {
     if (isMissingStorageError(error)) return null;
     throw error;

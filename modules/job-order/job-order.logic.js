@@ -10,6 +10,7 @@
 // ============================================================
 
 const policy = require('../../shared/authorization.policy');
+const imagePolicy = require('../../shared/image-policy');
 
 // ─── ثوابت المراجعة (JobOrderReviewService) ──────────────────
 const PHASE = {
@@ -881,41 +882,16 @@ function composeAddress(address, area, city) {
 }
 
 // ─── صور الرفع ───────────────────────────────────────────────
-const IMAGE_TYPES = {
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.webp': 'image/webp',
-};
-const MAX_SAMPLE_IMAGE_BYTES = 5 * 1024 * 1024;
-
-function imageExtension(fileName) {
-  const name = String(fileName || '');
-  const dot = name.lastIndexOf('.');
-  return dot < 0 ? '' : name.slice(dot).toLowerCase();
-}
-
-// SampleFileError / SampleChoiceError في بلازور حرفيًا.
-function sampleFileError(file, label) {
-  if (!file || !file.buffer || file.buffer.length === 0) return `أرفق ${label}.`;
-  const ext = imageExtension(file.originalname);
-  if (!IMAGE_TYPES[ext]) return `${label} تكون JPG أو PNG أو WEBP.`;
-  if (file.buffer.length > MAX_SAMPLE_IMAGE_BYTES) return `${label} تتجاوز 5MB.`;
-  return null;
-}
-
-function contentMatchesType(buffer, ext) {
-  if (!buffer || buffer.length < 4) return false;
-  if (ext === '.jpg' || ext === '.jpeg') return buffer[0] === 0xff && buffer[1] === 0xd8;
-  if (ext === '.png') {
-    return buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
-  }
-  if (ext === '.webp') {
-    return buffer.toString('ascii', 0, 4) === 'RIFF'
-      && buffer.toString('ascii', 8, 12) === 'WEBP';
-  }
-  return false;
-}
+// سياسة بيومى الموحدة: 5 ميغابايت بعد الضغط كحد أقصى، وأطول
+// ضلع 2560 بكسل، وصيغ JPG/PNG/WEBP المدعومة فقط، ورفض عربي.
+const IMAGE_TYPES = imagePolicy.IMAGE_TYPES;
+const MAX_SAMPLE_IMAGE_BYTES = imagePolicy.MAX_IMAGE_BYTES;
+const MAX_IMAGE_BYTES = imagePolicy.MAX_IMAGE_BYTES;
+const MAX_IMAGE_LONGEST_SIDE = imagePolicy.MAX_IMAGE_LONGEST_SIDE;
+const imageExtension = imagePolicy.imageExtension;
+const sampleFileError = imagePolicy.imageFileError;
+const imageFileError = imagePolicy.imageFileError;
+const contentMatchesType = imagePolicy.contentMatchesType;
 
 // ─── تواريخ وأرقام ───────────────────────────────────────────
 function dateOnlyMs(value) {
@@ -987,7 +963,9 @@ const MAX_SHEET_SELECTIONS = 50;
 // منتجات الكتالوج بلا عميل. «فاتورته» بنفس تعريف ورقة الفاتورة:
 // EmpId هو موظفها أو CreatedBy هو اسم مستخدمه.
 function sheetSelectionScope(auth) {
-  if (policy.jobOrder.canViewSheetByRole(auth)) return 'all';
+  if (policy.jobOrder.canViewSheetByRole(auth)
+    || policy.roles.designEngineer(auth)
+    || policy.roles.executionEngineer(auth)) return 'all';
   if (policy.roles.sales(auth)) return 'ownSales';
   return null;
 }
@@ -1131,6 +1109,9 @@ module.exports = {
   MAX_SHEET_SELECTIONS,
   IMAGE_TYPES,
   MAX_SAMPLE_IMAGE_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_LONGEST_SIDE,
+  imageFileError,
   imageExtension,
   sampleFileError,
   contentMatchesType,

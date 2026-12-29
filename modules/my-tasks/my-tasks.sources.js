@@ -9,6 +9,7 @@
 const policy = require('../../shared/authorization.policy');
 const { materialVisibility } = require('./my-tasks.scope');
 const gallery = require('../job-order/job-order.gallery');
+const seatQ = require('../manufacturing/manufacturing.queries');
 
 const readyCache = new Map();
 async function tableReady(pool, sql, table) {
@@ -123,6 +124,12 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         ${EMP('de', 'je.DesignEmployeeId')} ${EMP('ee', 'je.ExecutionEmployeeId')}` : ''}
       WHERE o.Status <> 'Approved'
       ORDER BY o.DueDate, o.ExecutionOrderId DESC`);
+    for (const partyId of [...new Set(rows
+      .filter((r) => (r.execId ?? null) == null)
+      .map((r) => r.partyId))]) {
+      await seatQ.ensureExecutionSeatAssignmentTask(
+        pool, { partyId, actor: auth?.username });
+    }
     return rows.map((r) => {
       const phase = r.phase || 'Reviewing';
       const designId = r.designId ?? null; const execId = r.execId ?? null;
@@ -134,9 +141,9 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       } else if (phase === 'FollowUp') {
         roleMine = roleMine || R.sales(auth) || R.salesManager(auth)
           || R.accountManager(auth) || R.generalManager(auth)
-          || (designId ? designId === me : R.designEngineer(auth));
+          || (designId != null && designId === me);
       } else {
-        roleMine = roleMine || (execId ? execId === me : R.executionEngineer(auth));
+        roleMine = roleMine || (execId != null && execId === me);
       }
       return item({
         id: r.id, sourceType: 'jobOrder',
@@ -172,7 +179,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         s.QualityUserId AS qualityUserId, s.QualityUserName AS qualityName,
         s.ProductionApprovedAt AS prodAt, s.FactoryApprovedAt AS factAt,
         s.ExecutionApprovedAt AS execAt, p.PlanId AS planId,
-        p.PlanKind AS planKind, t.PartyID AS partyId,
+        p.PlanKind AS planKind, COALESCE(t.PartyID, m.PartyId) AS partyId,
         t.BranchID AS docBranchId, db.BranchNameAr AS docBranchName,
         party.PartyName AS clientName,
         wu.employeeID AS workerEmpId, qu.employeeID AS qualityEmpId,
@@ -183,12 +190,13 @@ async function loadSourceItems(pool, sql, auth, ctx) {
       INNER JOIN ProductionPlans p ON p.PlanId = s.PlanId AND p.Status = 'Saved'
       LEFT JOIN ExecutionOrders o ON o.ExecutionOrderId = p.ExecutionOrderId
       LEFT JOIN Transactions t ON t.TransactionID = o.TransactionId
-      LEFT JOIN Parties party ON party.PartyID = t.PartyID
+      LEFT JOIN DeliveryMaintenanceItems m ON m.MaintenanceId = p.MaintenanceId
+      LEFT JOIN Parties party ON party.PartyID = COALESCE(t.PartyID, m.PartyId)
       LEFT JOIN Branches db ON db.BranchID = t.BranchID
       LEFT JOIN Users wu ON wu.UserID = s.WorkerUserId
       LEFT JOIN Users qu ON qu.UserID = s.QualityUserId
       ${EMP('we', 'wu.employeeID')} ${EMP('qe', 'qu.employeeID')}
-      ${hasEng ? `LEFT JOIN dbo.JobOrderEngineers je ON je.PartyId = t.PartyID
+      ${hasEng ? `LEFT JOIN dbo.JobOrderEngineers je ON je.PartyId = COALESCE(t.PartyID, m.PartyId)
         ${EMP('ee', 'je.ExecutionEmployeeId')}` : ''}
       WHERE s.Status <> 'Done'
          OR s.QualityStatus IS NULL OR s.QualityStatus <> 'Approved'
@@ -196,6 +204,12 @@ async function loadSourceItems(pool, sql, auth, ctx) {
          OR (ISNULL(p.PlanKind, 'Production') <> 'Maintenance'
              AND s.ExecutionApprovedAt IS NULL)
       ORDER BY s.PlannedEnd, s.StageId DESC`);
+    for (const partyId of [...new Set(rows
+      .filter((r) => r.partyId != null && (r.execEmpId ?? null) == null)
+      .map((r) => r.partyId))]) {
+      await seatQ.ensureExecutionSeatAssignmentTask(
+        pool, { partyId, actor: auth?.username });
+    }
     const out = [];
     for (const r of rows) {
       const done = r.status === 'Done';
@@ -214,8 +228,7 @@ async function loadSourceItems(pool, sql, auth, ctx) {
           ? r.qualityEmpId === me : R.productionOfficer(auth)))
         || (done && !r.prodAt && R.productionManager(auth))
         || (done && !r.factAt && R.factoryManager(auth))
-        || (execPending && (r.execEmpId
-          ? r.execEmpId === me : R.executionEngineer(auth)));
+        || (execPending && r.execEmpId != null && r.execEmpId === me);
       out.push(item({
         id: r.id, sourceType: 'productionStage',
         title: `مرحلة ${r.stageName || ''} — ${r.clientName || r.planId}`,
@@ -352,14 +365,15 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         });
       const summary = gallery.missingSummary(products);
       if (summary.missingCount === 0) continue;
-      const roleMine = gallery.canEditGallery({
-        isAdmin: false,
-        employeeId: me,
-        seats: {
-          designEmployeeId: order.designEmpId,
-          executionEmployeeId: order.execEmpId,
-        },
-      });
+      const responsibility = gallery.missingResponsibility(summary);
+      if (responsibility.executionMissingCount > 0 && order.execEmpId == null) {
+        await seatQ.ensureExecutionSeatAssignmentTask(
+          pool, { partyId: order.partyId, actor: auth?.username });
+      }
+      const roleMine = (responsibility.designMissingCount > 0
+          && order.designEmpId != null && order.designEmpId === me)
+        || (responsibility.executionMissingCount > 0
+          && order.execEmpId != null && order.execEmpId === me);
       out.push(item({
         id: order.id, sourceType: 'jobOrderGallery',
         title: `صور ناقصة (${summary.missingCount} من ${summary.requiredCount})`
@@ -367,7 +381,10 @@ async function loadSourceItems(pool, sql, auth, ctx) {
         description: gallery.missingDescription(summary),
         status: order.status, dueDate: order.dueDate,
         createdAt: order.createdAt,
-        assignees: [empPair(order, 'design'), empPair(order, 'exec')],
+        assignees: [
+          ...(responsibility.designMissingCount > 0 ? [empPair(order, 'design')] : []),
+          ...(responsibility.executionMissingCount > 0 ? [empPair(order, 'exec')] : []),
+        ],
         documentBranchId: order.docBranchId,
         documentBranchName: order.docBranchName,
         refType: 'jobOrder', refId: invoiceId,

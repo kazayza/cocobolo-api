@@ -323,13 +323,11 @@ async function shapePlanStages(pool, auth, plan, stages, planCtx) {
 async function planContext(pool, auth, plan) {
   const isMaintenance = logic.isMaintenancePlan(plan);
   const involvement = await queries.planInvolvement(pool, plan, auth.userId);
-  // مقعدا المهندسين لخطط الإنتاج وحدها؛ الصيانة بلا مهندس تنفيذ.
-  const [isExecutionSeat, isDesignSeat] = isMaintenance
-    ? [false, false]
-    : await Promise.all([
-      queries.isEngineerSeat(pool, auth, plan.partyId, 'execution'),
-      queries.isEngineerSeat(pool, auth, plan.partyId, 'design'),
-    ]);
+  // نفس نطاق المقعد الصريح على الإنتاج والصيانة معًا.
+  const [isExecutionSeat, isDesignSeat] = await Promise.all([
+    queries.isEngineerSeat(pool, auth, plan.partyId, 'execution'),
+    queries.isEngineerSeat(pool, auth, plan.partyId, 'design'),
+  ]);
   const isPeerReviewer = !isMaintenance
     && plan.peerReviewStatus === 'Pending'
     && Boolean(plan.peerReviewBy)
@@ -391,7 +389,7 @@ async function stageGate(pool, stage, isMaintenance) {
   return logic.gateState(stage, stages, dependencies, startModes, isMaintenance);
 }
 
-function shapePlanSummary(plan, stages) {
+function shapePlanSummary(plan, stages, isExecutionSeat = false) {
   const isMaintenance = logic.isMaintenancePlan(plan);
   const counters = logic.planCounters(stages, isMaintenance);
   const isFinished = counters.stagesTotal > 0
@@ -422,6 +420,10 @@ function shapePlanSummary(plan, stages) {
     stagesTotal: counters.stagesTotal,
     stagesCompleted: counters.stagesCompleted,
     stagesAwaitingApproval: counters.stagesAwaitingApproval,
+    isExecutionSeat,
+    stagesAwaitingMyApproval: !isMaintenance && isExecutionSeat
+      ? stages.filter((stage) => stage.status === 'Done'
+        && !stage.executionApprovedAt).length : 0,
     stagesAwaitingQuality: counters.stagesAwaitingQuality,
     stagesRunning: counters.stagesRunning,
     stagesLate: counters.stagesLate,
@@ -470,7 +472,9 @@ async function listPlans(req, res) {
       stagesByPlan.set(Number(stage.planId), list);
     }
     const summaries = visible.map(
-      (plan) => shapePlanSummary(plan, stagesByPlan.get(Number(plan.planId)) || []),
+      (plan) => shapePlanSummary(
+        plan, stagesByPlan.get(Number(plan.planId)) || [],
+        executionParties.has(Number(plan.partyId))),
     );
     // عدّادات القائمة على المرئي كله قبل تصفية الحالة والبحث،
     // حتى لا تنكمش البلاطات عند اختيار مرشح.
@@ -484,7 +488,9 @@ async function listPlans(req, res) {
           case 'Running':
           case 'running': return plan.isRunning;
           case 'late': return plan.isLate;
-          case 'approval': return plan.stagesAwaitingApproval > 0;
+          case 'approval': return canViewAll
+            ? plan.stagesAwaitingApproval > 0
+            : plan.stagesAwaitingMyApproval > 0;
           case 'maintenance': return plan.isMaintenance;
           case 'week': {
             const due = logic.dateOnly(plan.deliveryDate);
@@ -659,11 +665,10 @@ async function myAttendeeOrderIds(pool, userId) {
 }
 
 // مراحل المتابعة بعد تصفية الرؤية، بفرض خادمي: أصحاب النطاق
-// الكلي يرون الكل، وصاحب مقعد التنفيذ الصريح يرى مراحل عملائه
-// ولو اختلف اسم دوره، وغير المسند بنفس الدور لا يرى مراحل مقعد
-// غيره (الفرع احتياطي عند فراغ المقعد وحده داخل استعلام المقعد)،
-// ومن عداهم مراحلهم المعيّن عليها فقط. مهندس التصميم يبقى على
-// رؤية الكل الحالية كما هي، فالتصحيح لبوابة التنفيذ وحدها.
+// الكلي يرون الكل، وصاحبا مقعدي التنفيذ والتصميم الصريحين يريان
+// مراحل عملائهما ولو اختلف اسم الدور، وغير المسند بنفس الدور
+// لا يرى مراحل مقعد غيره ولا مراحل مقعد فارغ، ومن عداهم
+// مراحلهم المعيّن عليها فقط. نفس النطاق على الصيانة.
 async function scopedFollowStages(req) {
   const pool = await connectDB();
   const auth = req.auth;
@@ -671,25 +676,29 @@ async function scopedFollowStages(req) {
     ...row,
     isMaintenance: logic.isMaintenancePlan(row),
   }));
-  const canViewAll = policy.manufacturing.canViewAllPlans(auth)
-    || policy.roles.designEngineer(auth);
+  const canViewAll = policy.manufacturing.canViewAllPlans(auth);
   const partyIds = [...new Set(
     rows.map((r) => Number(r.partyId)).filter((id) => id > 0),
   )];
-  const [executionParties, attendeeOrders] = await Promise.all([
+  const [executionParties, designParties, attendeeOrders] = await Promise.all([
     queries.engineerSeatParties(pool, auth, partyIds, 'execution'),
+    queries.engineerSeatParties(pool, auth, partyIds, 'design'),
     myAttendeeOrderIds(pool, auth.userId),
   ]);
   const scoped = canViewAll
     ? rows
     : rows.filter((row) => Number(row.workerUserId) === Number(auth.userId)
       || Number(row.qualityUserId) === Number(auth.userId)
-      || (!row.isMaintenance && executionParties.has(Number(row.partyId))));
-  return { pool, auth, rows: scoped, executionParties, attendeeOrders, canViewAll };
+      || executionParties.has(Number(row.partyId))
+      || designParties.has(Number(row.partyId)));
+  return {
+    pool, auth, rows: scoped, executionParties, designParties,
+    attendeeOrders, canViewAll,
+  };
 }
 
 async function shapeFollowRows(scoped, rows) {
-  const { pool, auth, executionParties, attendeeOrders } = scoped;
+  const { pool, auth, executionParties, designParties, attendeeOrders } = scoped;
   const stageIds = rows.map((r) => r.stageId);
   const planIds = [...new Set(rows.map((r) => Number(r.planId)))];
   const planStages = await queries.stagesOfPlans(pool, planIds);
@@ -745,15 +754,15 @@ async function shapeFollowRows(scoped, rows) {
           planStatus: row.planStatus,
           isMaintenance: row.isMaintenance,
           blockedReason: gate.blockedReason,
-          isExecutionSeat: !row.isMaintenance
-            && executionParties.has(Number(row.partyId)),
+          isExecutionSeat: executionParties.has(Number(row.partyId)),
           canViewPlan: policy.manufacturing.canViewAllPlans(auth)
             || (row.isMaintenance
               && policy.manufacturing.canViewMaintenancePlan(auth))
             || Number(row.workerUserId) === Number(auth.userId)
             || Number(row.qualityUserId) === Number(auth.userId)
             || attendeeOrders.has(Number(row.executionOrderId))
-            || executionParties.has(Number(row.partyId)),
+            || executionParties.has(Number(row.partyId))
+            || designParties.has(Number(row.partyId)),
           hasPendingDateRequest: pendingDates.has(Number(row.stageId)),
           canEditMaterialsStage: logic.canEditStageMaterials(auth, row),
         }),
@@ -2065,9 +2074,8 @@ async function uploadImage(req, res) {
     if (!originalName || !mimeType) {
       return fail(res, 400, 'صورة المرحلة تكون JPG أو PNG أو WebP.');
     }
-    if (!logic.contentMatchesType(file.buffer, ext)) {
-      return fail(res, 400, 'محتوى الملف لا يطابق نوعه. أعد رفع صورة صحيحة.');
-    }
+    const imageError = logic.imageFileError(file, 'صورة المرحلة');
+    if (imageError) return fail(res, 400, imageError);
     const pool = await connectDB();
     const auth = req.auth;
     if (!(await queries.tableReady(pool, 'ProductionStageImages'))) {

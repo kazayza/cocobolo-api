@@ -96,6 +96,31 @@ async function canViewReview(auth, pool) {
   return q.isEngineerAccount(pool, auth);
 }
 
+async function authWithEmployee(pool, auth) {
+  const employeeId = await q.myEmployeeId(pool, auth);
+  return employeeId == null ? auth : { ...auth, employeeId };
+}
+
+async function isSeatForParty(pool, auth, partyId) {
+  const [seats, employeeId] = await Promise.all([
+    q.engineerSeats(pool, partyId),
+    q.myEmployeeId(pool, auth),
+  ]);
+  if (seats.executionEmployeeId == null) {
+    await q.ensureExecutionSeatTask(pool, partyId, auth?.username);
+  }
+  return employeeId != null && (
+    Number(seats.designEmployeeId) === Number(employeeId)
+    || Number(seats.executionEmployeeId) === Number(employeeId));
+}
+
+async function requirePartySeatIfEngineerOnly(req, res, pool, partyId, broad) {
+  if (broad) return true;
+  if (await isSeatForParty(pool, req.auth, partyId)) return true;
+  fail(res, 403, 'هذا العمل لمهندس التصميم أو التنفيذ المسند صراحة لهذا العميل فقط.');
+  return false;
+}
+
 // أسماء مبيعات محمية: منشئو مدير الحسابات لا يظهر اسمهم لغير
 // أصحاب الرؤية (SalesLabelsAsync: «غير ظاهر»).
 async function protectedCreators(pool, auth) {
@@ -242,6 +267,7 @@ async function listExecutionOrders(req, res) {
         itemCount: countsByInvoice.get(invoiceId) || 0,
         designName: people.designName,
         executionName: people.executionName,
+        _seats: people.seats || { designEmployeeId: null, executionEmployeeId: null },
         salesName,
         invoiceDate: logic.isoDate(head.transactionDate),
         deliveryDate: deliveryShown,
@@ -259,8 +285,20 @@ async function listExecutionOrders(req, res) {
       };
       rows.push(row);
     }
-    const visibleRows = canApprove ? rows
+    let visibleRows = canApprove ? rows
       : rows.filter((r) => r.approved || r.finished || r.partial);
+    if (!policy.jobOrder.canViewExecution(auth)) {
+      const myId = await q.myEmployeeId(pool, auth);
+      for (const partyId of [...new Set(visibleRows
+        .filter((r) => r._seats.executionEmployeeId == null)
+        .map((r) => r.partyId))]) {
+        await q.ensureExecutionSeatTask(pool, partyId, auth?.username);
+      }
+      visibleRows = visibleRows.filter((r) => myId != null && (
+        Number(r._seats.designEmployeeId) === Number(myId)
+        || Number(r._seats.executionEmployeeId) === Number(myId)));
+    }
+    for (const row of visibleRows) delete row._seats;
     const counts = {
       all: visibleRows.length,
       running: visibleRows.filter((r) => logic.inSlice(r, 'running')).length,
@@ -410,6 +448,8 @@ async function getExecutionOrder(req, res) {
     }
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    if (!(await requirePartySeatIfEngineerOnly(req, res, pool,
+      invoice.partyId, policy.jobOrder.canViewExecution(auth)))) return;
     // قسم اختياري (صور/عينة/سجل) لا يُسقط شاشة التفاصيل كلها:
     // فشله يُسجَّل خادميًا ويرجع بقيمته الفارغة، والبيانات
     // الأساسية (الفاتورة والناس والبنود) تبقى معروضة.
@@ -540,6 +580,7 @@ async function getExecutionOrder(req, res) {
         requiredCount: gallerySummary.requiredCount,
         complete: gallerySummary.missingCount === 0,
         missingText: gallery.missingDescription(gallerySummary),
+        missingResponsibility: gallery.missingResponsibility(gallerySummary),
         frozen: await optional('galleryFrozen', Boolean(order),
           () => galleryFrozen(pool, invoice)),
       },
@@ -1283,6 +1324,8 @@ async function getReview(req, res) {
     }
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    if (!(await requirePartySeatIfEngineerOnly(req, res, pool,
+      invoice.partyId, policy.jobOrder.canViewReview(auth)))) return;
     const people = await q.peopleNames(
       pool, invoice.partyId, invoice.createdBy, invoice.empId);
     const details = await q.invoiceDetails(pool, invoiceId);
@@ -1378,6 +1421,7 @@ async function getReview(req, res) {
           - gallerySummary.missingCount,
         complete: gallerySummary.missingCount === 0,
         missingText: gallery.missingDescription(gallerySummary),
+        missingResponsibility: gallery.missingResponsibility(gallerySummary),
         frozen: closed,
       },
       actions: logic.reviewActions(actor, state, closed),
@@ -1398,6 +1442,8 @@ async function addReviewEntry(req, res) {
     }
     const invoice = await q.getInvoice(pool, invoiceId);
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
+    if (!(await requirePartySeatIfEngineerOnly(req, res, pool,
+      invoice.partyId, policy.jobOrder.canViewReview(auth)))) return;
     if (!(await reviewTablesReady(pool))) {
       return fail(res, 409, 'مراجعة الجوب أوردر غير مفعّلة بعد. تواصل مع الإدارة لتفعيلها.');
     }
@@ -1409,7 +1455,7 @@ async function addReviewEntry(req, res) {
       || `#${invoiceId}`;
     const state = await readReviewState(pool, partyId, invoiceId);
     const seats = await q.engineerSeats(pool, partyId);
-    const actor = logic.reviewActor(auth, seats);
+    const actor = logic.reviewActor(await authWithEmployee(pool, auth), seats);
     const by = actorName(auth);
     const existingEntries = await readReviewEntries(pool, partyId, invoiceId);
     const closed = logic.reviewClosed({
@@ -1713,6 +1759,8 @@ async function getFileContext(req, res) {
     }
     const party = await partyRow(pool, partyId);
     if (!party) return fail(res, 404, 'العميل غير موجود.');
+    if (!(await requirePartySeatIfEngineerOnly(req, res, pool,
+      partyId, policy.jobOrder.canViewReview(auth)))) return;
     const invoices = await partyInvoices(pool, partyId);
     const invoiceRows = [];
     for (const inv of invoices) {
@@ -1745,9 +1793,7 @@ async function getFileContext(req, res) {
     const seats = people.seats;
     const canRequestOpinion = policy.jobOrder.canRequestOpinion(auth);
     const canTransferDesign = policy.roles.admin(auth)
-      || logic.isDesignSeat(auth, seats)
-      || (seats.designEmployeeId == null
-        && policy.roles.designEngineer(auth));
+      || logic.isDesignSeat(await authWithEmployee(pool, auth), seats);
     const assignByInvoice = {};
     for (const inv of invoiceRows) {
       assignByInvoice[inv.invoiceId] = logic.canAssignExecution({
@@ -2351,12 +2397,25 @@ async function getReviewCenter(req, res) {
         missingCount: summary.missingCount,
         requiredCount: summary.requiredCount,
         missingText: gallery.missingDescription(summary),
+        missingResponsibility: gallery.missingResponsibility(summary),
         frozen: closed,
       };
     });
 
+    let visibleRows = rows;
+    if (!policy.jobOrder.canViewReview(auth)) {
+      const myId = await q.myEmployeeId(pool, auth);
+      for (const partyId of [...new Set(rows
+        .filter((r) => r.people.executionEmployeeId == null)
+        .map((r) => r.partyId))]) {
+        await q.ensureExecutionSeatTask(pool, partyId, auth?.username);
+      }
+      visibleRows = rows.filter((r) => myId != null && (
+        Number(r.people.designEmployeeId) === Number(myId)
+        || Number(r.people.executionEmployeeId) === Number(myId)));
+    }
     const tabs = logic.REVIEW_TABS.map((tab) => {
-      const tabRows = rows.filter((row) => row.tab === tab.key);
+      const tabRows = visibleRows.filter((row) => row.tab === tab.key);
       return {
         key: tab.key,
         label: tab.label,
@@ -2371,12 +2430,12 @@ async function getReviewCenter(req, res) {
         : 'مركز مراجعة أوامر التشغيل غير مفعّل بعد. تواصل مع الإدارة لتفعيله.',
       tabs,
       totals: {
-        orders: rows.length,
-        missingCount: rows.reduce((sum, row) => sum + row.missingCount, 0),
-        requiredCount: rows.reduce((sum, row) => sum + row.requiredCount, 0),
-        actionCount: rows.filter((row) => row.hasAction).length,
+        orders: visibleRows.length,
+        missingCount: visibleRows.reduce((sum, row) => sum + row.missingCount, 0),
+        requiredCount: visibleRows.reduce((sum, row) => sum + row.requiredCount, 0),
+        actionCount: visibleRows.filter((row) => row.hasAction).length,
       },
-      rows,
+      rows: visibleRows,
       capped: heads.length >= 1000,
     });
   } catch (err) {
@@ -2690,6 +2749,7 @@ async function sheetExtras(pool, auth, invoiceId, partyId) {
       readyCount: summary.requiredCount - summary.missingCount,
       complete: summary.missingCount === 0,
       missingText: gallery.missingDescription(summary),
+        missingResponsibility: gallery.missingResponsibility(summary),
       frozen: partyId
         ? await galleryFrozen(pool, { invoiceId, partyId }) : false,
     };
@@ -2733,7 +2793,8 @@ async function getSheet(req, res) {
     if (!invoice) return fail(res, 404, 'الفاتورة غير موجودة.');
     const ownSales = logic.isOwnSalesInvoice(auth, invoice);
     if (!policy.jobOrder.canViewSheetByRole(auth)
-      && !(policy.roles.sales(auth) && ownSales)) {
+      && !(policy.roles.sales(auth) && ownSales)
+      && !(await isSeatForParty(pool, auth, invoice.partyId))) {
       return fail(res, 403, 'ورقة الجوب أوردر لمدير الحسابات والأدمن وأصحاب صلاحيتها وطاقم الإنتاج والمصنع ومهندسي التصميم والتنفيذ وموظف مبيعات العميل فقط.');
     }
     const details = await q.invoiceDetails(pool, invoiceId);
@@ -3230,10 +3291,15 @@ function galleryGateArgs(auth, seats) {
 async function galleryPermissions(pool, auth, invoice) {
   const people = await q.peopleNames(
     pool, invoice.partyId, invoice.createdBy, invoice.empId);
-  const gateArgs = galleryGateArgs(auth, people.seats);
+  if (people.seats.executionEmployeeId == null) {
+    await q.ensureExecutionSeatTask(pool, invoice.partyId, auth?.username);
+  }
+  const gateArgs = galleryGateArgs(
+    await authWithEmployee(pool, auth), people.seats);
   const frozen = await galleryFrozen(pool, invoice);
   const canView = gallery.canViewGallery(gateArgs);
-  const canEditAny = [gallery.KIND.Model3D, gallery.KIND.Drawing]
+  const canEditAny = [gallery.KIND.Model3D, gallery.KIND.Drawing,
+    gallery.KIND.Manufacturing, gallery.KIND.Final, gallery.KIND.Gallery]
     .some((kind) => gallery.canEditSlot({ ...gateArgs, kind }));
   return {
     people,
@@ -3590,6 +3656,7 @@ async function buildGallery(pool, auth, invoice) {
       requiredCount: summary.requiredCount,
       complete: summary.missingCount === 0,
       missingText: gallery.missingDescription(summary),
+        missingResponsibility: gallery.missingResponsibility(summary),
       frozen,
     },
     permissions: {

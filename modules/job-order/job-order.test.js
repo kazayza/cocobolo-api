@@ -347,10 +347,11 @@ test('تحليل الاستفسار والعنوان', () => {
 });
 
 test('صور العينة: نوع وحجم ومحتوى', () => {
-  const png = {
-    originalname: 'a.png',
-    buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]),
-  };
+  const pngBuffer = Buffer.alloc(33);
+  pngBuffer.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  pngBuffer.writeUInt32BE(13, 8); pngBuffer.write('IHDR', 12, 'ascii');
+  pngBuffer.writeUInt32BE(100, 16); pngBuffer.writeUInt32BE(100, 20);
+  const png = { originalname: 'a.png', buffer: pngBuffer };
   assert.equal(logic.sampleFileError(png, 'صورة العينة'), null);
   assert.equal(logic.contentMatchesType(png.buffer, '.png'), true);
   assert.match(logic.sampleFileError(
@@ -601,8 +602,11 @@ test('مصدر صور الويب: بوابات العرض والتعديل بح�
   assert.equal(gallery.canViewGallery({ employeeId: 20, seats }), true);
   assert.equal(gallery.canViewGallery({ employeeId: 30, seats }), false);
   assert.equal(gallery.canViewGallery({ employeeId: 30, seats: {} }), false);
-  // Model3D/Gallery: المسند تصميمًا أو تنفيذًا أو المديران/الأدمن
-  for (const kind of ['Model3D', 'Gallery']) {
+  // Model3D على مهندس التصميم المسند وحده، وGallery على أي
+  // من المسندين، والمديران/الأدمن فوقهما
+  assert.equal(gallery.canEditSlot({ kind: 'Model3D', employeeId: 10, seats }), true);
+  assert.equal(gallery.canEditSlot({ kind: 'Model3D', employeeId: 20, seats }), false);
+  for (const kind of ['Gallery']) {
     assert.equal(gallery.canEditSlot({ kind, employeeId: 10, seats }), true);
     assert.equal(gallery.canEditSlot({ kind, employeeId: 20, seats }), true);
     assert.equal(gallery.canEditSlot({ kind, isFactoryManager: true, seats }), true);
@@ -1171,4 +1175,22 @@ test('صور الجوب أوردر: قصّ لأطوال أعمدة الويب و
   }
   assert.equal(gallery.arabicDbError(new Error('boom')), null);
   assert.equal(gallery.arabicDbError({ number: 99999 }), null);
+});
+
+test('الصور الناقصة: Model3D على التصميم وDrawing وManufacturing على التنفيذ', () => {
+  const summary = gallery.missingSummary([{
+    detailId: 1, productId: 1, productName: 'منتج', slots: [],
+    components: [{ componentId: 9, componentName: 'مكون', slots: [] }],
+  }]);
+  const r = gallery.missingResponsibility(summary);
+  assert.equal(r.designMissingCount, 1);
+  assert.equal(r.executionMissingCount, 2);
+  assert.deepEqual(r.designKinds, ['Model3D']);
+  assert.deepEqual(r.executionKinds.sort(), ['Drawing', 'Manufacturing']);
+  const seats = { designEmployeeId: 10, executionEmployeeId: 20 };
+  assert.equal(gallery.canEditSlot({ employeeId: 10, seats, kind: 'Model3D' }), true);
+  assert.equal(gallery.canEditSlot({ employeeId: 10, seats, kind: 'Drawing' }), false);
+  assert.equal(gallery.canEditSlot({ employeeId: 20, seats, kind: 'Manufacturing' }), true);
+  assert.equal(gallery.canEditSlot({ employeeId: 20, seats, kind: 'Model3D' }), false);
+  assert.equal(gallery.canEditSlot({ employeeId: 30, seats, kind: 'Drawing' }), false);
 });

@@ -337,11 +337,11 @@ function parseNote(value) {
 // ─── البوابات ────────────────────────────────────────────────
 // العرض: مدير المصنع أو مدير الإنتاج أو الأدمن، أو
 // frm_EngineerTasks:View، أو مهندس التصميم/التنفيذ المسند
-// لهذا العميل. التعديل: Model3D/Gallery للمديرين/الأدمن أو
-// المسند تصميمًا/تنفيذًا؛ صور المكوّن (Drawing/
-// Manufacturing/Final) للمديرين/الأدمن أو مهندس التنفيذ
-// المسند فقط. صلاحية تعديل وحدها لا تتجاوز الإسناد،
-// والمبيعات لا تعدل. الاعتماد والإعفاء للمديرين/الأدمن فقط.
+// لهذا العميل. مسؤولية الناقص والتعديل صريحة: Model3D على
+// مهندس التصميم المسند، وDrawing/Manufacturing/Final على
+// مهندس التنفيذ المسند، وGallery الإضافية لأيٍّ من المسندين،
+// والمديرون/الأدمن كما هم. صلاحية تعديل وحدها لا تتجاوز
+// الإسناد، والمبيعات لا تعدل. الاعتماد والإعفاء للمديرين فقط.
 function seatFlags({ employeeId = null, seats = {} } = {}) {
   const me = Number(employeeId) > 0 ? Number(employeeId) : null;
   const design = Number(seats.designEmployeeId) > 0
@@ -371,7 +371,8 @@ function canEditSlot(args = {}) {
   if (isManagerOrAdmin(args)) return true;
   const kind = normalizeKind(args.kind);
   const seats = seatFlags(args);
-  if (kind === KIND.Model3D || kind === KIND.Gallery) {
+  if (kind === KIND.Model3D) return seats.isAssignedDesign;
+  if (kind === KIND.Gallery) {
     return seats.isAssignedDesign || seats.isAssignedExecution;
   }
   if (kind === KIND.Drawing || kind === KIND.Manufacturing
@@ -407,9 +408,10 @@ function slotFlags(args = {}) {
   };
 }
 
-// توافق خلفي لأي مستدعٍ قديم: تحرير أي خانة منتج.
+// توافق خلفي: تحرير أي خانة مطلوبة بحسب مسؤوليتها الصريحة.
 function canEditGallery(args = {}) {
-  return canEditSlot({ ...args, kind: KIND.Model3D });
+  return [KIND.Model3D, KIND.Drawing]
+    .some((kind) => canEditSlot({ ...args, kind }));
 }
 function canAddGallery(args = {}) {
   return canEditGallery(args);
@@ -514,6 +516,37 @@ function missingSummary(products) {
     missingCount: rows.reduce((sum, p) => sum + p.missingCount, 0),
     requiredCount: rows.reduce((sum, p) => sum + p.requiredCount, 0),
   };
+}
+
+// مسؤولية الصور الناقصة: Model3D تصميم، وDrawing و
+// Manufacturing تنفيذ، بلا خلط بين المقعدين.
+function missingResponsibility(summary) {
+  const responsibility = {
+    designMissingCount: 0,
+    executionMissingCount: 0,
+    designKinds: [],
+    executionKinds: [],
+  };
+  const add = (kind) => {
+    if (kind === KIND.Model3D) {
+      responsibility.designMissingCount += 1;
+      if (!responsibility.designKinds.includes(kind)) {
+        responsibility.designKinds.push(kind);
+      }
+    } else if (kind === KIND.Drawing || kind === KIND.Manufacturing) {
+      responsibility.executionMissingCount += 1;
+      if (!responsibility.executionKinds.includes(kind)) {
+        responsibility.executionKinds.push(kind);
+      }
+    }
+  };
+  for (const product of summary?.products || []) {
+    for (const kind of product.missing || []) add(kind);
+    for (const component of product.components || []) {
+      for (const kind of component.missing || []) add(kind);
+    }
+  }
+  return responsibility;
 }
 
 function missingDescription(summary) {
@@ -787,6 +820,7 @@ module.exports = {
   slotStateLabel,
   validateSlotState,
   missingSummary,
+  missingResponsibility,
   missingDescription,
   planMigration,
 };
