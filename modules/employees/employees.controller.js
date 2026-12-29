@@ -138,7 +138,9 @@ async function create(req, res) {
     });
   } catch (err) {
     console.error('خطأ في إضافة الموظف:', err);
-    return errorResponse(res, 'فشل إضافة الموظف', 500, err.message);
+    if (err.statusCode) return errorResponse(res, err.message, err.statusCode);
+    console.error('employees.create:', err);
+    return errorResponse(res, 'فشل إضافة الموظف', 500);
   }
 }
 
@@ -187,7 +189,9 @@ async function update(req, res) {
     });
   } catch (err) {
     console.error('خطأ في تعديل الموظف:', err);
-    return errorResponse(res, 'فشل تعديل الموظف', 500, err.message);
+    if (err.statusCode) return errorResponse(res, err.message, err.statusCode);
+    console.error('employees.update:', err);
+    return errorResponse(res, 'فشل تعديل الموظف', 500);
   }
 }
 

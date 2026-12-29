@@ -20,7 +20,9 @@ const { successResponse, errorResponse } = require('../../shared/response.helper
 //   Status, BranchID, DirectManagerID
 // - Branches: BranchID, BranchNameAr
 // - EmployeeShifts: EmployeeID, ShiftType, EffectiveFrom/To
-// - Attendance: BiometricCode (= Employees.BioEmployeeID),
+// - Attendance: BiometricCode مفتاح داخلي (10000000 + EmployeeID)
+//   للصفوف المرتبطة، والكود العادي القديم لا يُنسب إلا إن كان
+//   كود الجهاز لموظف واحد في كل الفروع (الكود يتكرر بين الفروع)،
 //   LogDate, TimeIn, TimeOut, Status, LateMinutes,
 //   EarlyLeaveMinutes (لا عمود ملاحظات موثق → notes: null)
 // - DailyExemptions (الأذونات والإجازات): ExemptionID,
@@ -144,22 +146,25 @@ async function loadProfile(auth) {
   const canSeeSystemTasks = policy.crm.tasks.canView(auth);
   const accessFrom = crmScope.getCrmAccessFrom(auth);
 
-  const attendanceReq = bioCode
-    ? pool.request()
-      .input('code', sql.Int, bioCode)
-      .input('from', sql.Date, monthFrom)
-      .input('to', sql.Date, monthTo)
-      .query(`
-        SELECT FORMAT(LogDate, 'yyyy-MM-dd') AS LogDate,
-               FORMAT(CAST(TimeIn AS DATETIME), 'HH:mm:ss') AS TimeIn,
-               FORMAT(CAST(TimeOut AS DATETIME), 'HH:mm:ss') AS TimeOut,
-               Status, LateMinutes, EarlyLeaveMinutes
-        FROM Attendance
-        WHERE BiometricCode = @code
-          AND CAST(LogDate AS DATE) BETWEEN @from AND @to
-        ORDER BY LogDate DESC
-      `)
-    : Promise.resolve({ recordset: [] });
+  const attendanceReq = pool.request()
+    .input('employeeId', sql.Int, employeeId)
+    .input('code', sql.Int, bioCode)
+    .input('from', sql.Date, monthFrom)
+    .input('to', sql.Date, monthTo)
+    .query(`
+      SELECT FORMAT(LogDate, 'yyyy-MM-dd') AS LogDate,
+             FORMAT(CAST(TimeIn AS DATETIME), 'HH:mm:ss') AS TimeIn,
+             FORMAT(CAST(TimeOut AS DATETIME), 'HH:mm:ss') AS TimeOut,
+             Status, LateMinutes, EarlyLeaveMinutes
+      FROM Attendance
+      WHERE (BiometricCode = 10000000 + @employeeId
+             OR (@code IS NOT NULL AND BiometricCode = @code
+                 AND (SELECT COUNT(*) FROM Employees dup
+                      WHERE dup.BioEmployeeID = @code) = 1))
+        AND CAST(LogDate AS DATE) BETWEEN @from AND @to
+      ORDER BY LogDate DESC,
+               CASE WHEN BiometricCode = 10000000 + @employeeId THEN 0 ELSE 1 END
+    `);
 
   const exemptionsReq = pool.request()
     .input('employeeId', sql.Int, employeeId)
@@ -169,7 +174,9 @@ async function loadProfile(auth) {
              IsFullDay, Hours, Notes, Status, ApprovedBy, CreatedDate
       FROM DailyExemptions
       WHERE EmployeeID = @employeeId
-         OR (@code IS NOT NULL AND BioEmployeeID = @code)
+         OR (EmployeeID IS NULL AND @code IS NOT NULL AND BioEmployeeID = @code
+             AND (SELECT COUNT(*) FROM Employees dup
+                  WHERE dup.BioEmployeeID = @code) = 1)
       ORDER BY ExemptionDate DESC, ExemptionID DESC
     `);
 
@@ -243,7 +250,11 @@ async function loadProfile(auth) {
     salariesReq, advancesReq, penaltiesReq,
   ]);
 
-  const attendance = attRes.recordset.map((r) => ({
+  const attendanceByDate = new Map();
+  for (const r of attRes.recordset) {
+    if (!attendanceByDate.has(r.LogDate)) attendanceByDate.set(r.LogDate, r);
+  }
+  const attendance = [...attendanceByDate.values()].map((r) => ({
     date: r.LogDate ?? null,
     status: r.Status ?? null,
     checkIn: r.TimeIn ?? null,

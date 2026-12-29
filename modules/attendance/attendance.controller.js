@@ -76,6 +76,14 @@ function normRole(value) {
   return String(value || '').toLowerCase().replace(/[\s_-]+/g, '');
 }
 
+// رسائل عربية واضحة فقط: خطأ مقصود بحالة معلومة يظهر كما هو،
+// وأي خطأ آخر يظهر برسالة عامة بلا تفاصيل تقنية.
+function sendError(res, genericMessage, err) {
+  if (err && err.statusCode) return errorResponse(res, err.message, err.statusCode);
+  console.error(genericMessage, err);
+  return errorResponse(res, genericMessage, 500);
+}
+
 const ATTENDANCE_MANAGER_ROLES = ['admin', 'salesmanager', 'accountmanager', 'account', 'hrmanager'];
 function isAttendanceManager(auth) {
   return ATTENDANCE_MANAGER_ROLES.includes(normRole(auth?.role));
@@ -171,14 +179,14 @@ async function checkIn(req, res) {
       return errorResponse(res, 'أنت خارج نطاق فروع الشركة المصرح بها.', 403);
     }
 
-    // 2. جلب كود البصمة
-    const bioCode = await attendanceQueries.getBioCodeByUserId(userId);
-    if (!bioCode) {
+    // 2. هوية الموظف كاملة: معرفه وكود جهازه وفرعه
+    const employee = await attendanceQueries.getEmployeeIdentityByUserId(userId);
+    if (!employee || !employee.BioEmployeeID) {
       return errorResponse(res, 'لم يتم ربط الموظف برقم بصمة', 400);
     }
 
-    // 3. التحقق من تسجيل سابق
-    const today = await attendanceQueries.getTodayAttendance(bioCode);
+    // 3. التحقق من تسجيل سابق لهذا الموظف نفسه
+    const today = await attendanceQueries.getTodayAttendance(employee);
     if (today) {
       return errorResponse(res, 'تم تسجيل الحضور مسبقاً لهذا اليوم', 400);
     }
@@ -193,11 +201,9 @@ async function checkIn(req, res) {
     // toTimeString() بيرجع "HH:MM:SS GMT+0200..." هناخد أول جزء بس
     const timeStr = now.toTimeString().split(' ')[0];
 
-    console.log(`CheckIn: Bio=${bioCode}, Date=${dateStr}, Time=${timeStr}`); // للتشخيص
-
-    // 5. التسجيل
-    await attendanceQueries.logBiometric(bioCode, dateStr, timeStr);
-    await attendanceQueries.checkIn(bioCode, dateStr, timeStr);
+    // 5. التسجيل مرتبطًا بالموظف وفرعه وكود جهازه
+    await attendanceQueries.logBiometric(employee, dateStr, timeStr, req.auth.username);
+    await attendanceQueries.checkIn(employee, dateStr, timeStr);
 
         // ✅ 1. هات اسم الموظف
     const employeeName = await attendanceQueries.getEmployeeNameByUserId(userId);
@@ -215,8 +221,7 @@ async function checkIn(req, res) {
     return res.json({ success: true, message: 'تم تسجيل الحضور بنجاح ✅' });
 
   } catch (err) {
-    console.error('CheckIn Error:', err);
-    return errorResponse(res, 'فشل تسجيل الحضور', 500, err.message);
+    return sendError(res, 'فشل تسجيل الحضور', err);
   }
 }
 
@@ -233,11 +238,14 @@ async function checkOut(req, res) {
       return errorResponse(res, 'أنت خارج نطاق فروع الشركة المصرح بها.', 403);
     }
 
-    // 2. جلب كود البصمة
-    const bioCode = await attendanceQueries.getBioCodeByUserId(userId);
-    
-    // 3. التحقق من تسجيل الحضور
-    const today = await attendanceQueries.getTodayAttendance(bioCode);
+    // 2. هوية الموظف كاملة
+    const employee = await attendanceQueries.getEmployeeIdentityByUserId(userId);
+    if (!employee || !employee.BioEmployeeID) {
+      return errorResponse(res, 'لم يتم ربط الموظف برقم بصمة', 400);
+    }
+
+    // 3. التحقق من تسجيل حضور هذا الموظف نفسه
+    const today = await attendanceQueries.getTodayAttendance(employee);
 
     if (!today) {
       return errorResponse(res, 'يجب تسجيل الحضور أولاً', 400);
@@ -252,11 +260,9 @@ async function checkOut(req, res) {
     const dateStr = now.toISOString().split('T')[0];
     const timeStr = now.toTimeString().split(' ')[0];
 
-    console.log(`CheckOut: Bio=${bioCode}, Date=${dateStr}, Time=${timeStr}`); // للتشخيص
-
-    // 5. التسجيل
-    await attendanceQueries.logBiometric(bioCode, dateStr, timeStr);
-    await attendanceQueries.checkOut(today.AttendanceID, timeStr);
+    // 5. التسجيل مرتبطًا بالموظف وفرعه وكود جهازه
+    await attendanceQueries.logBiometric(employee, dateStr, timeStr, req.auth.username);
+    await attendanceQueries.checkOut(today.AttendanceID, timeStr, employee.EmployeeID);
 
         // ✅ نفس الخطوات بس العنوان والرسالة مختلفين
     const employeeName = await attendanceQueries.getEmployeeNameByUserId(userId);
@@ -271,8 +277,7 @@ async function checkOut(req, res) {
     return res.json({ success: true, message: 'تم تسجيل الانصراف بنجاح 👋' });
 
   } catch (err) {
-    console.error('CheckOut Error:', err);
-    return errorResponse(res, 'فشل تسجيل الانصراف', 500, err.message);
+    return sendError(res, 'فشل تسجيل الانصراف', err);
   }
 }
 
@@ -283,13 +288,11 @@ async function getStatus(req, res) {
     if (targetUserId == null) {
       return errorResponse(res, 'غير مصرح لك بعرض حضور مستخدم آخر', 403);
     }
-    const bioCode = await attendanceQueries.getBioCodeByUserId(targetUserId);
-    
-    if (!bioCode) {
+    const employee = await attendanceQueries.getEmployeeIdentityByUserId(targetUserId);
+    if (!employee || !employee.BioEmployeeID) {
       return res.json({ status: 'not_linked' });
     }
-
-    const today = await attendanceQueries.getTodayAttendance(bioCode);
+    const today = await attendanceQueries.getTodayAttendance(employee);
     
     if (!today) {
       return res.json({ status: 'not_checked_in' });
@@ -324,10 +327,13 @@ async function getByEmployee(req, res) {
     if (!requireAttendanceManager(req, res)) return;
     const { biometricCode } = req.params;
     const { startDate, endDate } = req.query;
-    const attendance = await attendanceQueries.getAttendanceByEmployee(biometricCode, startDate, endDate);
+    const attendance = await attendanceQueries.getAttendanceByEmployee(
+      biometricCode, startDate, endDate,
+      { employeeId: req.query.employeeId || null, branchId: req.query.branchId || null },
+    );
     return res.json(attendance);
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل الحضور', 500, err.message);
+    return sendError(res, 'فشل تحميل الحضور', err);
   }
 }
 
@@ -338,7 +344,7 @@ async function getByDate(req, res) {
     const attendance = await attendanceQueries.getAttendanceByDate(date);
     return res.json(attendance);
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل الحضور', 500, err.message);
+    return sendError(res, 'فشل تحميل الحضور', err);
   }
 }
 
@@ -349,7 +355,7 @@ async function getMonthlySummary(req, res) {
     const summary = await attendanceQueries.getMonthlyAttendanceSummary(year, month);
     return res.json(summary);
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل الملخص', 500, err.message);
+    return sendError(res, 'فشل تحميل الملخص', err);
   }
 }
 
@@ -358,28 +364,38 @@ async function getBiometricLogs(req, res) {
     if (!requireAttendanceManager(req, res)) return;
     const { biometricCode } = req.params;
     const { date } = req.query;
-    const logs = await attendanceQueries.getBiometricLogs(biometricCode, date);
+    const logs = await attendanceQueries.getBiometricLogs(biometricCode, date, {
+      employeeId: req.query.employeeId || null, branchId: req.query.branchId || null,
+    });
     return res.json(logs);
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل البصمات', 500, err.message);
+    return sendError(res, 'فشل تحميل البصمات', err);
   }
 }
 
 async function getExemptions(req, res) {
   try {
     const { biometricCode } = req.params;
-    // غير المدير يرى إعفاءات كود بصمته هو فقط
+    const { startDate, endDate } = req.query;
+    // غير المدير يرى طلباته هو بمعرفه، لا بكود قد يشاركه فيه موظف
+    // آخر في فرع آخر.
     if (!canViewAllExemptions(req.auth)) {
-      const ownBioCode = await attendanceQueries.getBioCodeByUserId(req.auth.userId);
-      if (!ownBioCode || Number(biometricCode) !== Number(ownBioCode)) {
+      const own = await attendanceQueries.getOwnEmployeeForUser(req.auth.userId);
+      if (!own || !own.BioEmployeeID) {
         return errorResponse(res, 'غير مصرح لك بعرض طلبات موظف آخر', 403);
       }
+      const exemptions = await attendanceQueries.getDailyExemptions(
+        own.BioEmployeeID, startDate, endDate, { employeeId: own.EmployeeID },
+      );
+      return res.json(exemptions);
     }
-    const { startDate, endDate } = req.query;
-    const exemptions = await attendanceQueries.getDailyExemptions(biometricCode, startDate, endDate);
+    const exemptions = await attendanceQueries.getDailyExemptions(
+      biometricCode, startDate, endDate,
+      { employeeId: req.query.employeeId || null, branchId: req.query.branchId || null },
+    );
     return res.json(exemptions);
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل الطلبات', 500, err.message);
+    return sendError(res, 'فشل تحميل الطلبات', err);
   }
 }
 
@@ -475,7 +491,9 @@ async function createExemption(req, res) {
         return errorResponse(res, 'الموظف ليس لديه كود بصمة.', 400);
       }
     } else if (body.bioEmployeeId) {
-      employee = await attendanceQueries.getEmployeeByBioCode(Number(body.bioEmployeeId));
+      employee = await attendanceQueries.getEmployeeByBioCode(
+        Number(body.bioEmployeeId), body.branchId ?? body.BranchID ?? null,
+      );
       if (!employee) {
         return errorResponse(res, 'الموظف غير موجود.', 400);
       }
@@ -493,7 +511,9 @@ async function createExemption(req, res) {
       return errorResponse(res, timeRange.message || 'يرجى اختيار الساعات من وإلى للطلب بالساعات.', 400);
     }
 
-    const duplicate = await attendanceQueries.findDuplicateExemption(bioEmployeeId, body.exemptionDate);
+    const duplicate = await attendanceQueries.findDuplicateExemption(
+      bioEmployeeId, body.exemptionDate, null, employeeId,
+    );
     if (duplicate) {
       return errorResponse(res, 'يوجد طلب مسجل بالفعل لهذا الموظف في هذا اليوم.', 400);
     }
@@ -550,7 +570,7 @@ async function createExemption(req, res) {
         : 'تم تسجيل الطلب وهو قيد الاعتماد من المدير.',
     });
   } catch (err) {
-    return errorResponse(res, 'فشل إضافة الطلب', 500, err.message);
+    return sendError(res, 'فشل إضافة الطلب', err);
   }
 }
 
@@ -579,8 +599,15 @@ async function updateExemption(req, res) {
     const canAddForOthers = canAddExemptionForOthers(req.auth);
     const canApprove = canApproveExemptions(req.auth);
     const ownEmployee = await attendanceQueries.getOwnEmployeeForUser(req.auth.userId);
-    const isOwn = !!ownEmployee
-      && Number(existing.BioEmployeeID) === Number(ownEmployee.BioEmployeeID);
+    let isOwn = !!ownEmployee && existing.EmployeeID != null
+      && Number(existing.EmployeeID) === Number(ownEmployee.EmployeeID);
+    if (!isOwn && ownEmployee && existing.EmployeeID == null) {
+      // طلب قديم بلا معرف: لصاحبه فقط إن كان كوده وحيدًا في كل الفروع
+      try {
+        const owner = await attendanceQueries.getEmployeeByBioCode(existing.BioEmployeeID);
+        isOwn = !!owner && Number(owner.EmployeeID) === Number(ownEmployee.EmployeeID);
+      } catch (_) { isOwn = false; }
+    }
     const managerEdit = canAddForOthers || canApprove;
     if (!managerEdit && !(isOwn && status === 'Pending')) {
       return errorResponse(res, 'ليس لديك صلاحية تعديل هذا الطلب.', 403);
@@ -611,7 +638,7 @@ async function updateExemption(req, res) {
     }
 
     const duplicate = await attendanceQueries.findDuplicateExemption(
-      bioEmployeeId, body.exemptionDate, id,
+      bioEmployeeId, body.exemptionDate, id, employeeId,
     );
     if (duplicate) {
       return errorResponse(res, 'يوجد طلب مسجل بالفعل لهذا الموظف في هذا اليوم.', 400);
@@ -644,7 +671,8 @@ async function updateExemption(req, res) {
     });
 
     if (status === 'Approved') {
-      const moved = Number(existing.BioEmployeeID) !== Number(bioEmployeeId)
+      const moved = Number(existing.EmployeeID || 0) !== Number(employeeId || 0)
+        || Number(existing.BioEmployeeID) !== Number(bioEmployeeId)
         || String(existing.ExemptionDate).slice(0, 10)
           !== String(body.exemptionDate).slice(0, 10);
       if (moved) {
@@ -668,7 +696,7 @@ async function updateExemption(req, res) {
       message: 'تم حفظ تعديلات الطلب بنجاح.',
     });
   } catch (err) {
-    return errorResponse(res, 'فشل تعديل الطلب', 500, err.message);
+    return sendError(res, 'فشل تعديل الطلب', err);
   }
 }
 
@@ -690,9 +718,12 @@ async function approveExemption(req, res) {
       approvedBy: req.auth.username,
     });
     await attendanceQueries.applyExemptionAttendance(exemption);
-    const employee = exemption.EmployeeID
-      ? await attendanceQueries.getEmployeeForExemption(exemption.EmployeeID)
-      : await attendanceQueries.getEmployeeByBioCode(exemption.BioEmployeeID);
+    let employee = null;
+    try {
+      employee = exemption.EmployeeID
+        ? await attendanceQueries.getEmployeeForExemption(exemption.EmployeeID)
+        : await attendanceQueries.getEmployeeByBioCode(exemption.BioEmployeeID);
+    } catch (_) { employee = null; }
     await notifyExemptionDecision(req, {
       exemption,
       employeeName: employee?.FullName || 'موظف',
@@ -700,7 +731,7 @@ async function approveExemption(req, res) {
     });
     return res.json({ success: true, message: 'تم اعتماد الطلب بنجاح.' });
   } catch (err) {
-    return errorResponse(res, 'فشل اعتماد الطلب', 500, err.message);
+    return sendError(res, 'فشل اعتماد الطلب', err);
   }
 }
 
@@ -723,9 +754,12 @@ async function rejectExemption(req, res) {
       approvedBy: req.auth.username,
       rejectionReason: reason ? String(reason).trim() : null,
     });
-    const employee = exemption.EmployeeID
-      ? await attendanceQueries.getEmployeeForExemption(exemption.EmployeeID)
-      : await attendanceQueries.getEmployeeByBioCode(exemption.BioEmployeeID);
+    let employee = null;
+    try {
+      employee = exemption.EmployeeID
+        ? await attendanceQueries.getEmployeeForExemption(exemption.EmployeeID)
+        : await attendanceQueries.getEmployeeByBioCode(exemption.BioEmployeeID);
+    } catch (_) { employee = null; }
     await notifyExemptionDecision(req, {
       exemption,
       employeeName: employee?.FullName || 'موظف',
@@ -734,7 +768,7 @@ async function rejectExemption(req, res) {
     });
     return res.json({ success: true, message: 'تم رفض الطلب.' });
   } catch (err) {
-    return errorResponse(res, 'فشل رفض الطلب', 500, err.message);
+    return sendError(res, 'فشل رفض الطلب', err);
   }
 }
 
@@ -745,7 +779,7 @@ async function getCalendar(req, res) {
     const calendar = await attendanceQueries.getCalendar(year, month);
     return res.json(calendar);
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل التقويم', 500, err.message);
+    return sendError(res, 'فشل تحميل التقويم', err);
   }
 }
 
@@ -773,11 +807,10 @@ async function getExemptionsList(req, res) {
     // قائمة واحدة بنطاق صلاحية: غير صاحب العرض الكامل طلباته فقط،
     // وصاحب النطاق يضيّقها لطلباته هو بـ scope=mine (فرض خادمي).
     if (!canViewAllExemptions(req.auth) || req.query.scope === 'mine') {
-      const ownBio = await attendanceQueries.getBioCodeByUserId(req.auth.userId);
-      if (!ownBio) return errorResponse(res, 'لا توجد صلاحية لعرض الأذونات والإجازات.', 403);
-      filters.bioEmployeeId = ownBio;
+      const own = await attendanceQueries.getOwnEmployeeForUser(req.auth.userId);
+      if (!own) return errorResponse(res, 'لا توجد صلاحية لعرض الأذونات والإجازات.', 403);
+      filters.employeeId = own.EmployeeID;
       delete filters.employeeName;
-      delete filters.employeeId;
     }
     const data = await attendanceQueries.getAllExemptions(filters);
     return res.json(data.map((row) => ({
@@ -809,7 +842,7 @@ async function getManualAttendance(req, res) {
     const data = await attendanceQueries.getManualAttendance(String(month));
     return res.json({ success: true, data });
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل الحضور اليدوي', 500, err.message);
+    return sendError(res, 'فشل تحميل الحضور اليدوي', err);
   }
 }
 
@@ -834,7 +867,7 @@ async function saveManualAttendance(req, res) {
     }, req.auth.username);
     return res.json({ success: true, message: 'تم حفظ بيانات الحضور' });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل حفظ الحضور اليدوي', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل حفظ الحضور اليدوي', err);
   }
 }
 
@@ -900,18 +933,15 @@ async function getReport(req, res) {
         if (targetUserId == null) {
           return errorResponse(res, 'غير مصرح لك بعرض تقرير مستخدم آخر', 403);
         }
-        const targetBioCode = await attendanceQueries.getBioCodeByUserId(targetUserId);
-        if (!targetBioCode) return res.json([]);
-        filters.biometricCode = targetBioCode;
+        const target = await attendanceQueries.getEmployeeIdentityByUserId(targetUserId);
+        if (!target) return res.json([]);
+        filters.employeeId = target.EmployeeID;
       }
     } else {
-      // موظف عادي: كود بصمته هو إجباريًا من التوكن
-      const bioCode = await attendanceQueries.getBioCodeByUserId(req.auth.userId);
-
-      if (!bioCode) {
-        return res.json([]); // لو مش مربوط بموظف، نرجع قايمة فاضية
-      }
-      filters.biometricCode = bioCode;
+      // موظف عادي: بياناته هو بمعرفه إجباريًا من التوكن
+      const own = await attendanceQueries.getEmployeeIdentityByUserId(req.auth.userId);
+      if (!own) return res.json([]);
+      filters.employeeId = own.EmployeeID;
     }
 
     const data = await attendanceQueries.getAdvancedReport(filters);
@@ -944,18 +974,22 @@ async function getRawLogs(req, res) {
       dateTo: req.query.dateTo || null,
       searchText: req.query.searchText || req.query.search || null,
       biometricCode: Number.isFinite(biometricCodeRaw) ? biometricCodeRaw : null,
+      branchId: req.query.branchId || null,
+      employeeId: req.query.employeeId || null,
       pageNumber,
       pageSize,
     });
     const todayCount = await attendanceQueries.countTodayRawLogs();
-    const employeeCount = new Set(items.map((i) => i.BiometricCode)).size;
+    const employeeCount = new Set(items.map((i) => (
+      i.EmployeeID != null ? `e${i.EmployeeID}` : `b${i.BranchID ?? ''}|${i.BiometricCode}`
+    ))).size;
     const totalPages = totalCount > 0 ? Math.ceil(totalCount / pageSize) : 0;
     return res.json({
       success: true,
       data: { items, totalCount, pageNumber, pageSize, totalPages, todayCount, employeeCount },
     });
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل سجلات البصمة', 500, err.message);
+    return sendError(res, 'فشل تحميل سجلات البصمة', err);
   }
 }
 
@@ -984,6 +1018,7 @@ async function getManualRecord(req, res) {
           FullName: employee.FullName,
           Department: employee.Department,
           BiometricCode: employee.BioEmployeeID != null ? employee.BioEmployeeID : null,
+          BranchID: employee.BranchID ?? null,
         },
         record: record || null,
         shift: {
@@ -993,7 +1028,7 @@ async function getManualRecord(req, res) {
       },
     });
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل سجل الحضور اليدوي', 500, err.message);
+    return sendError(res, 'فشل تحميل سجل الحضور اليدوي', err);
   }
 }
 
@@ -1007,7 +1042,7 @@ async function getManualDay(req, res) {
     const data = await attendanceQueries.getManualDayRecords(String(date));
     return res.json({ success: true, data });
   } catch (err) {
-    return errorResponse(res, 'فشل تحميل حضور اليوم', 500, err.message);
+    return sendError(res, 'فشل تحميل حضور اليوم', err);
   }
 }
 
@@ -1025,26 +1060,26 @@ async function createManualDaily(req, res) {
     if (!editReason || !String(editReason).trim()) {
       return errorResponse(res, 'سبب الإدخال أو التعديل مطلوب', 400);
     }
-    let biometricCode;
+    let employeeId = null;
+    let biometricCode = null;
     if (employeeIdRaw != null && employeeIdRaw !== '') {
       const employee = await attendanceQueries.getManualEmployeeById(parseInt(employeeIdRaw, 10));
       if (!employee) return errorResponse(res, 'الموظف غير موجود.', 404);
       if (employee.BioEmployeeID == null) {
         return errorResponse(res, 'الموظف لا يملك كود بصمة، استخدم الحضور اليدوي الشهري للمعفيين', 400);
       }
+      employeeId = employee.EmployeeID;
       biometricCode = employee.BioEmployeeID;
     } else {
       biometricCode = parseInt(biometricCodeRaw, 10);
       if (!biometricCode || biometricCode <= 0) {
         return errorResponse(res, 'كود البصمة مطلوب.', 400);
       }
-      const employee = await attendanceQueries.getEmployeeByBioCode(biometricCode);
-      if (!employee) {
-        return errorResponse(res, 'الموظف المرتبط بكود البصمة غير موجود.', 400);
-      }
     }
     const result = await attendanceQueries.upsertManualAttendance({
+      employeeId,
       biometricCode,
+      branchId: body.branchId ?? body.BranchID ?? null,
       logDate: String(logDate),
       timeIn: body.timeIn ?? body.TimeIn ?? null,
       timeOut: body.timeOut ?? body.TimeOut ?? null,
@@ -1058,7 +1093,7 @@ async function createManualDaily(req, res) {
       data: { attendanceId: result.attendanceId, record: result.record },
     });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل حفظ الحضور اليدوي', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل حفظ الحضور اليدوي', err);
   }
 }
 
@@ -1083,7 +1118,7 @@ async function updateManualDaily(req, res) {
       data: { attendanceId: id, record },
     });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل تعديل سجل الحضور', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل تعديل سجل الحضور', err);
   }
 }
 
@@ -1094,7 +1129,7 @@ async function deleteManualDaily(req, res) {
     await attendanceQueries.deleteManualAttendance(id, req.auth.username);
     return res.json({ success: true, message: 'تم حذف سجل الحضور بنجاح.' });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل حذف سجل الحضور', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل حذف سجل الحضور', err);
   }
 }
 
@@ -1113,16 +1148,27 @@ function boolParam(value, fallback = false) {
 }
 
 // استيراد ملف بصمة — POST /api/attendance/biometric/import
-// multipart: file + specificBiometricCode? + processAfterImport
-// + generateDailyCoverage (افتراضا الويب: معالجة نعم، تغطية لا)
+// multipart: file + branchId (فرع الجهاز) + specificBiometricCode?
+// أو specificEmployeeId? + processAfterImport + generateDailyCoverage
+// (افتراضا الويب: معالجة نعم، تغطية لا). بلا فرع لا يُربط إلا كود
+// وحيد في كل الفروع، والمكرر يبقى غير مرتبط لمراجعته.
 async function importBiometric(req, res) {
   try {
     if (!req.file) return errorResponse(res, 'اختر ملف البصمة أولًا', 400);
     const specific = req.body?.specificBiometricCode
       ? parseInt(req.body.specificBiometricCode, 10) : null;
+    const branchRaw = req.body?.branchId ?? req.body?.BranchID;
+    const branchId = branchRaw != null && branchRaw !== ''
+      ? parseInt(branchRaw, 10) : null;
+    const specificEmployeeRaw = req.body?.specificEmployeeId ?? req.body?.employeeId;
+    const specificEmployeeId = specificEmployeeRaw != null && specificEmployeeRaw !== ''
+      ? parseInt(specificEmployeeRaw, 10) : null;
     const result = await biometricQueries.importBiometricFile({
       buffer: req.file.buffer,
       fileName: req.file.originalname,
+      branchId: Number.isInteger(branchId) && branchId > 0 ? branchId : null,
+      specificEmployeeId: Number.isInteger(specificEmployeeId) && specificEmployeeId > 0
+        ? specificEmployeeId : null,
       specificBiometricCode: Number.isInteger(specific) && specific > 0 ? specific : null,
       processAfterImport: boolParam(req.body?.processAfterImport, true),
       generateDailyCoverage: boolParam(req.body?.generateDailyCoverage, false),
@@ -1136,8 +1182,7 @@ async function importBiometric(req, res) {
       data: result,
     });
   } catch (err) {
-    console.error('attendance.importBiometric:', err);
-    return errorResponse(res, err.message || 'فشل استيراد ملف البصمة', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل استيراد ملف البصمة', err);
   }
 }
 
@@ -1164,7 +1209,7 @@ async function previewBiometricProcess(req, res) {
     });
     return res.json({ success: preview.ok, message: preview.message, data: preview });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل معاينة المعالجة', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل معاينة المعالجة', err);
   }
 }
 
@@ -1182,7 +1227,7 @@ async function processBiometric(req, res) {
     });
     return res.json({ success: result.success, message: result.message, data: result });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشلت معالجة البصمة', err.statusCode || 500, err.message);
+    return sendError(res, 'فشلت معالجة البصمة', err);
   }
 }
 
@@ -1199,7 +1244,7 @@ async function getMonthlyReport(req, res) {
     });
     return res.json({ success: true, data: report });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل تحميل تقرير الحضور الشهري', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل تحميل تقرير الحضور الشهري', err);
   }
 }
 
@@ -1232,7 +1277,7 @@ async function exportMonthlyReport(req, res) {
     res.setHeader('Content-Disposition', `attachment; filename="attendance-${month}.xlsx"`);
     return res.send(buffer);
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل تصدير تقرير الحضور', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل تصدير تقرير الحضور', err);
   }
 }
 
@@ -1252,7 +1297,7 @@ async function getMyAttendance(req, res) {
     const data = await biometricQueries.getMyAttendance(employeeId, month);
     return res.json({ success: true, data });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل تحميل حضوري', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل تحميل حضوري', err);
   }
 }
 
@@ -1266,7 +1311,7 @@ async function getMyExemptions(req, res) {
     });
     return res.json({ success: true, data });
   } catch (err) {
-    return errorResponse(res, err.message || 'فشل تحميل طلباتي', err.statusCode || 500, err.message);
+    return sendError(res, 'فشل تحميل طلباتي', err);
   }
 }
 

@@ -314,7 +314,12 @@ async function getMySchedule(userId, year, month) {
         a.LateMinutes,
         a.EarlyLeaveMinutes
       FROM Attendance a
-      JOIN Employees e ON a.BiometricCode = e.BioEmployeeID
+      JOIN Employees e ON (
+        a.BiometricCode = 10000000 + e.EmployeeID
+        OR (a.BiometricCode = e.BioEmployeeID
+            AND (SELECT COUNT(*) FROM Employees dup
+                 WHERE dup.BioEmployeeID = e.BioEmployeeID) = 1)
+      )
       JOIN Users u ON e.EmployeeID = u.employeeID
       WHERE u.UserID = @userId
       AND YEAR(a.LogDate) = @year AND MONTH(a.LogDate) = @month
@@ -375,22 +380,36 @@ async function exportShifts(filters = {}) {
 // Module K — استيراد الشيفتات: مرآة ImportFromExcelAsync
 // (موظف نشط بكود البصمة، إغلاق الساري السابق قبل الجديد بيوم،
 // تحذير لكل إغلاق). الصفوف محللة ومتحققة في shifts-hr.js.
-async function importShifts(parsedRows, username) {
+async function importShifts(parsedRows, username, branchId = null) {
   const pool = await connectDB();
   const employeesRes = await pool.request().query(`
-    SELECT EmployeeID, FullName, BioEmployeeID FROM Employees
+    SELECT EmployeeID, FullName, BioEmployeeID, BranchID FROM Employees
     WHERE Status = N'نشط' AND BioEmployeeID IS NOT NULL
   `);
-  const byCode = new Map(
-    employeesRes.recordset.map((e) => [Number(e.BioEmployeeID), e]),
-  );
+  // الكود يتكرر بين الفروع: بفرع مختار يُحسم داخله فقط، وبلا فرع
+  // لا يُحسم إلا كود وحيد، والمكرر خطأ صريح لا اختيار مخمَّن.
+  const byCode = new Map();
+  for (const e of employeesRes.recordset) {
+    const code = Number(e.BioEmployeeID);
+    if (!byCode.has(code)) byCode.set(code, []);
+    byCode.get(code).push(e);
+  }
+  const chosenBranchId = branchId != null && branchId !== '' ? Number(branchId) : null;
   const result = { successCount: 0, errorCount: 0, errors: [], warnings: [] };
   for (const row of parsedRows) {
-    const employee = byCode.get(row.biometricCode);
-    if (!employee) {
-      result.errors.push(`صف ${row.rowNumber}: لا يوجد موظف بكود البصمة (${row.biometricCode}).`);
+    const candidates = (byCode.get(row.biometricCode) || [])
+      .filter((e) => chosenBranchId == null || Number(e.BranchID) === chosenBranchId);
+    if (candidates.length === 0) {
+      result.errors.push(chosenBranchId == null
+        ? `صف ${row.rowNumber}: لا يوجد موظف بكود البصمة (${row.biometricCode}).`
+        : `صف ${row.rowNumber}: لا يوجد موظف بكود البصمة (${row.biometricCode}) في الفرع المختار.`);
       continue;
     }
+    if (candidates.length > 1) {
+      result.errors.push(`صف ${row.rowNumber}: كود البصمة (${row.biometricCode}) مكرر في أكثر من فرع. اختر الفرع أولًا.`);
+      continue;
+    }
+    const employee = candidates[0];
     const existingRes = await pool.request()
       .input('employeeId', sql.Int, employee.EmployeeID)
       .query(`

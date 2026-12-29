@@ -16,10 +16,10 @@ function resetStore() {
   state.store = {
     today: '2026-10-30',
     employees: [
-      { EmployeeID: 1, BioEmployeeID: 501, FullName: 'أحمد محمد', Department: 'الإنتاج', Gender: 'ذكر' },
-      { EmployeeID: 2, BioEmployeeID: 502, FullName: 'منى حسن', Department: 'المبيعات', Gender: 'أنثى' },
-      { EmployeeID: 3, BioEmployeeID: null, FullName: 'خالد بلا بصمة', Department: 'الإنتاج', Gender: 'ذكر' },
-      { EmployeeID: 4, BioEmployeeID: 503, FullName: 'عمر فاروق', Department: 'المخازن', Gender: 'ذكر' },
+      { EmployeeID: 1, BioEmployeeID: 501, BranchID: 1, FullName: 'أحمد محمد', Department: 'الإنتاج', Gender: 'ذكر' },
+      { EmployeeID: 2, BioEmployeeID: 502, BranchID: 1, FullName: 'منى حسن', Department: 'المبيعات', Gender: 'أنثى' },
+      { EmployeeID: 3, BioEmployeeID: null, BranchID: 1, FullName: 'خالد بلا بصمة', Department: 'الإنتاج', Gender: 'ذكر' },
+      { EmployeeID: 4, BioEmployeeID: 503, BranchID: 2, FullName: 'عمر فاروق', Department: 'المخازن', Gender: 'ذكر' },
     ],
     biometricLogs: [
       { BiometricLogID: 1, BiometricCode: 501, LogDate: '2026-10-30', LogTime: '08:05:00' },
@@ -38,14 +38,43 @@ function resetStore() {
 }
 resetStore();
 
+function deviceCodeOf(r) {
+  if (r.DeviceBiometricCode != null) return r.DeviceBiometricCode;
+  return r.BiometricCode <= 10000000 ? r.BiometricCode : null;
+}
+function punchOwner(r) {
+  const s = state.store;
+  if (r.EmployeeID != null) return s.employees.find((e) => e.EmployeeID === r.EmployeeID) || null;
+  if (r.BiometricCode > 10000000) {
+    return s.employees.find((e) => e.EmployeeID === r.BiometricCode - 10000000) || null;
+  }
+  const device = deviceCodeOf(r);
+  const candidates = s.employees.filter((e) => e.BioEmployeeID === device
+    && (r.BranchID == null || e.BranchID === r.BranchID));
+  return candidates.length === 1 ? candidates[0] : null;
+}
+function attendanceOwner(a) {
+  const s = state.store;
+  if (a.BiometricCode > 10000000) {
+    return s.employees.find((e) => e.EmployeeID === a.BiometricCode - 10000000) || null;
+  }
+  const candidates = s.employees.filter((e) => e.BioEmployeeID === a.BiometricCode);
+  return candidates.length === 1 ? candidates[0] : null;
+}
 function filteredRaw(p) {
   const s = state.store;
   let rows = [...s.biometricLogs];
   if (p.dateFrom) rows = rows.filter((r) => r.LogDate >= String(p.dateFrom).slice(0, 10));
   if (p.dateTo) rows = rows.filter((r) => r.LogDate <= String(p.dateTo).slice(0, 10));
-  if (p.biometricCode != null) rows = rows.filter((r) => r.BiometricCode === p.biometricCode);
-  const codes = Object.keys(p).filter((k) => /^code\d+$/.test(k)).map((k) => p[k]);
-  if (codes.length) rows = rows.filter((r) => codes.includes(r.BiometricCode));
+  if (p.biometricCode != null) rows = rows.filter((r) => deviceCodeOf(r) === p.biometricCode);
+  if (p.branchId != null) rows = rows.filter((r) => r.BranchID === p.branchId);
+  const empIds = Object.keys(p).filter((k) => /^empId\d+$/.test(k)).map((k) => p[k]);
+  if (empIds.length) {
+    rows = rows.filter((r) => {
+      const owner = punchOwner(r);
+      return owner && empIds.includes(owner.EmployeeID);
+    });
+  }
   return rows;
 }
 
@@ -60,6 +89,20 @@ function attRowOut(a) {
 function executeQuery(rawText, p) {
   const text = rawText.replace(/\s+/g, ' ');
   const s = state.store;
+
+  // تجهيز أعمدة الهوية والتعبئة الآمنة: لا أثر في المحاكاة
+  if (text.includes('COL_LENGTH') || text.includes('UX_BiometricLog')
+    || text.includes('UPDATE bl')) {
+    return { recordset: [] };
+  }
+  // فهرس أصحاب الأكواد (حسم الفرع + الكود)
+  if (text.includes('FROM Employees') && text.includes('BioEmployeeID IN (')) {
+    const m = text.match(/BioEmployeeID IN \(([0-9,]+)\)/);
+    const codes = m ? m[1].split(',').map(Number) : [];
+    return {
+      recordset: s.employees.filter((e) => codes.includes(e.BioEmployeeID)),
+    };
+  }
 
   // تدقيق
   if (text.includes('Audit_Log') && text.includes('INSERT')) {
@@ -88,7 +131,7 @@ function executeQuery(rawText, p) {
     const needle = normalizeForSearch(String(p.search || '').replace(/%/g, ''));
     const rows = s.employees
       .filter((e) => e.BioEmployeeID != null && (normalizeForSearch(e.FullName).includes(needle) || normalizeForSearch(e.Department).includes(needle)))
-      .map((e) => ({ BioEmployeeID: e.BioEmployeeID }));
+      .map((e) => ({ EmployeeID: e.EmployeeID, BioEmployeeID: e.BioEmployeeID, BranchID: e.BranchID }));
     return { recordset: rows };
   }
   // عد اليوم
@@ -110,14 +153,21 @@ function executeQuery(rawText, p) {
     rows = rows.slice(off, off + size);
     return {
       recordset: rows.map((r) => {
-        const emp = s.employees.find((e) => e.BioEmployeeID === r.BiometricCode);
+        const emp = punchOwner(r);
         return {
-          BiometricLogID: r.BiometricLogID, BiometricCode: r.BiometricCode,
+          BiometricLogID: r.BiometricLogID,
+          BiometricCode: deviceCodeOf(r) ?? (emp ? emp.BioEmployeeID : null),
+          DeviceBiometricCode: r.DeviceBiometricCode ?? null,
+          PunchEmployeeID: r.EmployeeID ?? null,
+          BranchID: r.BranchID ?? (emp ? emp.BranchID : null),
+          ImportStatus: r.ImportStatus ?? null,
+          ImportError: r.ImportError ?? null,
           LogDate: r.LogDate, LogTime: r.LogTime,
           EmployeeID: emp ? emp.EmployeeID : null,
           EmployeeName: emp ? emp.FullName : null,
           Department: emp ? emp.Department : null,
           Gender: emp ? emp.Gender : null,
+          BranchName: null,
         };
       }),
     };
@@ -126,9 +176,10 @@ function executeQuery(rawText, p) {
   if (text.includes('FROM Attendance a') && text.includes('LEFT JOIN Employees')) {
     const date = String(p.date).slice(0, 10);
     const rows = s.attendance.filter((a) => a.LogDate === date).map((a) => {
-      const emp = s.employees.find((e) => e.BioEmployeeID === a.BiometricCode);
+      const emp = attendanceOwner(a);
       return {
         ...attRowOut(a),
+        BiometricCode: emp ? emp.BioEmployeeID : a.BiometricCode,
         EmployeeID: emp ? emp.EmployeeID : null,
         EmployeeName: emp ? emp.FullName : null,
         Department: emp ? emp.Department : null,
@@ -138,18 +189,20 @@ function executeQuery(rawText, p) {
     rows.sort((a, b) => String(a.EmployeeName || '').localeCompare(String(b.EmployeeName || '')));
     return { recordset: rows };
   }
-  // سجل يدوي مفرد (موظف + تاريخ)
-  if (text.includes('FROM Attendance a') && text.includes('JOIN Employees')) {
-    const emp = s.employees.find((e) => e.EmployeeID === p.employeeId);
-    if (!emp) return { recordset: [] };
+  // سجل يدوي مفرد (أكواد الموظف + تاريخ)
+  if (text.includes('FROM Attendance a') && text.includes('BiometricCode IN (')) {
+    const m = text.match(/BiometricCode IN \(([0-9,]+)\)/);
+    const codes = m ? m[1].split(',').map(Number) : [];
     const date = String(p.date).slice(0, 10);
-    const att = s.attendance.find((a) => a.BiometricCode === emp.BioEmployeeID && a.LogDate === date);
-    return { recordset: att ? [attRowOut(att)] : [] };
+    const att = s.attendance.find((a) => codes.includes(a.BiometricCode) && a.LogDate === date);
+    if (!att) return { recordset: [] };
+    const emp = attendanceOwner(att);
+    return { recordset: [{ ...attRowOut(att), BiometricCode: emp ? emp.BioEmployeeID : att.BiometricCode }] };
   }
   // موظف بالمعرف (يدوي — مع القسم)
   if (text.includes('FROM Employees') && text.includes('Department') && text.includes('EmployeeID = @employeeId')) {
     const emp = s.employees.find((e) => e.EmployeeID === p.employeeId);
-    return { recordset: emp ? [{ EmployeeID: emp.EmployeeID, FullName: emp.FullName, Department: emp.Department, BioEmployeeID: emp.BioEmployeeID }] : [] };
+    return { recordset: emp ? [{ EmployeeID: emp.EmployeeID, FullName: emp.FullName, Department: emp.Department, BioEmployeeID: emp.BioEmployeeID, BranchID: emp.BranchID, Gender: emp.Gender }] : [] };
   }
   // موظف بكود البصمة
   if (text.includes('WHERE BioEmployeeID = @bioCode')) {
@@ -161,10 +214,12 @@ function executeQuery(rawText, p) {
     const att = s.attendance.find((a) => a.AttendanceID === p.id);
     return { recordset: att ? [attRowOut(att)] : [] };
   }
-  // حضور قائم بكود + تاريخ (upsert)
-  if (text.includes('FROM Attendance') && text.includes('BiometricCode = @biometricCode') && text.includes('SELECT')) {
+  // حضور قائم بأكواد الموظف + تاريخ (upsert)
+  if (text.includes('FROM Attendance') && text.includes('BiometricCode IN (') && text.includes('SELECT')) {
+    const m = text.match(/BiometricCode IN \(([0-9,]+)\)/);
+    const codes = m ? m[1].split(',').map(Number) : [];
     const date = String(p.logDate).slice(0, 10);
-    const att = s.attendance.find((a) => a.BiometricCode === p.biometricCode && a.LogDate === date);
+    const att = s.attendance.find((a) => codes.includes(a.BiometricCode) && a.LogDate === date);
     return { recordset: att ? [attRowOut(att)] : [] };
   }
   // إدراج حضور
@@ -184,6 +239,7 @@ function executeQuery(rawText, p) {
   if (text.includes('UPDATE Attendance')) {
     const att = s.attendance.find((a) => a.AttendanceID === p.id);
     if (att) {
+      if (p.internalCode != null) att.BiometricCode = p.internalCode;
       att.TimeIn = p.timeIn ? String(p.timeIn).slice(0, 5) : null;
       att.TimeOut = p.timeOut ? String(p.timeOut).slice(0, 5) : null;
       att.Status = p.status; att.TotalHours = p.totalHours;
@@ -603,4 +659,53 @@ test('computeManualValues pure: early leave, default status, leave status keeps 
   const leave = q.computeManualValues({ timeIn: '08:00', timeOut: '17:00', status: 'إجازة' });
   assert.equal(leave.timeIn, null);
   assert.equal(leave.status, 'إجازة');
+});
+
+// ── الكود المكرر بين الفروع ──────────────────────────────────
+test('raw: duplicate code in another branch never mixes punches or names', async () => {
+  resetStore();
+  state.store.employees.push({
+    EmployeeID: 5, BioEmployeeID: 501, BranchID: 2,
+    FullName: 'سارة فرع آخر', Department: 'المبيعات', Gender: 'أنثى',
+  });
+  state.store.biometricLogs = [
+    { BiometricLogID: 11, BiometricCode: 10000001, DeviceBiometricCode: 501, EmployeeID: 1, BranchID: 1, ImportStatus: 'Linked', LogDate: '2026-10-30', LogTime: '08:00:00' },
+    { BiometricLogID: 12, BiometricCode: 10000005, DeviceBiometricCode: 501, EmployeeID: 5, BranchID: 2, ImportStatus: 'Linked', LogDate: '2026-10-30', LogTime: '08:10:00' },
+    { BiometricLogID: 13, BiometricCode: 501, DeviceBiometricCode: 501, EmployeeID: null, BranchID: null, ImportStatus: 'Ambiguous', LogDate: '2026-10-30', LogTime: '08:20:00' },
+    { BiometricLogID: 14, BiometricCode: 501, DeviceBiometricCode: 501, EmployeeID: null, BranchID: 2, ImportStatus: 'Linked', LogDate: '2026-10-30', LogTime: '17:00:00' },
+  ];
+  const all = await q.getRawBiometricLogs({});
+  const byId = new Map(all.items.map((i) => [i.BiometricLogID, i]));
+  assert.equal(byId.get(11).EmployeeName, 'أحمد محمد');
+  assert.equal(byId.get(12).EmployeeName, 'سارة فرع آخر');
+  assert.equal(byId.get(13).EmployeeName, null);
+  assert.equal(byId.get(13).ImportStatus, 'Ambiguous');
+  assert.equal(byId.get(14).EmployeeName, 'سارة فرع آخر');
+  const byName = await q.getRawBiometricLogs({ searchText: 'أحمد' });
+  assert.deepEqual(byName.items.map((i) => i.BiometricLogID), [11]);
+  const byBranch = await q.getRawBiometricLogs({ biometricCode: 501, branchId: 2 });
+  assert.deepEqual(
+    byBranch.items.map((i) => i.BiometricLogID).sort((a, b) => a - b), [12, 14],
+  );
+});
+
+test('manual: duplicate code without branch is refused; with branch writes that employee only', async () => {
+  resetStore();
+  state.store.employees.push({
+    EmployeeID: 5, BioEmployeeID: 501, BranchID: 2,
+    FullName: 'سارة فرع آخر', Department: 'المبيعات', Gender: 'أنثى',
+  });
+  const ambiguous = await invoke(ctrl.createManualDaily, {
+    body: { biometricCode: 501, logDate: '2026-11-02', timeIn: '08:00', timeOut: '17:00', status: 'حاضر', editReason: 'سبب' },
+  });
+  assert.equal(ambiguous.statusCode, 400);
+  assert.match(ambiguous.body.message, /مكرر في أكثر من فرع/);
+  assert.equal(att().length, 0);
+  const ok = await invoke(ctrl.createManualDaily, {
+    body: { biometricCode: 501, branchId: 2, logDate: '2026-11-02', timeIn: '08:00', timeOut: '17:00', status: 'حاضر', editReason: 'سبب' },
+  });
+  assert.equal(ok.body.success, true);
+  assert.equal(ok.body.data.record.EmployeeID, 5);
+  assert.equal(ok.body.data.record.BiometricCode, 501);
+  assert.equal(att()[0].BiometricCode, 10000005);
 });

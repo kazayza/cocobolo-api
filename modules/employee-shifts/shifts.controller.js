@@ -256,7 +256,11 @@ async function importExcel(req, res) {
   try {
     if (!req.file) return errorResponse(res, 'اختر ملف Excel أولًا', 400);
     const parsed = parseShiftImportFile(req.file.buffer, req.file.originalname);
-    const imported = await shiftsQueries.importShifts(parsed.rows, req.auth.username);
+    const branchRaw = req.body?.branchId ?? req.body?.BranchID ?? req.query?.branchId;
+    const imported = await shiftsQueries.importShifts(
+      parsed.rows, req.auth.username,
+      branchRaw != null && branchRaw !== '' ? parseInt(branchRaw, 10) : null,
+    );
     const errors = [...parsed.errors, ...imported.errors];
     return res.json({
       success: true,

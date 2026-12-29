@@ -13,6 +13,11 @@ const {
   parseBiometricFile, dedupeBiometricRows, normalizeProcessRange,
   eachDate, computePunchRecord, coverageStatus, parseLogDate,
 } = require('./biometric-processing');
+const {
+  internalCode, deviceCodeOf, resolveDeviceCode, attributePunch,
+  attributeAttendanceRow, loadEmployeeCodeIndex, loadAllEmployeesIndex,
+  ensureBiometricIdentityReady,
+} = require('./biometric-identity');
 
 function hrError(message, statusCode = 400) {
   const err = new Error(message);
@@ -110,6 +115,7 @@ async function previewProcess({ from, to, employeeId = null }) {
   const range = normalizeProcessRange(from, to, todayCairo());
   if (!range.ok) return { ok: false, message: range.message };
   const pool = await connectDB();
+  await ensureBiometricIdentityReady(pool);
   const employees = await loadTrackedEmployees(pool, employeeId);
   const locked = await lockedPayrollMonths(pool, range.from, range.to, employeeId);
   return {
@@ -127,11 +133,14 @@ async function previewProcess({ from, to, employeeId = null }) {
   };
 }
 
-// معالجة يوم واحد — ProcessDayCoreAsync. onlyBioCodes لمعالجة
-// جزئية بعد استيراد موظف واحد بلا تغطية يومية لباقي الموظفين.
+// معالجة يوم واحد — ProcessDayCoreAsync. onlyEmployeeIds لمعالجة
+// جزئية بعد استيراد موظفين محددين بلا تغطية يومية لباقي الموظفين.
+// البصمات تُنسب بمعرف الموظف، أو بفرعها وكودها إن كان وحيدًا في
+// الفرع، أو بكود وحيد في كل الفروع إن غاب الفرع؛ الملتبسة لا
+// تُعالج لموظف مخمَّن. صف الحضور يُكتب بالمفتاح الداخلي للموظف.
 async function processDay({
   date, employeeId = null, includeManual = false, generateCoverage = true,
-  payrollConfirmed = false, onlyBioCodes = null, username,
+  payrollConfirmed = false, onlyEmployeeIds = null, onlyBioCodes = null, username,
 }) {
   const day = parseLogDate(date);
   const result = {
@@ -143,6 +152,7 @@ async function processDay({
   if (day > todayCairo()) { result.message = 'لا يمكن معالجة تاريخ في المستقبل.'; return result; }
 
   const pool = await connectDB();
+  await ensureBiometricIdentityReady(pool);
   const month = day.slice(0, 7);
   if (!payrollConfirmed && await isPayrollMonthLocked(pool, month, employeeId)) {
     result.needsPayrollConfirmation = true;
@@ -151,7 +161,11 @@ async function processDay({
   }
 
   let employees = await loadTrackedEmployees(pool, employeeId);
-  if (onlyBioCodes && onlyBioCodes.length > 0) {
+  if (onlyEmployeeIds && onlyEmployeeIds.length > 0) {
+    const set = new Set(onlyEmployeeIds.map(Number));
+    employees = employees.filter((e) => set.has(Number(e.EmployeeID)));
+  } else if (onlyBioCodes && onlyBioCodes.length > 0) {
+    // توافق قديم: أصحاب الأكواد أنفسهم، وكلٌّ يُعالج ببصماته هو فقط
     const set = new Set(onlyBioCodes.map(Number));
     employees = employees.filter((e) => set.has(Number(e.BioEmployeeID)));
   }
@@ -160,57 +174,103 @@ async function processDay({
     result.message = 'لا يوجد موظفون مرتبطون بالبصمة في هذا النطاق.';
     return result;
   }
-  const bioCodes = [...new Set(employees.map((e) => Number(e.BioEmployeeID)))];
-  const inList = bioCodes.join(',');
+  const employeeIds = employees.map((e) => Number(e.EmployeeID));
+  const trackedById = new Map(employees.map((e) => [Number(e.EmployeeID), e]));
+  const deviceCodes = [...new Set(employees.map((e) => Number(e.BioEmployeeID)))];
+  const internalCodes = employeeIds.map((id) => internalCode(id));
+  const index = await loadAllEmployeesIndex(pool);
 
   const logsRes = await pool.request()
     .input('date', sql.Date, day)
     .query(`
-      SELECT BiometricCode, FORMAT(CAST(LogTime AS DATETIME), 'HH:mm:ss') AS LogTime
+      SELECT BiometricLogID, BiometricCode, DeviceBiometricCode,
+             EmployeeID, BranchID,
+             FORMAT(CAST(LogTime AS DATETIME), 'HH:mm:ss') AS LogTime
       FROM BiometricLog
-      WHERE CAST(LogDate AS DATE) = @date AND BiometricCode IN (${inList})
-      ORDER BY BiometricCode, LogTime
+      WHERE CAST(LogDate AS DATE) = @date
+        AND (EmployeeID IN (${employeeIds.join(',')})
+             OR BiometricCode IN (${[...internalCodes, ...deviceCodes].join(',')})
+             OR DeviceBiometricCode IN (${deviceCodes.join(',')}))
+      ORDER BY LogTime
     `);
+  const logsByEmployee = new Map();
+  for (const log of logsRes.recordset) {
+    const owner = attributePunch(log, index);
+    if (!owner || !trackedById.has(Number(owner.EmployeeID))) continue;
+    const id = Number(owner.EmployeeID);
+    if (!logsByEmployee.has(id)) logsByEmployee.set(id, []);
+    logsByEmployee.get(id).push(log.LogTime);
+  }
+
   const shiftsRes = await pool.request()
     .input('date', sql.Date, day)
     .query(`
-      SELECT BiometricCode, FORMAT(CAST(StartTime AS DATETIME), 'HH:mm:ss') AS StartTime,
+      SELECT EmployeeID, BiometricCode,
+             FORMAT(CAST(StartTime AS DATETIME), 'HH:mm:ss') AS StartTime,
              FORMAT(CAST(EndTime AS DATETIME), 'HH:mm:ss') AS EndTime,
              OffDay1, OffDay2, EffectiveFrom
       FROM EmployeeShifts
-      WHERE BiometricCode IN (${inList})
+      WHERE (EmployeeID IN (${employeeIds.join(',')})
+             OR (EmployeeID IS NULL AND BiometricCode IN (${deviceCodes.join(',')})))
         AND CAST(EffectiveFrom AS DATE) <= @date
         AND (EffectiveTo IS NULL OR CAST(EffectiveTo AS DATE) >= @date)
       ORDER BY EffectiveFrom DESC
     `);
-  const shiftByCode = new Map();
+  const shiftByEmployee = new Map();
   for (const shift of shiftsRes.recordset) {
-    if (!shiftByCode.has(Number(shift.BiometricCode))) {
-      shiftByCode.set(Number(shift.BiometricCode), shift);
+    let ownerId = shift.EmployeeID != null ? Number(shift.EmployeeID) : null;
+    if (!ownerId) {
+      const candidates = index.byCode.get(Number(shift.BiometricCode)) || [];
+      if (candidates.length === 1) ownerId = Number(candidates[0].EmployeeID);
+    }
+    if (ownerId && trackedById.has(ownerId) && !shiftByEmployee.has(ownerId)) {
+      shiftByEmployee.set(ownerId, shift);
     }
   }
 
   const exemptionsRes = await pool.request()
     .input('date', sql.Date, day)
     .query(`
-      SELECT ExemptionID, BioEmployeeID, ExemptionDate, ReasonCode, Description,
-             IsFullDay, Hours, IsDeducted, Notes, Status, ApprovedBy
+      SELECT ExemptionID, BioEmployeeID, EmployeeID, ExemptionDate, ReasonCode,
+             Description, IsFullDay, Hours, IsDeducted, Notes, Status, ApprovedBy
       FROM DailyExemptions
-      WHERE CAST(ExemptionDate AS DATE) = @date AND BioEmployeeID IN (${inList})
+      WHERE CAST(ExemptionDate AS DATE) = @date
+        AND (EmployeeID IN (${employeeIds.join(',')})
+             OR (EmployeeID IS NULL AND BioEmployeeID IN (${deviceCodes.join(',')})))
     `);
-  const approvedExemptions = exemptionsRes.recordset
-    .filter((x) => attendanceQueries.inferExemptionStatus(x) === 'Approved');
-  const exemptionCodes = new Set(approvedExemptions.map((x) => Number(x.BioEmployeeID)));
+  const approvedExemptions = [];
+  for (const exemption of exemptionsRes.recordset) {
+    if (attendanceQueries.inferExemptionStatus(exemption) !== 'Approved') continue;
+    let ownerId = exemption.EmployeeID != null ? Number(exemption.EmployeeID) : null;
+    if (!ownerId) {
+      const candidates = index.byCode.get(Number(exemption.BioEmployeeID)) || [];
+      if (candidates.length === 1) ownerId = Number(candidates[0].EmployeeID);
+    }
+    if (ownerId && trackedById.has(ownerId)) {
+      approvedExemptions.push({ ...exemption, EmployeeID: ownerId });
+    }
+  }
+  const exemptionEmployeeIds = new Set(approvedExemptions.map((x) => Number(x.EmployeeID)));
 
   const existingRes = await pool.request()
     .input('date', sql.Date, day)
     .query(`
       SELECT AttendanceID, BiometricCode, Status FROM Attendance
-      WHERE CAST(LogDate AS DATE) = @date AND BiometricCode IN (${inList})
+      WHERE CAST(LogDate AS DATE) = @date
+        AND BiometricCode IN (${[...internalCodes, ...deviceCodes].join(',')})
     `);
-  const existingByCode = new Map(
-    existingRes.recordset.map((r) => [Number(r.BiometricCode), r]),
-  );
+  const existingByEmployee = new Map();
+  const sortedExisting = [...existingRes.recordset].sort((a, b) => {
+    const ai = Number(a.BiometricCode) > 10000000 ? 0 : 1;
+    const bi = Number(b.BiometricCode) > 10000000 ? 0 : 1;
+    return ai - bi;
+  });
+  for (const row of sortedExisting) {
+    const owner = attributeAttendanceRow(row, index);
+    if (!owner || !trackedById.has(Number(owner.EmployeeID))) continue;
+    const id = Number(owner.EmployeeID);
+    if (!existingByEmployee.has(id)) existingByEmployee.set(id, row);
+  }
 
   // سجلات عُدّلت يدويًا (تدقيق Attendance Insert/Update) لا تُدهس
   let manualIds = new Set();
@@ -225,54 +285,67 @@ async function processDay({
       manualIds = new Set(auditRes.recordset.map((r) => Number(r.PrimaryKeyValue)));
     } catch (_) { manualIds = new Set(); }
   }
-  const isManual = (code) => {
-    const existing = existingByCode.get(code);
+  const isManual = (id) => {
+    const existing = existingByEmployee.get(Number(id));
     return existing && manualIds.has(Number(existing.AttendanceID));
   };
 
-  const logsByCode = new Map();
-  for (const log of logsRes.recordset) {
-    const code = Number(log.BiometricCode);
-    if (!logsByCode.has(code)) logsByCode.set(code, []);
-    logsByCode.get(code).push(log.LogTime);
-  }
-
-  const punched = new Set();
-  for (const [code, times] of logsByCode) {
-    if (isManual(code)) {
-      result.manualSkipped++;
-      punched.add(code);
-      continue;
-    }
-    const record = computePunchRecord(times, shiftByCode.get(code));
-    if (!record) continue;
-    await pool.request()
-      .input('code', sql.Int, code)
-      .input('date', sql.Date, day)
-      .input('timeIn', sql.VarChar(8), record.timeIn)
-      .input('timeOut', sql.VarChar(8), record.timeOut)
-      .input('totalHours', sql.Decimal(9, 2), record.totalHours)
-      .input('late', sql.Int, record.lateMinutes)
-      .input('early', sql.Int, record.earlyLeaveMinutes)
-      .input('status', sql.NVarChar(50), record.status)
-      .query(`
-        IF EXISTS (SELECT 1 FROM Attendance
-                   WHERE BiometricCode = @code AND CAST(LogDate AS DATE) = @date)
+  async function writeAttendance(employee, values) {
+    const existing = existingByEmployee.get(Number(employee.EmployeeID));
+    if (existing) {
+      await pool.request()
+        .input('id', sql.Int, existing.AttendanceID)
+        .input('code', sql.Int, internalCode(employee.EmployeeID))
+        .input('timeIn', sql.VarChar(8), values.timeIn)
+        .input('timeOut', sql.VarChar(8), values.timeOut)
+        .input('totalHours', sql.Decimal(9, 2), values.totalHours)
+        .input('late', sql.Int, values.lateMinutes)
+        .input('early', sql.Int, values.earlyLeaveMinutes)
+        .input('penalty', sql.Decimal(9, 2), values.penaltyHours)
+        .input('status', sql.NVarChar(50), values.status)
+        .query(`
           UPDATE Attendance
-          SET TimeIn = CAST(@timeIn AS TIME),
-              TimeOut = CAST(@timeOut AS TIME),
+          SET BiometricCode = @code,
+              TimeIn = CAST(@timeIn AS TIME), TimeOut = CAST(@timeOut AS TIME),
               TotalHours = @totalHours, LateMinutes = @late,
-              EarlyLeaveMinutes = @early, Status = @status
-          WHERE BiometricCode = @code AND CAST(LogDate AS DATE) = @date;
-        ELSE
+              EarlyLeaveMinutes = @early, PenaltyHours = @penalty,
+              Status = @status
+          WHERE AttendanceID = @id
+        `);
+    } else {
+      await pool.request()
+        .input('code', sql.Int, internalCode(employee.EmployeeID))
+        .input('date', sql.Date, day)
+        .input('timeIn', sql.VarChar(8), values.timeIn)
+        .input('timeOut', sql.VarChar(8), values.timeOut)
+        .input('totalHours', sql.Decimal(9, 2), values.totalHours)
+        .input('late', sql.Int, values.lateMinutes)
+        .input('early', sql.Int, values.earlyLeaveMinutes)
+        .input('penalty', sql.Decimal(9, 2), values.penaltyHours)
+        .input('status', sql.NVarChar(50), values.status)
+        .query(`
           INSERT INTO Attendance
             (BiometricCode, LogDate, TimeIn, TimeOut, TotalHours,
              LateMinutes, EarlyLeaveMinutes, PenaltyHours, Status)
           VALUES (@code, @date, CAST(@timeIn AS TIME), CAST(@timeOut AS TIME),
-                  @totalHours, @late, @early, 0, @status);
-      `);
+                  @totalHours, @late, @early, @penalty, @status)
+        `);
+    }
+  }
+
+  const punched = new Set();
+  for (const [id, times] of logsByEmployee) {
+    if (isManual(id)) {
+      result.manualSkipped++;
+      punched.add(id);
+      continue;
+    }
+    const employee = trackedById.get(id);
+    const record = computePunchRecord(times, shiftByEmployee.get(id));
+    if (!record) continue;
+    await writeAttendance(employee, { ...record, penaltyHours: 0 });
     result.punchUpdated++;
-    punched.add(code);
+    punched.add(id);
   }
 
   if (generateCoverage) {
@@ -283,43 +356,29 @@ async function processDay({
     const isHoliday = holidayRes.recordset.length > 0;
 
     for (const employee of employees) {
-      const code = Number(employee.BioEmployeeID);
-      if (punched.has(code)) continue;
-      if (isManual(code)) { result.manualSkipped++; continue; }
-      const existing = existingByCode.get(code);
-      if (existing && exemptionCodes.has(code)
+      const id = Number(employee.EmployeeID);
+      if (punched.has(id)) continue;
+      if (isManual(id)) { result.manualSkipped++; continue; }
+      const existing = existingByEmployee.get(id);
+      if (existing && exemptionEmployeeIds.has(id)
         && ['مأمورية', 'إذن', 'خروج مبكر'].includes(existing.Status)) {
         continue;
       }
-      const shift = shiftByCode.get(code);
+      const shift = shiftByEmployee.get(id);
       const status = coverageStatus(day, {
         isHoliday, offDay1: shift?.OffDay1, offDay2: shift?.OffDay2,
       });
-      await pool.request()
-        .input('code', sql.Int, code)
-        .input('date', sql.Date, day)
-        .input('status', sql.NVarChar(50), status)
-        .query(`
-          IF EXISTS (SELECT 1 FROM Attendance
-                     WHERE BiometricCode = @code AND CAST(LogDate AS DATE) = @date)
-            UPDATE Attendance
-            SET TimeIn = NULL, TimeOut = NULL, TotalHours = NULL,
-                LateMinutes = 0, EarlyLeaveMinutes = 0, PenaltyHours = 0,
-                Status = @status
-            WHERE BiometricCode = @code AND CAST(LogDate AS DATE) = @date;
-          ELSE
-            INSERT INTO Attendance
-              (BiometricCode, LogDate, TimeIn, TimeOut, TotalHours,
-               LateMinutes, EarlyLeaveMinutes, PenaltyHours, Status)
-            VALUES (@code, @date, NULL, NULL, NULL, 0, 0, 0, @status);
-        `);
+      await writeAttendance(employee, {
+        timeIn: null, timeOut: null, totalHours: null,
+        lateMinutes: 0, earlyLeaveMinutes: 0, penaltyHours: 0, status,
+      });
       if (existing) result.coverageUpdated++;
       else result.coverageCreated++;
     }
   }
 
   for (const exemption of approvedExemptions) {
-    if (isManual(Number(exemption.BioEmployeeID))) continue;
+    if (isManual(Number(exemption.EmployeeID))) continue;
     await attendanceQueries.applyExemptionAttendance(exemption);
   }
 
@@ -372,17 +431,39 @@ async function processRange({
   };
 }
 
-// استيراد ملف بصمة — ImportBiometricLogsAsync: منع تكرار داخل
-// الملف وضد المخزن، أكواد غير معروفة أخطاء، ومعالجة اختيارية
-// بعده (تغطية كاملة أو جزئية لأصحاب البصمات المستوردة فقط).
+// استيراد ملف بصمة: الفرع جزء من هوية كل بصمة. بفرع مختار يُحسم
+// الكود داخل الفرع فقط، وبلا فرع لا يُحسم إلا كود وحيد في كل
+// الفروع. غير المحسومة تُحفظ غير مرتبطة بحالتها وسببها بالعربية
+// لمراجعتها، ولا تُنسب لموظف مخمَّن. المرتبطة تحمل الموظف والفرع
+// وكود الجهاز ومفتاحها الداخلي.
 async function importBiometricFile({
-  buffer, fileName, specificBiometricCode = null,
+  buffer, fileName, specificBiometricCode = null, branchId = null,
+  specificEmployeeId = null,
   processAfterImport = true, generateDailyCoverage = false, username,
 }) {
+  const pool = await connectDB();
+  await ensureBiometricIdentityReady(pool);
+
+  let specificEmployee = null;
+  if (specificEmployeeId) {
+    const empRes = await pool.request()
+      .input('employeeId', sql.Int, Number(specificEmployeeId))
+      .query(`SELECT EmployeeID, BioEmployeeID, FullName, Department, BranchID
+              FROM Employees WHERE EmployeeID = @employeeId`);
+    specificEmployee = empRes.recordset[0] || null;
+    if (!specificEmployee) throw hrError('الموظف المحدد غير موجود.', 404);
+    if (!specificEmployee.BioEmployeeID) throw hrError('الموظف المحدد ليس لديه كود بصمة.', 400);
+    specificBiometricCode = Number(specificEmployee.BioEmployeeID);
+    branchId = specificEmployee.BranchID ?? branchId;
+  }
+  const chosenBranchId = branchId != null && branchId !== '' ? Number(branchId) : null;
+
   const rows = parseBiometricFile(buffer, fileName, { specificBiometricCode });
   const result = {
-    totalRows: rows.length, importedCount: 0, skippedCount: 0,
+    totalRows: rows.length, importedCount: 0, linkedCount: 0,
+    unlinkedCount: 0, ambiguousCount: 0, skippedCount: 0,
     errorCount: 0, importedDates: [], warnings: [], errors: [],
+    branchId: chosenBranchId,
   };
   if (rows.length === 0) {
     result.warnings.push('لم يتم العثور على أي صفوف صالحة داخل الملف.');
@@ -392,68 +473,139 @@ async function importBiometricFile({
   result.skippedCount += duplicateCount;
   if (duplicateCount > 0) result.warnings.push('تم تجاهل بعض الصفوف المكررة داخل الملف نفسه.');
 
-  const pool = await connectDB();
   const allCodes = [...new Set(unique.map((r) => r.biometricCode))];
-  const knownRes = await pool.request().query(`
-    SELECT DISTINCT BioEmployeeID FROM Employees
-    WHERE BioEmployeeID IN (${allCodes.join(',')})
-  `);
-  const known = new Set(knownRes.recordset.map((r) => Number(r.BioEmployeeID)));
-  const valid = unique.filter((r) => known.has(r.biometricCode));
-  const unknown = unique.filter((r) => !known.has(r.biometricCode));
-  for (const row of unknown.slice(0, 20)) {
-    result.errors.push(`كود بصمة غير معروف: ${row.biometricCode} بتاريخ ${row.logDate.replace(/-/g, '/')} ${row.logTime}`);
-  }
-  result.errorCount += unknown.length;
-  if (valid.length === 0) return result;
+  const index = await loadEmployeeCodeIndex(pool, allCodes);
+  const prepared = unique.map((row) => {
+    const resolved = specificEmployee
+      ? { status: 'Linked', employee: specificEmployee, importError: null }
+      : resolveDeviceCode(index, row.biometricCode, chosenBranchId);
+    return {
+      row,
+      status: resolved.status,
+      employee: resolved.employee || null,
+      branchId: resolved.employee
+        ? (resolved.employee.BranchID ?? chosenBranchId)
+        : chosenBranchId,
+      importError: resolved.importError || null,
+    };
+  });
 
-  const dates = valid.map((r) => r.logDate).sort();
+  const dates = prepared.map((x) => x.row.logDate).sort();
+  const linkedIds = [...new Set(prepared.filter((x) => x.employee)
+    .map((x) => Number(x.employee.EmployeeID)))];
+  const internalCodes = linkedIds.map((id) => internalCode(id));
   const existingRes = await pool.request()
     .input('minDate', sql.Date, dates[0])
     .input('maxDate', sql.Date, dates[dates.length - 1])
     .query(`
-      SELECT BiometricCode, FORMAT(LogDate, 'yyyy-MM-dd') AS LogDate,
+      SELECT BiometricCode, DeviceBiometricCode, EmployeeID, BranchID,
+             FORMAT(LogDate, 'yyyy-MM-dd') AS LogDate,
              FORMAT(CAST(LogTime AS DATETIME), 'HH:mm:ss') AS LogTime
       FROM BiometricLog
       WHERE CAST(LogDate AS DATE) BETWEEN @minDate AND @maxDate
-        AND BiometricCode IN (${allCodes.join(',')})
+        AND (DeviceBiometricCode IN (${allCodes.join(',')})
+             OR BiometricCode IN (${[...allCodes, ...internalCodes].join(',')})
+             ${linkedIds.length ? `OR EmployeeID IN (${linkedIds.join(',')})` : ''})
     `);
-  const existing = new Set(existingRes.recordset.map(
-    (r) => `${r.BiometricCode}|${r.LogDate}|${r.LogTime}`,
-  ));
+  const existingRows = existingRes.recordset;
+  const isSamePunch = (item, existing) => {
+    if (existing.LogDate !== item.row.logDate || existing.LogTime !== item.row.logTime) return false;
+    const existingDevice = deviceCodeOf(existing);
+    if (item.employee) {
+      if (Number(existing.EmployeeID) === Number(item.employee.EmployeeID)) return true;
+      if (Number(existing.BiometricCode) === internalCode(item.employee.EmployeeID)) return true;
+    }
+    if (existingDevice !== item.row.biometricCode) return false;
+    if (existing.BranchID != null && item.branchId != null) {
+      return Number(existing.BranchID) === Number(item.branchId);
+    }
+    if (existing.BranchID == null && item.branchId == null && existing.EmployeeID == null) {
+      return true;
+    }
+    // قديمة بلا فرع وكود وحيد في كل الفروع هي البصمة نفسها
+    if (existing.BranchID == null && existing.EmployeeID == null) {
+      return (index.byCode.get(item.row.biometricCode) || []).length === 1;
+    }
+    return false;
+  };
 
-  const toInsert = [];
-  for (const row of valid) {
-    const key = `${row.biometricCode}|${row.logDate}|${row.logTime}`;
-    if (existing.has(key)) { result.skippedCount++; continue; }
-    existing.add(key);
-    toInsert.push(row);
+  const inserted = [];
+  for (const item of prepared) {
+    if (existingRows.some((existing) => isSamePunch(item, existing))) {
+      result.skippedCount++;
+      continue;
+    }
+    try {
+      await pool.request()
+        .input('code', sql.Int, item.employee
+          ? internalCode(item.employee.EmployeeID) : item.row.biometricCode)
+        .input('date', sql.Date, item.row.logDate)
+        .input('time', sql.VarChar(8), item.row.logTime)
+        .input('deviceCode', sql.Int, item.row.biometricCode)
+        .input('employeeId', sql.Int, item.employee?.EmployeeID ?? null)
+        .input('branchId', sql.Int, item.branchId ?? null)
+        .input('sourceFile', sql.NVarChar(260), fileName || null)
+        .input('importedBy', sql.NVarChar(100), username || null)
+        .input('importStatus', sql.NVarChar(30), item.status)
+        .input('importError', sql.NVarChar(500), item.importError)
+        .query(`
+          INSERT INTO BiometricLog
+            (BiometricCode, LogDate, LogTime, DeviceBiometricCode,
+             EmployeeID, BranchID, SourceFile, ImportedBy, ImportedAt,
+             ImportStatus, ImportError)
+          VALUES (@code, @date, CAST(@time AS TIME), @deviceCode,
+                  @employeeId, @branchId, @sourceFile, @importedBy,
+                  GETDATE(), @importStatus, @importError)
+        `);
+    } catch (err) {
+      // بصمة قائمة في الفرع نفسه بالتاريخ والوقت نفسيهما: تُتخطى
+      if (err && (err.number === 2601 || err.number === 2627)) {
+        result.skippedCount++;
+        continue;
+      }
+      throw hrError('تعذر استيراد ملف البصمة. حاول مرة أخرى.', 500);
+    }
+    inserted.push(item);
+    existingRows.push({
+      BiometricCode: item.employee
+        ? internalCode(item.employee.EmployeeID) : item.row.biometricCode,
+      DeviceBiometricCode: item.row.biometricCode,
+      EmployeeID: item.employee?.EmployeeID ?? null,
+      BranchID: item.branchId ?? null,
+      LogDate: item.row.logDate,
+      LogTime: item.row.logTime,
+    });
+    if (item.status === 'Linked') result.linkedCount++;
+    else if (item.status === 'Ambiguous') result.ambiguousCount++;
+    else result.unlinkedCount++;
+    if (item.status !== 'Linked' && result.errors.length < 20) {
+      result.errors.push(
+        `كود البصمة ${item.row.biometricCode} بتاريخ ${item.row.logDate.replace(/-/g, '/')} ${item.row.logTime}: ${item.importError}`,
+      );
+    }
+  }
+  result.importedCount = inserted.length;
+  result.errorCount = result.unlinkedCount + result.ambiguousCount;
+  result.importedDates = [...new Set(inserted.map((x) => x.row.logDate))].sort();
+  if (result.ambiguousCount > 0) {
+    result.warnings.push('بعض البصمات لم تُربط بموظف لأن كودها مكرر. اختر الفرع الصحيح أو اربط الكود بموظفه في فرعه ثم أعد الاستيراد.');
+  }
+  if (result.unlinkedCount > 0) {
+    result.warnings.push('بعض البصمات لم تُربط بموظف لأن كودها غير معروف في الفرع المختار.');
   }
 
-  for (const row of toInsert) {
-    await pool.request()
-      .input('code', sql.Int, row.biometricCode)
-      .input('date', sql.Date, row.logDate)
-      .input('time', sql.VarChar(8), row.logTime)
-      .query(`
-        INSERT INTO BiometricLog (BiometricCode, LogDate, LogTime)
-        VALUES (@code, @date, CAST(@time AS TIME))
-      `);
-  }
-  result.importedCount = toInsert.length;
-  result.importedDates = [...new Set(toInsert.map((r) => r.logDate))].sort();
-
-  if (processAfterImport && toInsert.length > 0) {
+  if (processAfterImport && inserted.length > 0) {
     for (const date of result.importedDates) {
-      const dayCodes = [...new Set(
-        toInsert.filter((r) => r.logDate === date).map((r) => r.biometricCode),
-      )];
+      const dayEmployeeIds = [...new Set(inserted
+        .filter((x) => x.row.logDate === date && x.employee)
+        .map((x) => Number(x.employee.EmployeeID)))];
+      if (!generateDailyCoverage && dayEmployeeIds.length === 0) continue;
       const day = await processDay({
         date,
         includeManual: false,
         generateCoverage: generateDailyCoverage,
         payrollConfirmed: false,
-        onlyBioCodes: generateDailyCoverage ? null : dayCodes,
+        onlyEmployeeIds: generateDailyCoverage ? null : dayEmployeeIds,
         username,
       });
       if (!day.success) {
@@ -466,7 +618,10 @@ async function importBiometricFile({
 
   await insertAudit(() => pool.request(), 'BiometricLog', 'Import', fileName, username, {
     fileName, totalRows: result.totalRows, importedCount: result.importedCount,
+    linkedCount: result.linkedCount, unlinkedCount: result.unlinkedCount,
+    ambiguousCount: result.ambiguousCount,
     skippedCount: result.skippedCount, errorCount: result.errorCount,
+    branchId: chosenBranchId,
     processAfterImport, generateDailyCoverage, specificBiometricCode,
   });
   return result;
@@ -520,7 +675,9 @@ async function getMonthlyAttendanceReport({ month, department = null, branchId =
   const employees = employeesRes.recordset;
   if (employees.length === 0) return { month, from, to, rows: [], totals: emptyTotals() };
 
-  const codes = employees.map((e) => Number(e.BioEmployeeID));
+  const deviceCodes = [...new Set(employees.map((e) => Number(e.BioEmployeeID)))];
+  const internalCodes = employees.map((e) => internalCode(e.EmployeeID));
+  const index = await loadAllEmployeesIndex(pool);
   const attendanceRes = await pool.request()
     .input('from', sql.Date, from)
     .input('to', sql.Date, to)
@@ -530,7 +687,7 @@ async function getMonthlyAttendanceReport({ month, department = null, branchId =
              Status, TotalHours, LateMinutes, EarlyLeaveMinutes, PenaltyHours
       FROM Attendance
       WHERE CAST(LogDate AS DATE) BETWEEN @from AND @to
-        AND BiometricCode IN (${codes.join(',')})
+        AND BiometricCode IN (${[...internalCodes, ...deviceCodes].join(',')})
     `);
   const holidaysRes = await pool.request()
     .input('from', sql.Date, from)
@@ -540,17 +697,27 @@ async function getMonthlyAttendanceReport({ month, department = null, branchId =
             WHERE IsHoliday = 1 AND CAST(CalendarDate AS DATE) BETWEEN @from AND @to`);
   const holidays = new Set(holidaysRes.recordset.map((r) => r.CalendarDate));
 
-  const byCode = new Map();
+  // كل صف لموظفه وحده، ويوم واحد لا يُحسب مرتين إن وُجد صف داخلي
+  // وصف قديم للموظف نفسه في اليوم نفسه (الداخلي مقدَّم).
+  const byEmployeeDay = new Map();
+  const listedIds = new Set(employees.map((e) => Number(e.EmployeeID)));
   for (const row of attendanceRes.recordset) {
-    const code = Number(row.BiometricCode);
-    if (!byCode.has(code)) byCode.set(code, []);
-    byCode.get(code).push(row);
+    const owner = attributeAttendanceRow(row, index);
+    if (!owner || !listedIds.has(Number(owner.EmployeeID))) continue;
+    const id = Number(owner.EmployeeID);
+    if (!byEmployeeDay.has(id)) byEmployeeDay.set(id, new Map());
+    const days = byEmployeeDay.get(id);
+    const current = days.get(row.LogDate);
+    if (!current || Number(row.BiometricCode) > 10000000) days.set(row.LogDate, row);
   }
+  const byEmployee = new Map(
+    [...byEmployeeDay.entries()].map(([id, days]) => [id, [...days.values()]]),
+  );
 
   const presentStatuses = ['حاضر', 'متأخر', 'مأمورية', 'خروج مبكر'];
   const rows = [];
   for (const employee of employees) {
-    const records = byCode.get(Number(employee.BioEmployeeID)) || [];
+    const records = byEmployee.get(Number(employee.EmployeeID)) || [];
     const workingDays = await workingDaysFor(pool, employee.EmployeeID, from, to, holidays);
     const presentDays = records.filter(
       (r) => r.TimeIn || presentStatuses.includes(r.Status),
@@ -605,7 +772,7 @@ async function getMyAttendance(employeeId, month) {
   const pool = await connectDB();
   const empRes = await pool.request()
     .input('employeeId', sql.Int, employeeId)
-    .query(`SELECT EmployeeID, FullName, Department, BioEmployeeID
+    .query(`SELECT EmployeeID, FullName, Department, BioEmployeeID, BranchID
             FROM Employees WHERE EmployeeID = @employeeId`);
   const employee = empRes.recordset[0];
   if (!employee) throw hrError('لا يوجد موظف مرتبط بحسابك.', 404);
@@ -619,8 +786,12 @@ async function getMyAttendance(employeeId, month) {
   const from = `${month}-01`;
   const [year, mon] = month.split('-').map(Number);
   const to = `${year}-${String(mon).padStart(2, '0')}-${String(new Date(Date.UTC(year, mon, 0)).getUTCDate()).padStart(2, '0')}`;
+  const index = await loadEmployeeCodeIndex(pool, [employee.BioEmployeeID]);
+  const codes = [internalCode(employee.EmployeeID)];
+  if ((index.byCode.get(Number(employee.BioEmployeeID)) || []).length === 1) {
+    codes.push(Number(employee.BioEmployeeID));
+  }
   const result = await pool.request()
-    .input('code', sql.Int, employee.BioEmployeeID)
     .input('from', sql.Date, from)
     .input('to', sql.Date, to)
     .query(`
@@ -629,10 +800,18 @@ async function getMyAttendance(employeeId, month) {
              FORMAT(CAST(TimeOut AS DATETIME), 'HH:mm:ss') AS TimeOut,
              Status, TotalHours, LateMinutes, EarlyLeaveMinutes, PenaltyHours
       FROM Attendance
-      WHERE BiometricCode = @code AND CAST(LogDate AS DATE) BETWEEN @from AND @to
-      ORDER BY LogDate DESC
+      WHERE BiometricCode IN (${codes.join(',')})
+        AND CAST(LogDate AS DATE) BETWEEN @from AND @to
+      ORDER BY LogDate DESC,
+               CASE WHEN BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END
     `);
-  const rows = result.recordset;
+  const byDay = new Map();
+  for (const row of result.recordset) {
+    if (!byDay.has(row.LogDate)) {
+      byDay.set(row.LogDate, { ...row, BiometricCode: employee.BioEmployeeID });
+    }
+  }
+  const rows = [...byDay.values()];
   const working = rows.filter((r) => !['راحة', 'عطلة أسبوعية', 'إجازة'].includes(r.Status));
   const present = working.filter(
     (r) => r.TimeIn || ['حاضر', 'متأخر', 'مأمورية', 'خروج مبكر'].includes(r.Status),
@@ -678,11 +857,9 @@ async function getMyExemptions(employeeId, { status = null } = {}) {
             WHERE EmployeeID = @employeeId`);
   const employee = empRes.recordset[0];
   if (!employee) throw hrError('لا يوجد موظف مرتبط بحسابك.', 404);
-  const allRows = employee.BioEmployeeID
-    ? await attendanceQueries.getAllExemptions({
-      bioEmployeeId: employee.BioEmployeeID,
-    })
-    : [];
+  const allRows = await attendanceQueries.getAllExemptions({
+    employeeId: employee.EmployeeID,
+  });
   const allNormalized = allRows.map((r) => ({
     ...r, Status: attendanceQueries.inferExemptionStatus(r),
   }));
