@@ -17,7 +17,6 @@ const {
   addDays, addMonths, addYears, cairoToday, money, intId,
 } = require('../../shared/reporting.utils');
 const fin = require('../reports/financial-reports.queries');
-const { loadAllEmployeesIndex, attributeAttendanceRow } = require('../attendance/biometric-identity');
 
 const TABLE_AR = {
   Transactions: 'الفواتير', TransactionDetails: 'بنود الفواتير', Products: 'المنتجات',
@@ -308,16 +307,11 @@ async function team(pool, scope, today) {
     if (!auditsByEmployee.has(id)) auditsByEmployee.set(id, []);
     auditsByEmployee.get(id).push(row);
   }
-  // البصمة بالفرع + الكود: صف الحضور يُنسب لموظفه بالمفتاح
-  // الداخلي، والكود القديم وحده لا يُنسب إلا لصاحبه الوحيد.
-  const codeIndex = await loadAllEmployeesIndex(pool);
-  const attendanceByEmployee = new Map();
+  const attendanceByBio = new Map();
   for (const row of attendanceResult) {
-    const owner = attributeAttendanceRow(row, codeIndex);
-    if (!owner) continue;
-    const key = Number(owner.EmployeeID);
-    const current = attendanceByEmployee.get(key);
-    if (!current || Number(row.LateMinutes || 0) > Number(current.LateMinutes || 0)) attendanceByEmployee.set(key, row);
+    const key = Number(row.BiometricCode);
+    const current = attendanceByBio.get(key);
+    if (!current || Number(row.LateMinutes || 0) > Number(current.LateMinutes || 0)) attendanceByBio.set(key, row);
   }
   const salesByEmployee = new Map(salesResult.map((row) => [Number(row.EmployeeID), row]));
   const tasksByEmployee = new Map();
@@ -343,8 +337,8 @@ async function team(pool, scope, today) {
     const lastActivity = auditDates.length ? new Date(Math.max(...auditDates.map((d) => d.getTime()))) : null;
     let attendance = 'بلا تسجيل';
     if (employee.IsPermanentlyExempt === true || employee.IsPermanentlyExempt === 1) attendance = 'معفى من البصمة';
-    else if (attendanceByEmployee.has(id)) {
-      attendance = Number(attendanceByEmployee.get(id).LateMinutes || 0) > 15 ? 'متأخر' : 'حاضر';
+    else if (employee.BioEmployeeID != null && attendanceByBio.has(Number(employee.BioEmployeeID))) {
+      attendance = Number(attendanceByBio.get(Number(employee.BioEmployeeID)).LateMinutes || 0) > 15 ? 'متأخر' : 'حاضر';
     }
     const sales = salesByEmployee.get(id) || {};
     const monthSales = money(sales.Total); const monthCollection = money(sales.Paid);
@@ -1034,7 +1028,7 @@ async function b2b(pool, ranges) {
 // ─── الموارد البشرية — HrAsync:1916 ───
 async function hr(pool, ranges, scope, today) {
   const employees = await fin._internal.request(pool, [['branchId', sql.Int, scope.branchId]], `
-    SELECT EmployeeID, Status, BioEmployeeID, IsPermanentlyExempt FROM Employees WHERE EndDate IS NULL
+    SELECT Status, BioEmployeeID, IsPermanentlyExempt FROM Employees WHERE EndDate IS NULL
     ${scope.scoped ? 'AND BranchID = @branchId' : ''}`);
   const active = employees.filter((e) => e.Status === 'نشط');
   const dto = {
@@ -1050,17 +1044,10 @@ async function hr(pool, ranges, scope, today) {
   const attRows = await fin._internal.request(pool, [['today', sql.Date, today]], `
     SELECT BiometricCode, MAX(ISNULL(LateMinutes, 0)) AS MaxLate FROM Attendance
     WHERE CAST(LogDate AS DATE) = @today GROUP BY BiometricCode`);
-  const codeIndex = await loadAllEmployeesIndex(pool);
-  const basisIds = new Set(basis.map((e) => Number(e.EmployeeID)));
-  const presentByEmployee = new Map();
-  for (const row of attRows) {
-    const owner = attributeAttendanceRow(row, codeIndex);
-    if (!owner || !basisIds.has(Number(owner.EmployeeID))) continue;
-    const key = Number(owner.EmployeeID);
-    presentByEmployee.set(key, Math.max(presentByEmployee.get(key) || 0, Number(row.MaxLate || 0)));
-  }
-  dto.PresentToday = presentByEmployee.size;
-  dto.LateToday = [...presentByEmployee.values()].filter((late) => late > 15).length;
+  const basisCodes = new Set(basis.map((e) => Number(e.BioEmployeeID)));
+  const present = attRows.filter((r) => basisCodes.has(Number(r.BiometricCode)));
+  dto.PresentToday = present.length;
+  dto.LateToday = present.filter((r) => Number(r.MaxLate || 0) > 15).length;
   dto.AbsentToday = Math.max(basis.length - dto.PresentToday, 0);
   dto.AttendancePct = basis.length === 0 ? 0 : Math.round((dto.PresentToday * 1000) / basis.length) / 10;
   const payrollRows = await fin._internal.request(pool, [['branchId', sql.Int, scope.branchId]], `

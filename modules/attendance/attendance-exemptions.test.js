@@ -17,9 +17,9 @@ function resetStore() {
   state.attendanceDeletes = 0;
   state.store = {
     employees: [
-      { EmployeeID: 1, BioEmployeeID: 501, BranchID: 1, FullName: 'موظف أول', Department: 'الإنتاج', Gender: 'ذكر' },
-      { EmployeeID: 2, BioEmployeeID: null, BranchID: 1, FullName: 'موظف بلا بصمة', Department: 'الإنتاج', Gender: 'ذكر' },
-      { EmployeeID: 3, BioEmployeeID: 503, BranchID: 2, FullName: 'موظف ثالث', Department: 'المخازن', Gender: 'ذكر' },
+      { EmployeeID: 1, BioEmployeeID: 501, FullName: 'موظف أول' },
+      { EmployeeID: 2, BioEmployeeID: null, FullName: 'موظف بلا بصمة' },
+      { EmployeeID: 3, BioEmployeeID: 503, FullName: 'موظف ثالث' },
     ],
     ownByUser: { 77: 1 }, // UserID 77 مرتبط بالموظف 1
     shifts: { 1: { OffDay1: 5, OffDay2: 6 } }, // راحة الجمعة والسبت
@@ -52,29 +52,6 @@ class FakeRequest {
     const s = state.store;
     const p = this.p;
 
-    if (text.includes('COL_LENGTH') || text.includes('UX_BiometricLog')
-      || text.includes('UPDATE bl')) {
-      return { recordset: [] };
-    }
-    if (text.includes('FROM Employees') && text.includes('BioEmployeeID IN (')) {
-      const m = text.match(/BioEmployeeID IN \(([0-9,]+)\)/);
-      const codes = m ? m[1].split(',').map(Number) : [];
-      return { recordset: s.employees.filter((e) => codes.includes(e.BioEmployeeID)) };
-    }
-    if (text.includes('OUTER APPLY') && text.includes('EmployeeShifts')) {
-      return { recordset: [{ StartTime: null, EndTime: null }] };
-    }
-    if (text.includes('DELETE FROM Attendance')) {
-      state.attendanceDeletes++;
-      return { recordset: [] };
-    }
-    if (text.includes('INSERT INTO Attendance') || text.includes('UPDATE Attendance')) {
-      state.attendanceApplied++;
-      return { recordset: [] };
-    }
-    if (text.includes('SELECT') && text.includes('FROM Attendance') && text.includes('BiometricCode IN (')) {
-      return { recordset: [] };
-    }
     if (text.includes('INSERT INTO DailyExemptions')) {
       const row = {
         ExemptionID: nextExemptionId++,
@@ -88,13 +65,9 @@ class FakeRequest {
       return { recordset: [{ ExemptionID: row.ExemptionID }] };
     }
     if (text.includes('SELECT TOP 1 ExemptionID') && text.includes('FROM DailyExemptions')) {
-      const dup = s.exemptions.find((e) => (
-        (p.employeeId != null && e.EmployeeID === p.employeeId)
-        || (e.EmployeeID == null && e.BioEmployeeID === p.bioCode
-          && s.employees.filter((x) => x.BioEmployeeID === p.bioCode).length === 1)
-      ) && dateKey(e.ExemptionDate) === dateKey(p.exemptionDate)
-        && (e.Status == null || e.Status !== 'Rejected')
-        && (p.excludeId == null || e.ExemptionID !== p.excludeId));
+      const dup = s.exemptions.find((e) => e.BioEmployeeID === p.bioCode
+        && dateKey(e.ExemptionDate) === dateKey(p.exemptionDate)
+        && (e.Status == null || e.Status !== 'Rejected'));
       return { recordset: dup ? [{ ExemptionID: dup.ExemptionID }] : [] };
     }
     if (text.includes('SELECT TOP 1 OffDay1, OffDay2')) {
@@ -116,6 +89,10 @@ class FakeRequest {
     if (text.includes('FROM Employees') && text.includes('WHERE EmployeeID = @employeeId')) {
       const emp = s.employees.find((e) => e.EmployeeID === p.employeeId);
       return { recordset: emp ? [emp] : [] };
+    }
+    if (text.includes('DECLARE @ShiftStart')) { // applyExemptionAttendance
+      state.attendanceApplied++;
+      return { recordset: [] };
     }
     if (text.includes('UPDATE DailyExemptions')) {
       const row = s.exemptions.find((e) => e.ExemptionID === p.id);
@@ -157,7 +134,7 @@ class FakeRequest {
 const fakePool = { request: () => new FakeRequest() };
 const fakeSql = {
   Int: 'Int', Date: 'Date', DateTime: 'DateTime', Bit: 'Bit', MAX: 'MAX',
-  VarChar: () => 'VarChar', NVarChar: () => 'NVarChar', Decimal: () => 'Decimal',
+  NVarChar: () => 'NVarChar', Decimal: () => 'Decimal',
 };
 const fakeDb = { sql: fakeSql, connectDB: async () => fakePool, getPool: () => fakePool };
 
@@ -200,7 +177,7 @@ test('إنشاء مدير بمعرف الموظف: يُعتمد فورًا، ي�
   assert.equal(row.EmployeeID, 1);
   assert.equal(row.BioEmployeeID, 501);
   assert.equal(state.attendanceApplied, 1);
-  assert.ok(state.notifications.some((n) => n.title.includes('تم اعتماد الطلب')));
+  assert.ok(state.notifications.some((n) => n.title.includes('اعتماد استثناء مباشرة')));
   assert.ok(state.notifications.every((n) => n.formName === 'frmDailyExemptions'));
 });
 
@@ -239,7 +216,7 @@ test('استثناء جزئي بلا ساعات يُرفض', async () => {
     body: { employeeId: 1, exemptionDate: '2026-11-04', reasonCode: 'إذن', isFullDay: false },
   });
   assert.equal(res.statusCode, 400);
-  assert.match(res.body.message, /الساعات من وإلى/);
+  assert.match(res.body.message, /عدد الساعات/);
 });
 
 test('غير المدير ينشئ لنفسه فقط ولو استهدف غيره — يولد Pending ويُخطر المديرون', async () => {
@@ -252,7 +229,7 @@ test('غير المدير ينشئ لنفسه فقط ولو استهدف غير�
   assert.equal(res.body.status, 'Pending');
   const row = state.store.exemptions.find((e) => e.ExemptionID === res.body.exemptionId);
   assert.equal(row.EmployeeID, 1); // فُرض عليه موظفه هو لا المستهدف
-  assert.ok(state.notifications.some((n) => n.message.includes('قيد الاعتماد')));
+  assert.ok(state.notifications.some((n) => n.title.includes('قيد الاعتماد')));
 });
 
 test('غير مرتبط بموظف لا يستطيع الإنشاء', async () => {
@@ -271,7 +248,7 @@ test('اعتماد معلق: يحدّث الحالة وينعكس على الح�
   assert.equal(state.store.exemptions.find((e) => e.ExemptionID === 901).Status, 'Approved');
   assert.equal(state.attendanceApplied, 1);
   const decision = state.notifications.find((n) => n.recipientUser === 'requester');
-  assert.ok(decision && decision.title.includes('تم اعتماد الطلب'));
+  assert.ok(decision && decision.title.includes('تم اعتماد الاستثناء'));
 });
 
 test('اعتماد من غير مدير إعفاءات: 403', async () => {

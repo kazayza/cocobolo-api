@@ -1,165 +1,138 @@
 const { sql, connectDB } = require('../../core/database');
 const { normSql, likePattern } = require('../../shared/arabic-search');
-const {
-  internalCode, employeeIdFromInternalCode, buildEmployeeCodeIndex,
-  resolveDeviceCode, attendanceCodesForEmployee, loadEmployeeCodeIndex,
-  ensureBiometricIdentityReady,
-} = require('./biometric-identity');
 
-// هوية الموظف الكاملة: المعرف + كود الجهاز + الفرع. الكود وحده
-// لا يحدد موظفًا لأن الكود نفسه قد يتكرر في فروع مختلفة.
-async function fetchEmployeeIdentity(pool, employeeId) {
-  const result = await pool.request()
-    .input('employeeId', sql.Int, Number(employeeId))
-    .query(`
-      SELECT EmployeeID, BioEmployeeID, FullName, Department, BranchID, Gender
-      FROM Employees
-      WHERE EmployeeID = @employeeId
-    `);
-  return result.recordset[0] || null;
-}
-
-// حسم موظف من معرفه، أو من كود جهازه داخل فرع معلوم، أو من كود
-// لا يملكه إلا موظف واحد في كل الفروع. الالتباس خطأ صريح بلا تخمين.
-async function resolveEmployeeIdentity(pool, { employeeId = null, biometricCode = null, branchId = null } = {}) {
-  if (employeeId) {
-    const employee = await fetchEmployeeIdentity(pool, employeeId);
-    if (!employee) throw manualError('الموظف غير موجود.', 404);
-    return employee;
-  }
-  const code = Number(biometricCode);
-  if (!code || code <= 0) throw manualError('كود البصمة مطلوب.', 400);
-  const index = await loadEmployeeCodeIndex(pool, [code]);
-  const resolved = resolveDeviceCode(index, code, branchId);
-  if (resolved.employee) return resolved.employee;
-  if (resolved.status === 'Ambiguous') {
-    throw manualError('كود البصمة مكرر في أكثر من فرع. اختر الموظف أو الفرع أولًا.', 400);
-  }
-  if (resolved.status === 'BranchMismatch') {
-    throw manualError('كود البصمة معروف في فرع آخر وليس في الفرع المختار.', 400);
-  }
-  throw manualError('الموظف المرتبط بكود البصمة غير موجود.', 400);
-}
-
-// أكواد صفوف حضور موظف: الداخلي دائمًا، والقديم العادي فقط إن
-// كان الكود لموظف واحد في كل الفروع.
-async function attendanceCodes(pool, employee) {
-  if (!employee?.BioEmployeeID) return attendanceCodesForEmployee(employee, null);
-  const index = await loadEmployeeCodeIndex(pool, [employee.BioEmployeeID]);
-  return attendanceCodesForEmployee(employee, index);
-}
-
-function inList(codes) {
-  return codes.map(Number).filter((c) => c > 0).join(',');
-}
-
-// ربط صف حضور بموظفه في SQL: المفتاح الداخلي، أو الكود القديم
-// العادي بشرط ألا يملكه موظف آخر في أي فرع.
-const ATTENDANCE_EMPLOYEE_JOIN = `
-  (a.BiometricCode = 10000000 + e.EmployeeID
-   OR (a.BiometricCode = e.BioEmployeeID
-       AND (SELECT COUNT(*) FROM Employees dup
-            WHERE dup.BioEmployeeID = e.BioEmployeeID) = 1))`;
-
-// تسجيل بصمة خام من التطبيق: هوية الموظف معلومة من جلسته،
-// فتُسجل البصمة مرتبطة به وبفرعه وبكود جهازه، ومفتاحها الداخلي
-// 10000000 + معرف الموظف. لا تسجيل بكود وحده أبدًا.
-async function logBiometric(employee, dateStr, timeStr, username = null) {
+// تسجيل بصمة خام (BiometricLog)
+// تسجيل بصمة خام
+async function logBiometric(bioCode, dateStr, timeStr) {
   const pool = await connectDB();
-  await ensureBiometricIdentityReady(pool);
   await pool.request()
-    .input('internalCode', sql.Int, internalCode(employee.EmployeeID))
-    .input('deviceCode', sql.Int, employee.BioEmployeeID ?? null)
-    .input('employeeId', sql.Int, employee.EmployeeID)
-    .input('branchId', sql.Int, employee.BranchID ?? null)
-    .input('logDate', sql.VarChar(10), dateStr)
-    .input('logTime', sql.VarChar(8), timeStr)
-    .input('importedBy', sql.NVarChar(100), username)
+    .input('bioCode', sql.Int, bioCode)
+    .input('logDate', sql.VarChar(10), dateStr) // ✅ نستقبل كنص YYYY-MM-DD
+    .input('logTime', sql.VarChar(8), timeStr)  // ✅ نستقبل كنص HH:MM:SS
     .query(`
-      INSERT INTO BiometricLog
-        (BiometricCode, LogDate, LogTime, DeviceBiometricCode,
-         EmployeeID, BranchID, SourceFile, ImportedBy, ImportedAt,
-         ImportStatus, ImportError)
-      VALUES (@internalCode, CAST(@logDate AS DATE), CAST(@logTime AS TIME),
-              @deviceCode, @employeeId, @branchId, NULL, @importedBy,
-              GETDATE(), N'Linked', NULL)
+      INSERT INTO BiometricLog (BiometricCode, LogDate, LogTime)
+      VALUES (@bioCode, CAST(@logDate AS DATE), CAST(@logTime AS TIME))
     `);
 }
 
-// سجل حضور اليوم لموظف بعينه (المفتاح الداخلي، أو القديم إن كان
-// كوده وحيدًا في كل الفروع) بتوقيت مصر.
-async function getTodayAttendance(employee) {
+// التحقق من وجود سجل حضور لليوم
+// التحقق من وجود سجل حضور لليوم (بتوقيت مصر)
+async function getTodayAttendance(bioCode) {
   const pool = await connectDB();
-  const codes = await attendanceCodes(pool, employee);
-  if (codes.length === 0) return undefined;
   const result = await pool.request()
+    .input('bioCode', sql.Int, bioCode)
     .query(`
-      SELECT TOP 1 * FROM Attendance
-      WHERE BiometricCode IN (${inList(codes)})
+      SELECT TOP 1 * FROM Attendance 
+      WHERE BiometricCode = @bioCode 
+      -- ✅ تحويل وقت السيرفر لتوقيت مصر (+02:00) ومقارنة التاريخ فقط
       AND CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '+02:00') AS DATE) = CAST(LogDate AS DATE)
-      ORDER BY CASE WHEN BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END,
-               AttendanceID DESC
+      ORDER BY AttendanceID DESC
     `);
   return result.recordset[0];
 }
 
-// تسجيل حضور: الوردية بمعرف الموظف، وصف الحضور بالمفتاح الداخلي.
-async function checkIn(employee, dateStr, timeStr) {
+// تسجيل حضور (Attendance)
+// تسجيل حضور
+// تسجيل حضور (ذكي: بيجيب المواعيد من جدول الشيفتات)
+async function checkIn(bioCode, dateStr, timeStr) {
   const pool = await connectDB();
+
   await pool.request()
-    .input('employeeId', sql.Int, employee.EmployeeID)
-    .input('internalCode', sql.Int, internalCode(employee.EmployeeID))
-    .input('dateIn', sql.VarChar(10), dateStr)
-    .input('timeIn', sql.VarChar(8), timeStr)
+    .input('bioCode', sql.Int, bioCode)
+    .input('dateIn', sql.VarChar(10), dateStr) // تاريخ اليوم YYYY-MM-DD
+    .input('timeIn', sql.VarChar(8), timeStr)  // وقت الحضور HH:MM:SS
     .query(`
+      -- 1️⃣ متغيرات لتخزين ميعاد الشيفت
       DECLARE @ShiftStart TIME;
       DECLARE @LateMinutes INT = 0;
 
+      -- 2️⃣ نجيب بداية شيفت الموظف الساري النهاردة
+      -- بنربط جدول الموظفين بجدول الشيفتات باستخدام BioCode
       SELECT TOP 1 @ShiftStart = s.StartTime
       FROM EmployeeShifts s
-      WHERE s.EmployeeID = @employeeId
+      JOIN Employees e ON s.EmployeeID = e.EmployeeID
+      WHERE e.BioEmployeeID = @bioCode
+      -- التاريخ الحالي لازم يكون جوه فترة الشيفت (من EffectiveFrom لحد EffectiveTo)
       AND CAST(@dateIn AS DATE) >= CAST(s.EffectiveFrom AS DATE)
       AND (s.EffectiveTo IS NULL OR CAST(@dateIn AS DATE) <= CAST(s.EffectiveTo AS DATE))
       ORDER BY s.EffectiveFrom DESC;
 
-      IF @ShiftStart IS NOT NULL AND CAST(@timeIn AS TIME) > @ShiftStart
-        SET @LateMinutes = DATEDIFF(MINUTE, @ShiftStart, CAST(@timeIn AS TIME));
+      -- 3️⃣ حساب التأخير (لو لقينا شيفت)
+      IF @ShiftStart IS NOT NULL
+      BEGIN
+        -- لو وقت الحضور أكبر من وقت بداية الشيفت
+        IF CAST(@timeIn AS TIME) > @ShiftStart
+        BEGIN
+           -- نحسب الفرق بالدقائق
+           SET @LateMinutes = DATEDIFF(MINUTE, @ShiftStart, CAST(@timeIn AS TIME));
+           
+           -- 💡 (اختياري) لو عايز تعمل سماحية 15 دقيقة مثلاً، شيل الـ Comment من السطرين دول:
+           -- IF @LateMinutes <= 15 SET @LateMinutes = 0;
+           -- ELSE SET @LateMinutes = @LateMinutes - 15;
+        END
+      END
 
+      -- 4️⃣ التسجيل في جدول الحضور
       INSERT INTO Attendance (BiometricCode, LogDate, TimeIn, Status, LateMinutes)
-      VALUES (@internalCode, CAST(@dateIn AS DATE), CAST(@timeIn AS TIME),
-              N'حاضر', @LateMinutes);
+      VALUES (
+        @bioCode, 
+        CAST(@dateIn AS DATE), 
+        CAST(@timeIn AS TIME), 
+        N'حاضر',
+        @LateMinutes
+      );
     `);
 }
 
-// تسجيل انصراف على صف الحضور نفسه، والوردية بمعرف الموظف.
-async function checkOut(attendanceId, timeStr, employeeId = null) {
+// تسجيل انصراف (Attendance)
+// تسجيل انصراف
+// تسجيل انصراف (ذكي: بيحسب الانصراف المبكر + ساعات العمل)
+async function checkOut(attendanceId, timeStr) {
   const pool = await connectDB();
+
   await pool.request()
     .input('id', sql.Int, attendanceId)
-    .input('employeeId', sql.Int, employeeId)
-    .input('timeOut', sql.VarChar(8), timeStr)
+    .input('timeOut', sql.VarChar(8), timeStr) // وقت الانصراف HH:MM:SS
     .query(`
+      -- 1️⃣ متغيرات لتخزين ميعاد الانصراف الرسمي ووقت الحضور
       DECLARE @ShiftEnd TIME;
       DECLARE @EarlyLeaveMinutes INT = 0;
+      DECLARE @TimeIn TIME;
       DECLARE @LogDate DATE;
 
-      SELECT @LogDate = LogDate FROM Attendance WHERE AttendanceID = @id;
+      -- 2️⃣ نجيب تاريخ اليوم ووقت الحضور من السجل الحالي
+      SELECT @TimeIn = TimeIn, @LogDate = LogDate 
+      FROM Attendance 
+      WHERE AttendanceID = @id;
 
+      -- 3️⃣ نجيب ميعاد انتهاء شيفت الموظف الساري النهاردة
+      -- بنربط جدول الموظفين بجدول الشيفتات باستخدام BioCode
       SELECT TOP 1 @ShiftEnd = s.EndTime
       FROM EmployeeShifts s
-      WHERE s.EmployeeID = @employeeId
+      JOIN Employees e ON s.EmployeeID = e.EmployeeID
+      JOIN Attendance a ON a.BiometricCode = e.BioEmployeeID
+      WHERE a.AttendanceID = @id
       AND CAST(@LogDate AS DATE) >= CAST(s.EffectiveFrom AS DATE)
       AND (s.EffectiveTo IS NULL OR CAST(@LogDate AS DATE) <= CAST(s.EffectiveTo AS DATE))
       ORDER BY s.EffectiveFrom DESC;
 
-      IF @ShiftEnd IS NOT NULL AND CAST(@timeOut AS TIME) < @ShiftEnd
-        SET @EarlyLeaveMinutes = DATEDIFF(MINUTE, CAST(@timeOut AS TIME), @ShiftEnd);
+      -- 4️⃣ حساب الانصراف المبكر (لو لقينا شيفت)
+      IF @ShiftEnd IS NOT NULL
+      BEGIN
+        -- لو وقت الانصراف أقل من وقت انتهاء الشيفت (يعني مشي بدري)
+        IF CAST(@timeOut AS TIME) < @ShiftEnd
+        BEGIN
+           -- نحسب الفرق بالدقائق
+           SET @EarlyLeaveMinutes = DATEDIFF(MINUTE, CAST(@timeOut AS TIME), @ShiftEnd);
+        END
+      END
 
-      UPDATE Attendance
+      -- 5️⃣ تحديث سجل الحضور (انصراف + ساعات عمل + انصراف مبكر)
+      UPDATE Attendance 
       SET TimeOut = CAST(@timeOut AS TIME),
           TotalHours = DATEDIFF(MINUTE, TimeIn, CAST(@timeOut AS TIME)) / 60.0,
           EarlyLeaveMinutes = @EarlyLeaveMinutes,
-          Status = N'حاضر'
+          Status = N'حاضر' -- بنأكد الحالة
       WHERE AttendanceID = @id;
     `);
 }
@@ -178,41 +151,23 @@ async function getBioCodeByUserId(userId) {
   return result.recordset[0]?.BioEmployeeID;
 }
 
-// هوية الموظف المرتبط بحساب المستخدم كاملة (معرف + كود + فرع)
-async function getEmployeeIdentityByUserId(userId) {
-  const pool = await connectDB();
-  const result = await pool.request()
-    .input('userId', sql.Int, userId)
-    .query(`
-      SELECT e.EmployeeID, e.BioEmployeeID, e.FullName, e.Department, e.BranchID
-      FROM Employees e
-      JOIN Users u ON e.EmployeeID = u.employeeID
-      WHERE u.UserID = @userId
-    `);
-  return result.recordset[0] || null;
-}
-
 // --- الدوال القديمة (للتقارير) ---
 
-// حضور موظف محدد: يُحسم الموظف أولًا (معرف، أو كود داخل فرع،
-// أو كود وحيد في كل الفروع)، ثم تُقرأ صفوفه بمفتاحه الداخلي
-// والقديم الوحيد فقط. كود مكرر بلا فرع خطأ صريح لا خلط.
-async function getAttendanceByEmployee(biometricCode, startDate, endDate, { employeeId = null, branchId = null } = {}) {
+async function getAttendanceByEmployee(biometricCode, startDate, endDate) {
   const pool = await connectDB();
-  const employee = await resolveEmployeeIdentity(pool, { employeeId, biometricCode, branchId });
-  const codes = await attendanceCodes(pool, employee);
   const result = await pool.request()
+    .input('biometricCode', sql.Int, biometricCode)
     .input('startDate', sql.Date, startDate)
     .input('endDate', sql.Date, endDate)
     .query(`
-      SELECT
-        a.AttendanceID, ${employee.BioEmployeeID ?? 'NULL'} AS BiometricCode, a.LogDate,
+      SELECT 
+        a.AttendanceID, a.BiometricCode, a.LogDate,
         a.TimeIn, a.TimeOut, a.Status, a.TotalHours,
         a.LateMinutes, a.EarlyLeaveMinutes, a.PenaltyHours,
-        e.FullName AS EmployeeName, e.EmployeeID, e.BranchID
+        e.FullName AS EmployeeName
       FROM Attendance a
-      JOIN Employees e ON e.EmployeeID = ${Number(employee.EmployeeID)}
-      WHERE a.BiometricCode IN (${inList(codes)})
+      LEFT JOIN Employees e ON a.BiometricCode = e.BioEmployeeID
+      WHERE a.BiometricCode = @biometricCode
         AND CAST(a.LogDate AS DATE) >= @startDate
         AND CAST(a.LogDate AS DATE) <= @endDate
       ORDER BY a.LogDate DESC
@@ -225,14 +180,13 @@ async function getAttendanceByDate(date) {
   const result = await pool.request()
     .input('date', sql.Date, date)
     .query(`
-      SELECT
-        a.AttendanceID,
-        COALESCE(e.BioEmployeeID, a.BiometricCode) AS BiometricCode, a.LogDate,
+      SELECT 
+        a.AttendanceID, a.BiometricCode, a.LogDate,
         a.TimeIn, a.TimeOut, a.Status, a.TotalHours,
         a.LateMinutes, a.EarlyLeaveMinutes, a.PenaltyHours,
-        e.FullName AS EmployeeName, e.Department, e.EmployeeID, e.BranchID
+        e.FullName AS EmployeeName, e.Department
       FROM Attendance a
-      LEFT JOIN Employees e ON ${ATTENDANCE_EMPLOYEE_JOIN}
+      LEFT JOIN Employees e ON a.BiometricCode = e.BioEmployeeID
       WHERE CAST(a.LogDate AS DATE) = @date
       ORDER BY e.FullName
     `);
@@ -245,83 +199,51 @@ async function getMonthlyAttendanceSummary(year, month) {
     .input('year', sql.Int, year)
     .input('month', sql.Int, month)
     .query(`
-      SELECT
-        e.EmployeeID, e.FullName, e.Department, e.BioEmployeeID, e.BranchID,
+      SELECT 
+        e.EmployeeID, e.FullName, e.Department, e.BioEmployeeID,
         COUNT(CASE WHEN a.Status = N'حاضر' THEN 1 END) as PresentDays,
         COUNT(CASE WHEN a.Status = N'غائب' THEN 1 END) as AbsentDays,
         COUNT(CASE WHEN a.Status = N'إجازة' THEN 1 END) as LeaveDays,
         SUM(ISNULL(a.LateMinutes, 0)) as TotalLateMinutes,
         SUM(ISNULL(a.TotalHours, 0)) as TotalWorkHours
       FROM Employees e
-      LEFT JOIN Attendance a ON ${ATTENDANCE_EMPLOYEE_JOIN}
+      LEFT JOIN Attendance a ON e.BioEmployeeID = a.BiometricCode
         AND YEAR(a.LogDate) = @year
         AND MONTH(a.LogDate) = @month
       WHERE e.Status = N'نشط'
-      GROUP BY e.EmployeeID, e.FullName, e.Department, e.BioEmployeeID, e.BranchID
+      GROUP BY e.EmployeeID, e.FullName, e.Department, e.BioEmployeeID
       ORDER BY e.FullName
     `);
   return result.recordset;
 }
 
-// بصمات موظف محدد في يوم: بنفس حسم الهوية، وتشمل المرتبطة به
-// صراحة والقديمة المنسوبة بأمان (فرع+كود وحيد فيه، أو كود وحيد
-// في كل الفروع بلا فرع).
-async function getBiometricLogs(biometricCode, date, { employeeId = null, branchId = null } = {}) {
+async function getBiometricLogs(biometricCode, date) {
   const pool = await connectDB();
-  await ensureBiometricIdentityReady(pool);
-  const employee = await resolveEmployeeIdentity(pool, { employeeId, biometricCode, branchId });
   const result = await pool.request()
-    .input('employeeId', sql.Int, employee.EmployeeID)
-    .input('internalCode', sql.Int, internalCode(employee.EmployeeID))
-    .input('deviceCode', sql.Int, employee.BioEmployeeID ?? null)
-    .input('branchId', sql.Int, employee.BranchID ?? null)
+    .input('biometricCode', sql.Int, biometricCode)
     .input('date', sql.Date, date)
     .query(`
-      SELECT BiometricLogID,
-             COALESCE(DeviceBiometricCode, @deviceCode) AS BiometricCode,
-             DeviceBiometricCode, EmployeeID, BranchID,
-             ImportStatus, ImportError, LogDate, LogTime
+      SELECT BiometricLogID, BiometricCode, LogDate, LogTime
       FROM BiometricLog
-      WHERE CAST(LogDate AS DATE) = @date
-        AND (
-          EmployeeID = @employeeId
-          OR (EmployeeID IS NULL AND BiometricCode = @internalCode)
-          OR (EmployeeID IS NULL AND @deviceCode IS NOT NULL
-              AND COALESCE(DeviceBiometricCode, BiometricCode) = @deviceCode
-              AND (
-                (BranchID = @branchId
-                 AND (SELECT COUNT(*) FROM Employees dup
-                      WHERE dup.BioEmployeeID = @deviceCode
-                        AND dup.BranchID = @branchId) = 1)
-                OR (BranchID IS NULL
-                    AND (SELECT COUNT(*) FROM Employees dup
-                         WHERE dup.BioEmployeeID = @deviceCode) = 1)
-              ))
-        )
+      WHERE BiometricCode = @biometricCode
+        AND CAST(LogDate AS DATE) = @date
       ORDER BY LogTime
     `);
   return result.recordset;
 }
 
-// طلبات موظف محدد: بمعرفه، والقديمة بلا معرف فقط إن كان كوده
-// وحيدًا في كل الفروع.
-async function getDailyExemptions(biometricCode, startDate, endDate, { employeeId = null, branchId = null } = {}) {
+async function getDailyExemptions(biometricCode, startDate, endDate) {
   const pool = await connectDB();
-  const employee = await resolveEmployeeIdentity(pool, { employeeId, biometricCode, branchId });
   const result = await pool.request()
-    .input('employeeId', sql.Int, employee.EmployeeID)
-    .input('biometricCode', sql.Int, employee.BioEmployeeID ?? null)
+    .input('biometricCode', sql.Int, biometricCode)
     .input('startDate', sql.Date, startDate)
     .input('endDate', sql.Date, endDate)
     .query(`
-      SELECT
-        ExemptionID, BioEmployeeID, EmployeeID, ExemptionDate,
+      SELECT 
+        ExemptionID, BioEmployeeID, ExemptionDate,
         ReasonCode, Description, ApprovedBy, CreatedDate
       FROM DailyExemptions
-      WHERE (EmployeeID = @employeeId
-             OR (EmployeeID IS NULL AND BioEmployeeID = @biometricCode
-                 AND (SELECT COUNT(*) FROM Employees dup
-                      WHERE dup.BioEmployeeID = @biometricCode) = 1))
+      WHERE BioEmployeeID = @biometricCode
         AND CAST(ExemptionDate AS DATE) >= @startDate
         AND CAST(ExemptionDate AS DATE) <= @endDate
       ORDER BY ExemptionDate DESC
@@ -393,7 +315,6 @@ async function createExemption(data) {
     exemptionId,
     exemption: {
       ExemptionID: exemptionId,
-      EmployeeID: data.employeeId || null,
       BioEmployeeID: data.bioEmployeeId,
       ExemptionDate: data.exemptionDate,
       ReasonCode: data.reasonCode,
@@ -443,37 +364,20 @@ async function updateExemption(id, data) {
   };
 }
 
-// موظف الطلب: بمعرفه، أو بكوده إن كان وحيدًا في كل الفروع.
-// الملتبس يرجع null فلا يُمس صف حضور مخمَّن.
-async function exemptionEmployee(pool, exemption) {
-  try {
-    return await resolveEmployeeIdentity(pool, {
-      employeeId: exemption?.EmployeeID || null,
-      biometricCode: exemption?.BioEmployeeID || null,
-    });
-  } catch (_) {
-    return null;
-  }
-}
-
-// حذف سجل الحضور المرتبط بطلب معتمد (نفس الموظف والتاريخ وحالة
-// من حالات الطلب الثلاث) — يُستخدم عند حذف الطلب أو نقل تاريخه/موظفه.
+// حذف سجل الحضور المرتبط بطلب معتمد (نفس بصمة وتاريخ وحالة من
+// حالات الطلب الثلاث) — يُستخدم عند حذف الطلب أو نقل تاريخه/موظفه.
 async function deleteLinkedExemptionAttendance(exemption) {
   const pool = await connectDB();
-  const employee = await exemptionEmployee(pool, exemption);
-  if (!employee) return false;
-  const codes = await attendanceCodes(pool, employee);
-  if (codes.length === 0) return false;
   await pool.request()
+    .input('bioCode', sql.Int, exemption.BioEmployeeID)
     .input('exemptionDate', sql.Date, exemption.ExemptionDate)
     .query(`
       DELETE FROM Attendance
       WHERE AttendanceID = (
         SELECT TOP 1 AttendanceID FROM Attendance
-        WHERE BiometricCode IN (${inList(codes)})
+        WHERE BiometricCode = @bioCode
           AND CAST(LogDate AS DATE) = CAST(@exemptionDate AS DATE)
           AND Status IN (N'مأمورية', N'إذن', N'خروج مبكر')
-        ORDER BY CASE WHEN BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END
       )
     `);
   return true;
@@ -520,84 +424,65 @@ async function setExemptionDecision(id, { status, approvedBy, rejectionReason = 
 // CreateOrUpdateExemptionAttendanceAsync (AttendanceService.cs:2295):
 // التصنيف بالكلمات المفتاحية (مأمورية/إذن/انصراف مبكر)، وأوقات الوردية
 // السارية أو الافتراضي 08:00–17:00. سجل بصمة قائم بوقت دخول يُعدَّل
-// في حالته فقط؛ وما عداه يُبنى سجل الإعفاء كاملًا. الموظف يُحسم
-// بمعرفه أو بكود وحيد؛ الملتبس لا يُكتب له حضور مخمَّن.
+// في حالته فقط؛ وما عداه يُبنى سجل الإعفاء كاملًا.
 async function applyExemptionAttendance(exemption) {
   const pool = await connectDB();
-  const employee = await exemptionEmployee(pool, exemption);
-  if (!employee) return false;
+  const bioCode = exemption.BioEmployeeID;
   const date = exemption.ExemptionDate;
-  const dateStr = String(date instanceof Date ? date.toISOString() : date).slice(0, 10);
   const { isErrand, isEarlyLeave, isPermission } = classifyExemptionReason(exemption.ReasonCode);
   const isDeducted = exemption.IsDeducted !== false && exemption.IsDeducted !== 0;
-  const status = isErrand ? 'مأمورية' : isEarlyLeave ? 'خروج مبكر' : 'إذن';
+
+  const status = isErrand ? 'مأمورية'
+    : isEarlyLeave ? 'خروج مبكر'
+    : 'إذن';
+  // إذن مخصوم = بلا أوقات حضور؛ وما عداه بأوقات الوردية كاملة
   const withTimes = isErrand || isEarlyLeave || (isPermission && !isDeducted) || !isPermission;
 
-  const shift = await fetchShiftWindow(() => pool.request(), employee.EmployeeID, dateStr);
-  const shiftStart = shift.StartTime || '08:00';
-  const shiftEnd = shift.EndTime || '17:00';
-  const codes = await attendanceCodes(pool, employee);
-  const existingRes = await pool.request()
+  await pool.request()
+    .input('bioCode', sql.Int, bioCode)
     .input('logDate', sql.Date, date)
+    .input('status', sql.NVarChar(50), status)
+    .input('withTimes', sql.Bit, withTimes)
     .query(`
-      SELECT AttendanceID, BiometricCode,
-             CONVERT(VARCHAR(8), TimeIn, 108) AS TimeIn,
-             CONVERT(VARCHAR(8), TimeOut, 108) AS TimeOut,
-             Status, TotalHours, LateMinutes, EarlyLeaveMinutes, PenaltyHours
-      FROM Attendance
-      WHERE BiometricCode IN (${inList(codes)})
-        AND CAST(LogDate AS DATE) = CAST(@logDate AS DATE)
-      ORDER BY CASE WHEN BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END,
-               AttendanceID DESC
-    `);
-  const existing = existingRes.recordset[0] || null;
+      DECLARE @ShiftStart TIME = '08:00';
+      DECLARE @ShiftEnd TIME = '17:00';
 
-  if (existing) {
-    const hasTimeIn = existing.TimeIn != null;
-    const finalStatus = hasTimeIn && status === 'إذن' && withTimes ? 'حاضر' : status;
-    const timeIn = !hasTimeIn && withTimes ? `${shiftStart}:00` : existing.TimeIn;
-    const timeOut = !hasTimeIn && withTimes ? `${shiftEnd}:00` : existing.TimeOut;
-    const totalHours = !hasTimeIn && withTimes
-      ? Math.round(((parseTimeMinutes(shiftEnd) - parseTimeMinutes(shiftStart)) / 60) * 100) / 100
-      : existing.TotalHours;
-    await pool.request()
-      .input('id', sql.Int, existing.AttendanceID)
-      .input('internalCode', sql.Int, internalCode(employee.EmployeeID))
-      .input('status', sql.NVarChar(50), finalStatus)
-      .input('timeIn', sql.VarChar(8), timeIn)
-      .input('timeOut', sql.VarChar(8), timeOut)
-      .input('totalHours', sql.Decimal(9, 2), totalHours)
-      .input('lateMinutes', sql.Int, hasTimeIn ? existing.LateMinutes : 0)
-      .input('earlyLeaveMinutes', sql.Int, status === 'خروج مبكر' ? 0 : existing.EarlyLeaveMinutes)
-      .input('penaltyHours', sql.Decimal(9, 2), hasTimeIn ? existing.PenaltyHours : 0)
-      .query(`
+      SELECT TOP 1 @ShiftStart = s.StartTime, @ShiftEnd = s.EndTime
+      FROM EmployeeShifts s
+      JOIN Employees e ON s.EmployeeID = e.EmployeeID
+      WHERE e.BioEmployeeID = @bioCode
+        AND CAST(@logDate AS DATE) >= CAST(s.EffectiveFrom AS DATE)
+        AND (s.EffectiveTo IS NULL OR CAST(@logDate AS DATE) <= CAST(s.EffectiveTo AS DATE))
+      ORDER BY s.EffectiveFrom DESC;
+
+      IF EXISTS (SELECT 1 FROM Attendance WHERE BiometricCode = @bioCode AND CAST(LogDate AS DATE) = CAST(@logDate AS DATE))
+      BEGIN
         UPDATE Attendance
-        SET BiometricCode = @internalCode, Status = @status,
-            TimeIn = CAST(@timeIn AS TIME), TimeOut = CAST(@timeOut AS TIME),
-            TotalHours = @totalHours, LateMinutes = @lateMinutes,
-            EarlyLeaveMinutes = @earlyLeaveMinutes, PenaltyHours = @penaltyHours
-        WHERE AttendanceID = @id
-      `);
-  } else {
-    const totalHours = withTimes
-      ? Math.round(((parseTimeMinutes(shiftEnd) - parseTimeMinutes(shiftStart)) / 60) * 100) / 100
-      : null;
-    await pool.request()
-      .input('internalCode', sql.Int, internalCode(employee.EmployeeID))
-      .input('logDate', sql.Date, date)
-      .input('timeIn', sql.VarChar(8), withTimes ? `${shiftStart}:00` : null)
-      .input('timeOut', sql.VarChar(8), withTimes ? `${shiftEnd}:00` : null)
-      .input('status', sql.NVarChar(50), status)
-      .input('totalHours', sql.Decimal(9, 2), totalHours)
-      .query(`
-        INSERT INTO Attendance
-          (BiometricCode, LogDate, TimeIn, TimeOut, Status,
-           LateMinutes, EarlyLeaveMinutes, PenaltyHours, TotalHours)
-        VALUES (@internalCode, CAST(@logDate AS DATE),
-                CAST(@timeIn AS TIME), CAST(@timeOut AS TIME),
-                @status, 0, 0, 0, @totalHours)
-      `);
-  }
+        SET Status = CASE
+              WHEN TimeIn IS NOT NULL AND @status = N'إذن' AND @withTimes = 1 THEN N'حاضر'
+              ELSE @status
+            END,
+            LateMinutes = CASE WHEN TimeIn IS NOT NULL THEN LateMinutes ELSE 0 END,
+            EarlyLeaveMinutes = CASE WHEN @status = N'خروج مبكر' THEN 0 ELSE EarlyLeaveMinutes END,
+            PenaltyHours = CASE WHEN TimeIn IS NULL THEN 0 ELSE PenaltyHours END,
+            TimeIn = CASE WHEN TimeIn IS NULL AND @withTimes = 1 THEN @ShiftStart ELSE TimeIn END,
+            TimeOut = CASE WHEN TimeIn IS NULL AND @withTimes = 1 THEN @ShiftEnd ELSE TimeOut END,
+            TotalHours = CASE WHEN TimeIn IS NULL AND @withTimes = 1
+              THEN DATEDIFF(MINUTE, @ShiftStart, @ShiftEnd) / 60.0 ELSE TotalHours END
+        WHERE BiometricCode = @bioCode AND CAST(LogDate AS DATE) = CAST(@logDate AS DATE);
+      END
+      ELSE
+      BEGIN
+        INSERT INTO Attendance (BiometricCode, LogDate, TimeIn, TimeOut, Status, LateMinutes, EarlyLeaveMinutes, PenaltyHours, TotalHours)
+        VALUES (
+          @bioCode, CAST(@logDate AS DATE),
+          CASE WHEN @withTimes = 1 THEN @ShiftStart ELSE NULL END,
+          CASE WHEN @withTimes = 1 THEN @ShiftEnd ELSE NULL END,
+          @status, 0, 0, 0,
+          CASE WHEN @withTimes = 1 THEN DATEDIFF(MINUTE, @ShiftStart, @ShiftEnd) / 60.0 ELSE NULL END
+        );
+      END
+    `);
   return true;
 }
 
@@ -640,12 +525,7 @@ async function getAllExemptions(filters = {}) {
       x.Status, x.ApprovedBy, x.CreatedBy, x.CreatedDate, x.Notes, x.IsFullDay, x.Hours, x.IsDeducted,
       e.FullName as EmployeeName, e.Department, e.Gender
     FROM DailyExemptions x
-    LEFT JOIN Employees e ON (
-      x.EmployeeID = e.EmployeeID
-      OR (x.EmployeeID IS NULL AND x.BioEmployeeID = e.BioEmployeeID
-          AND (SELECT COUNT(*) FROM Employees dup
-               WHERE dup.BioEmployeeID = x.BioEmployeeID) = 1)
-    )
+    JOIN Employees e ON x.BioEmployeeID = e.BioEmployeeID
     WHERE 1=1
   `;
 
@@ -671,14 +551,8 @@ async function getAllExemptions(filters = {}) {
   }
 
   if (filters.employeeId) {
-    const scoped = await fetchEmployeeIdentity(pool, filters.employeeId);
     request.input('employeeId', sql.Int, filters.employeeId);
-    request.input('scopedBioCode', sql.Int, scoped?.BioEmployeeID ?? null);
-    query += ` AND (x.EmployeeID = @employeeId
-      OR (x.EmployeeID IS NULL AND @scopedBioCode IS NOT NULL
-          AND x.BioEmployeeID = @scopedBioCode
-          AND (SELECT COUNT(*) FROM Employees dup
-               WHERE dup.BioEmployeeID = @scopedBioCode) = 1))`;
+    query += ` AND x.EmployeeID = @employeeId`;
   }
 
   if (filters.reasonCode) {
@@ -704,12 +578,9 @@ async function getAllExemptions(filters = {}) {
   }
 
   // قيد النفس لغير المديرين (مرحلة صفر): سجلات كود البصمة هذا فقط
-  if (filters.bioEmployeeId && !filters.employeeId) {
-    // نطاق بالكود وحده لا يصح إلا إن كان الكود وحيدًا في كل الفروع
+  if (filters.bioEmployeeId) {
     request.input('bioEmployeeId', sql.Int, filters.bioEmployeeId);
-    query += ` AND x.BioEmployeeID = @bioEmployeeId
-      AND (SELECT COUNT(*) FROM Employees dup
-           WHERE dup.BioEmployeeID = @bioEmployeeId) = 1`;
+    query += ` AND x.BioEmployeeID = @bioEmployeeId`;
   }
 
   query += ` ORDER BY x.ExemptionDate DESC`;
@@ -740,27 +611,24 @@ async function getEmployeeForExemption(employeeId) {
   const result = await pool.request()
     .input('employeeId', sql.Int, employeeId)
     .query(`
-      SELECT EmployeeID, BioEmployeeID, FullName, Department, BranchID
+      SELECT EmployeeID, BioEmployeeID, FullName
       FROM Employees
       WHERE EmployeeID = @employeeId
     `);
   return result.recordset[0] || null;
 }
 
-// موظف بكود جهازه داخل فرع معلوم، أو بكود وحيد في كل الفروع.
-// الملتبس خطأ صريح، وغير المعروف يرجع null.
-async function getEmployeeByBioCode(bioCode, branchId = null) {
+// موظف ببصمته — لاستكمال معرف الموظف عند الإنشاء بكود البصمة فقط.
+async function getEmployeeByBioCode(bioCode) {
   const pool = await connectDB();
-  const index = await loadEmployeeCodeIndex(pool, [bioCode]);
-  const resolved = resolveDeviceCode(index, bioCode, branchId);
-  if (resolved.employee) return resolved.employee;
-  if (resolved.status === 'Ambiguous') {
-    throw manualError('كود البصمة مكرر في أكثر من فرع. اختر الموظف أو الفرع أولًا.', 400);
-  }
-  if (resolved.status === 'BranchMismatch') {
-    throw manualError('كود البصمة معروف في فرع آخر وليس في الفرع المختار.', 400);
-  }
-  return null;
+  const result = await pool.request()
+    .input('bioCode', sql.Int, bioCode)
+    .query(`
+      SELECT EmployeeID, BioEmployeeID, FullName
+      FROM Employees
+      WHERE BioEmployeeID = @bioCode
+    `);
+  return result.recordset[0] || null;
 }
 
 // الموظف المرتبط بحساب المستخدم (Users.employeeID) — لإنشاء غير المدير
@@ -770,7 +638,7 @@ async function getOwnEmployeeForUser(userId) {
   const result = await pool.request()
     .input('userId', sql.Int, userId)
     .query(`
-      SELECT e.EmployeeID, e.BioEmployeeID, e.FullName, e.Department, e.BranchID
+      SELECT e.EmployeeID, e.BioEmployeeID, e.FullName
       FROM Users u
       JOIN Employees e ON e.EmployeeID = u.employeeID
       WHERE u.UserID = @userId
@@ -778,25 +646,18 @@ async function getOwnEmployeeForUser(userId) {
   return result.recordset[0] || null;
 }
 
-// فحص التكرار — مرآة CreateExemptionAsync: طلب قائم لنفس الموظف
-// واليوم بحالة غير «مرفوض». النطاق بمعرف الموظف، والقديم بلا
-// معرف فقط إن كان كوده وحيدًا في كل الفروع.
-async function findDuplicateExemption(bioCode, exemptionDate, excludeId = null, employeeId = null) {
+// فحص التكرار — مرآة CreateExemptionAsync: استثناء قائم لنفس البصمة
+// واليوم بحالة غير «مرفوض» (الصفوف القديمة بلا حالة تُعد قائمة).
+async function findDuplicateExemption(bioCode, exemptionDate, excludeId = null) {
   const pool = await connectDB();
   const result = await pool.request()
-    .input('bioCode', sql.Int, bioCode ?? null)
-    .input('employeeId', sql.Int, employeeId ?? null)
+    .input('bioCode', sql.Int, bioCode)
     .input('exemptionDate', sql.Date, exemptionDate)
     .input('excludeId', sql.Int, excludeId)
     .query(`
       SELECT TOP 1 ExemptionID
       FROM DailyExemptions
-      WHERE (
-              (@employeeId IS NOT NULL AND EmployeeID = @employeeId)
-              OR (EmployeeID IS NULL AND BioEmployeeID = @bioCode
-                  AND (SELECT COUNT(*) FROM Employees dup
-                       WHERE dup.BioEmployeeID = @bioCode) = 1)
-            )
+      WHERE BioEmployeeID = @bioCode
         AND CAST(ExemptionDate AS DATE) = CAST(@exemptionDate AS DATE)
         AND (Status IS NULL OR Status <> N'Rejected')
         AND (@excludeId IS NULL OR ExemptionID <> @excludeId)
@@ -848,46 +709,64 @@ async function getActiveLocations() {
   return result.recordset;
 }
 
-// إحصائيات موظف بعينه: هويته من حسابه، وصفوفه بمفتاحه الداخلي
-// والقديم الوحيد فقط، فلا تختلط بموظف آخر له الكود نفسه في فرع آخر.
+// ✅ دالة جديدة: جلب إحصائيات الموظف (أيام الحضور، التأخير، ساعات اليوم)
 async function getEmployeeStatistics(userId) {
   const pool = await connectDB();
-  const employee = await getEmployeeIdentityByUserId(userId);
-  if (!employee || (!employee.BioEmployeeID && !employee.EmployeeID)) {
+
+  // 1. نجيب كود البصمة الخاص بالموظف
+  const bioResult = await pool.request()
+    .input('userId', sql.Int, userId)
+    .query(`
+      SELECT e.BioEmployeeID 
+      FROM Employees e
+      JOIN Users u ON e.EmployeeID = u.employeeID
+      WHERE u.UserID = @userId
+    `);
+
+  const bioCode = bioResult.recordset[0]?.BioEmployeeID;
+
+  // لو مفيش كود بصمة، نرجع أصفار
+  if (!bioCode) {
     return { daysThisMonth: 0, lateMinutes: 0, hoursToday: 0 };
   }
-  const codes = await attendanceCodes(pool, employee);
-  if (codes.length === 0) return { daysThisMonth: 0, lateMinutes: 0, hoursToday: 0 };
-  const codeList = inList(codes);
-  const statsResult = await pool.request().query(`
-      SELECT
-        (SELECT COUNT(DISTINCT CAST(LogDate AS DATE)) FROM Attendance
-         WHERE BiometricCode IN (${codeList})
-         AND MONTH(LogDate) = MONTH(GETDATE())
+
+  // 2. نحسب الإحصائيات
+  const statsResult = await pool.request()
+    .input('bioCode', sql.Int, bioCode)
+    .query(`
+      SELECT 
+        -- عدد أيام الحضور في الشهر الحالي
+        (SELECT COUNT(*) FROM Attendance 
+         WHERE BiometricCode = @bioCode 
+         AND MONTH(LogDate) = MONTH(GETDATE()) 
          AND YEAR(LogDate) = YEAR(GETDATE())
          AND Status = N'حاضر') as DaysThisMonth,
+
+        -- دقائق التأخير اليوم (لو موجودة)
         (SELECT TOP 1 ISNULL(LateMinutes, 0)
          FROM Attendance
-         WHERE BiometricCode IN (${codeList})
+         WHERE BiometricCode = @bioCode 
          AND CAST(LogDate AS DATE) = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '+02:00') AS DATE)
-         ORDER BY CASE WHEN BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END
         ) as TodayLate,
-        (SELECT TOP 1
-            CASE
+
+        -- ساعات العمل اليوم (سواء خلص ولا لسه شغال)
+        (SELECT TOP 1 
+            CASE 
                 WHEN TimeOut IS NOT NULL THEN TotalHours
                 ELSE DATEDIFF(MINUTE, TimeIn, CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '+02:00') AS TIME)) / 60.0
             END
          FROM Attendance
-         WHERE BiometricCode IN (${codeList})
+         WHERE BiometricCode = @bioCode 
          AND CAST(LogDate AS DATE) = CAST(SWITCHOFFSET(SYSDATETIMEOFFSET(), '+02:00') AS DATE)
-         ORDER BY CASE WHEN BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END
         ) as TodayHours
     `);
+
   const data = statsResult.recordset[0];
+
   return {
     daysThisMonth: data.DaysThisMonth || 0,
     lateMinutes: data.TodayLate || 0,
-    hoursToday: data.TodayHours || 0.0,
+    hoursToday: data.TodayHours || 0.0
   };
 }
 
@@ -923,7 +802,7 @@ async function getAdvancedReport(filters) {
       FORMAT(CAST(sh.StartTime AS DATETIME), 'hh:mm tt') as ShiftStart,
       FORMAT(CAST(sh.EndTime AS DATETIME), 'hh:mm tt') as ShiftEnd
     FROM Attendance a
-    JOIN Employees e ON ${ATTENDANCE_EMPLOYEE_JOIN}
+    JOIN Employees e ON a.BiometricCode = e.BioEmployeeID
     OUTER APPLY (
       SELECT TOP 1 s.StartTime, s.EndTime
       FROM EmployeeShifts s
@@ -948,17 +827,10 @@ async function getAdvancedReport(filters) {
     query += ` AND ${normSql('e.FullName')} LIKE @empName`;
   }
 
-  // فلتر موظف محدد بمعرفه؛ والكود القديم يُحسم لموظف واحد أولًا
-  // (داخل فرع معلوم أو كود وحيد) وإلا خطأ صريح بلا خلط.
-  if (filters.employeeId) {
-    request.input('employeeId', sql.Int, filters.employeeId);
-    query += ` AND e.EmployeeID = @employeeId`;
-  } else if (filters.biometricCode) {
-    const scoped = await resolveEmployeeIdentity(pool, {
-      biometricCode: filters.biometricCode, branchId: filters.branchId || null,
-    });
-    request.input('employeeId', sql.Int, scoped.EmployeeID);
-    query += ` AND e.EmployeeID = @employeeId`;
+  // 3️⃣ فلتر الموظف المحدد (لو موظف عادي، بنجيب بياناته هو بس)
+  if (filters.biometricCode) {
+    request.input('bioCode', sql.Int, filters.biometricCode);
+    query += ` AND a.BiometricCode = @bioCode`;
   }
 
   // الترتيب: الأحدث أولاً، ثم أبجدياً بالاسم
@@ -1201,36 +1073,28 @@ function oldDataOf(existing) {
   };
 }
 
-// سجلات البصمة الخام: كل بصمة تُنسب لموظفها بمعرفه، أو بفرعها
-// وكودها إن كان وحيدًا في الفرع، أو بكود وحيد في كل الفروع إن
-// غاب الفرع. الملتبسة تظهر بلا اسم وبحالتها الصريحة، ولا تُنسب
-// لموظف في فرع آخر له الكود نفسه. البحث بالاسم يقيّد بالموظفين
-// أنفسهم لا بأكوادهم وحدها.
-async function getRawBiometricLogs({
-  dateFrom = null, dateTo = null, searchText = null, biometricCode = null,
-  branchId = null, employeeId = null, pageNumber = 1, pageSize = 50,
-} = {}) {
+async function getRawBiometricLogs({ dateFrom = null, dateTo = null, searchText = null, biometricCode = null, pageNumber = 1, pageSize = 50 } = {}) {
   const pool = await connectDB();
-  await ensureBiometricIdentityReady(pool);
   const page = Math.max(parseInt(pageNumber, 10) || 1, 1);
   const size = Math.min(Math.max(parseInt(pageSize, 10) || 50, 1), 100);
   const offset = (page - 1) * size;
 
-  let searchEmployeeIds = null;
+  let codes = null;
   const text = searchText != null ? String(searchText).trim() : '';
   if (text) {
     const empResult = await pool.request()
       .input('search', sql.NVarChar(200), likePattern(text))
       .query(`
-        SELECT EmployeeID, BioEmployeeID, BranchID
+        SELECT BioEmployeeID
         FROM Employees
         WHERE BioEmployeeID IS NOT NULL
           AND (${normSql('FullName')} LIKE @search OR ${normSql('Department')} LIKE @search)
       `);
-    searchEmployeeIds = empResult.recordset.map((r) => Number(r.EmployeeID));
-    if (searchEmployeeIds.length === 0) return { items: [], totalCount: 0 };
+    codes = empResult.recordset.map((r) => r.BioEmployeeID);
+    if (codes.length === 0) {
+      return { items: [], totalCount: 0 };
+    }
   }
-  if (employeeId) searchEmployeeIds = [Number(employeeId)];
 
   function addFilters(request) {
     const clauses = ['1=1'];
@@ -1244,38 +1108,14 @@ async function getRawBiometricLogs({
     }
     if (biometricCode != null && biometricCode !== '') {
       request.input('biometricCode', sql.Int, Number(biometricCode));
-      clauses.push(`COALESCE(bl.DeviceBiometricCode,
-        CASE WHEN bl.BiometricCode <= 10000000 THEN bl.BiometricCode END) = @biometricCode`);
+      clauses.push('bl.BiometricCode = @biometricCode');
     }
-    if (branchId != null && branchId !== '') {
-      request.input('branchId', sql.Int, Number(branchId));
-      clauses.push('bl.BranchID = @branchId');
-    }
-    if (searchEmployeeIds) {
-      const placeholders = searchEmployeeIds.map((id, i) => {
-        request.input(`empId${i}`, sql.Int, id);
-        return `@empId${i}`;
+    if (codes) {
+      const placeholders = codes.map((code, i) => {
+        request.input(`code${i}`, sql.Int, code);
+        return `@code${i}`;
       });
-      clauses.push(`(
-        bl.EmployeeID IN (${placeholders.join(', ')})
-        OR (bl.EmployeeID IS NULL AND EXISTS (
-          SELECT 1 FROM Employees se
-          WHERE se.EmployeeID IN (${placeholders.join(', ')})
-            AND se.BioEmployeeID = COALESCE(bl.DeviceBiometricCode,
-                  CASE WHEN bl.BiometricCode <= 10000000 THEN bl.BiometricCode END)
-            AND (
-              (bl.BranchID = se.BranchID
-               AND (SELECT COUNT(*) FROM Employees dup
-                    WHERE dup.BioEmployeeID = se.BioEmployeeID
-                      AND dup.BranchID = se.BranchID) = 1)
-              OR (bl.BranchID IS NULL
-                  AND (SELECT COUNT(*) FROM Employees dup
-                       WHERE dup.BioEmployeeID = se.BioEmployeeID) = 1)
-            )
-        ))
-        OR (bl.EmployeeID IS NULL
-            AND bl.BiometricCode - 10000000 IN (${placeholders.join(', ')}))
-      )`);
+      clauses.push(`bl.BiometricCode IN (${placeholders.join(', ')})`);
     }
     return clauses.join(' AND ');
   }
@@ -1293,36 +1133,14 @@ async function getRawBiometricLogs({
   const dataWhere = addFilters(dataRequest);
   const dataResult = await dataRequest.query(`
     SELECT
-      bl.BiometricLogID,
-      COALESCE(bl.DeviceBiometricCode,
-        CASE WHEN bl.BiometricCode <= 10000000 THEN bl.BiometricCode END,
-        e.BioEmployeeID) AS BiometricCode,
-      bl.DeviceBiometricCode, bl.EmployeeID AS PunchEmployeeID,
-      bl.BranchID, bl.ImportStatus, bl.ImportError, bl.SourceFile,
+      bl.BiometricLogID, bl.BiometricCode,
       FORMAT(bl.LogDate, 'yyyy-MM-dd') AS LogDate,
       FORMAT(CAST(bl.LogTime AS DATETIME), 'HH:mm:ss') AS LogTime,
-      e.EmployeeID, e.FullName AS EmployeeName, e.Department, e.Gender,
-      b.BranchNameAr AS BranchName
+      e.EmployeeID, e.FullName AS EmployeeName, e.Department, e.Gender
     FROM BiometricLog bl
-    LEFT JOIN Employees e ON (
-      bl.EmployeeID = e.EmployeeID
-      OR (bl.EmployeeID IS NULL AND bl.BiometricCode = 10000000 + e.EmployeeID)
-      OR (bl.EmployeeID IS NULL
-          AND e.BioEmployeeID = COALESCE(bl.DeviceBiometricCode,
-                CASE WHEN bl.BiometricCode <= 10000000 THEN bl.BiometricCode END)
-          AND (
-            (bl.BranchID = e.BranchID
-             AND (SELECT COUNT(*) FROM Employees dup
-                  WHERE dup.BioEmployeeID = e.BioEmployeeID
-                    AND dup.BranchID = e.BranchID) = 1)
-            OR (bl.BranchID IS NULL
-                AND (SELECT COUNT(*) FROM Employees dup
-                     WHERE dup.BioEmployeeID = e.BioEmployeeID) = 1)
-          ))
-    )
-    LEFT JOIN Branches b ON b.BranchID = COALESCE(bl.BranchID, e.BranchID)
+    LEFT JOIN Employees e ON e.BioEmployeeID = bl.BiometricCode
     WHERE ${dataWhere}
-    ORDER BY bl.LogDate DESC, bl.LogTime DESC, bl.BiometricLogID DESC
+    ORDER BY bl.LogDate DESC, bl.LogTime DESC
     OFFSET ${offset} ROWS FETCH NEXT ${size} ROWS ONLY
   `);
   return { items: dataResult.recordset, totalCount };
@@ -1330,7 +1148,6 @@ async function getRawBiometricLogs({
 
 async function countTodayRawLogs() {
   const pool = await connectDB();
-  await ensureBiometricIdentityReady(pool);
   const result = await pool.request().query(`
     SELECT COUNT(*) AS TodayCount
     FROM BiometricLog
@@ -1344,7 +1161,7 @@ async function getManualEmployeeById(employeeId) {
   const result = await pool.request()
     .input('employeeId', sql.Int, employeeId)
     .query(`
-      SELECT EmployeeID, FullName, Department, BioEmployeeID, BranchID
+      SELECT EmployeeID, FullName, Department, BioEmployeeID
       FROM Employees
       WHERE EmployeeID = @employeeId
     `);
@@ -1353,25 +1170,21 @@ async function getManualEmployeeById(employeeId) {
 
 async function getManualRecord(employeeId, date) {
   const pool = await connectDB();
-  const employee = await fetchEmployeeIdentity(pool, employeeId);
   const shift = await fetchShiftWindow(() => pool.request(), employeeId, date);
-  if (!employee) return { record: null, shift };
-  const codes = await attendanceCodes(pool, employee);
-  if (codes.length === 0) return { record: null, shift };
   const result = await pool.request()
+    .input('employeeId', sql.Int, employeeId)
     .input('date', sql.VarChar(10), String(date).slice(0, 10))
     .query(`
-      SELECT TOP 1
-        a.AttendanceID, ${employee.BioEmployeeID ?? 'NULL'} AS BiometricCode,
+      SELECT
+        a.AttendanceID, a.BiometricCode,
         FORMAT(a.LogDate, 'yyyy-MM-dd') AS LogDate,
         CONVERT(VARCHAR(5), a.TimeIn, 108) AS TimeIn,
         CONVERT(VARCHAR(5), a.TimeOut, 108) AS TimeOut,
         a.Status, a.TotalHours, a.LateMinutes, a.EarlyLeaveMinutes, a.PenaltyHours
       FROM Attendance a
-      WHERE a.BiometricCode IN (${inList(codes)})
+      JOIN Employees e ON a.BiometricCode = e.BioEmployeeID
+      WHERE e.EmployeeID = @employeeId
         AND CAST(a.LogDate AS DATE) = CAST(@date AS DATE)
-      ORDER BY CASE WHEN a.BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END,
-               a.AttendanceID DESC
     `);
   return { record: result.recordset[0] || null, shift };
 }
@@ -1382,15 +1195,14 @@ async function getManualDayRecords(date) {
     .input('date', sql.VarChar(10), String(date).slice(0, 10))
     .query(`
       SELECT
-        a.AttendanceID,
-        COALESCE(e.BioEmployeeID, a.BiometricCode) AS BiometricCode,
+        a.AttendanceID, a.BiometricCode,
         FORMAT(a.LogDate, 'yyyy-MM-dd') AS LogDate,
         CONVERT(VARCHAR(5), a.TimeIn, 108) AS TimeIn,
         CONVERT(VARCHAR(5), a.TimeOut, 108) AS TimeOut,
         a.Status, a.TotalHours, a.LateMinutes, a.EarlyLeaveMinutes, a.PenaltyHours,
-        e.EmployeeID, e.FullName AS EmployeeName, e.Department, e.Gender, e.BranchID
+        e.EmployeeID, e.FullName AS EmployeeName, e.Department, e.Gender
       FROM Attendance a
-      LEFT JOIN Employees e ON ${ATTENDANCE_EMPLOYEE_JOIN}
+      LEFT JOIN Employees e ON a.BiometricCode = e.BioEmployeeID
       WHERE CAST(a.LogDate AS DATE) = CAST(@date AS DATE)
       ORDER BY e.FullName
     `);
@@ -1413,11 +1225,9 @@ async function fetchAttendanceById(makeRequest, id) {
   return result.recordset[0] || null;
 }
 
-async function upsertManualAttendance({
-  employeeId = null, biometricCode = null, branchId = null, logDate,
-  timeIn = null, timeOut = null, status = null, editReason = null,
-  attendanceId = null,
-} = {}, username) {
+async function upsertManualAttendance({ biometricCode, logDate, timeIn = null, timeOut = null, status = null, editReason = null, attendanceId = null } = {}, username) {
+  const code = Number(biometricCode);
+  if (!code || code <= 0) throw manualError('كود البصمة مطلوب.', 400);
   const dateStr = String(logDate).slice(0, 10);
 
   const pool = await connectDB();
@@ -1425,10 +1235,15 @@ async function upsertManualAttendance({
   await tx.begin();
   const mk = () => tx.request();
   try {
-    // الموظف بمعرفه، أو بكوده داخل فرع، أو بكود وحيد في كل الفروع
-    const employee = await resolveEmployeeIdentity(pool, { employeeId, biometricCode, branchId });
-    const code = employee.BioEmployeeID;
-    const codes = await attendanceCodes(pool, employee);
+    const empResult = await mk()
+      .input('bioCode', sql.Int, code)
+      .query(`
+        SELECT EmployeeID, BioEmployeeID, FullName
+        FROM Employees
+        WHERE BioEmployeeID = @bioCode
+      `);
+    const employee = empResult.recordset[0];
+    if (!employee) throw manualError('الموظف المرتبط بكود البصمة غير موجود.', 400);
 
     const shift = await fetchShiftWindow(mk, employee.EmployeeID, dateStr);
     const computed = computeManualValues({
@@ -1441,6 +1256,7 @@ async function upsertManualAttendance({
       existing = await fetchAttendanceById(mk, Number(attendanceId));
     } else {
       const existingResult = await mk()
+        .input('biometricCode', sql.Int, code)
         .input('logDate', sql.VarChar(10), dateStr)
         .query(`
           SELECT
@@ -1450,10 +1266,8 @@ async function upsertManualAttendance({
             CONVERT(VARCHAR(8), TimeOut, 108) AS TimeOut,
             Status, TotalHours, LateMinutes, EarlyLeaveMinutes, PenaltyHours
           FROM Attendance
-          WHERE BiometricCode IN (${inList(codes)})
+          WHERE BiometricCode = @biometricCode
             AND CAST(LogDate AS DATE) = CAST(@logDate AS DATE)
-          ORDER BY CASE WHEN BiometricCode = ${internalCode(employee.EmployeeID)} THEN 0 ELSE 1 END,
-                   AttendanceID DESC
         `);
       existing = existingResult.recordset[0] || null;
     }
@@ -1467,7 +1281,6 @@ async function upsertManualAttendance({
       isNew = false;
       await mk()
         .input('id', sql.Int, attendanceIdOut)
-        .input('internalCode', sql.Int, internalCode(employee.EmployeeID))
         .input('timeIn', sql.VarChar(8), toTimeParam(computed.timeIn))
         .input('timeOut', sql.VarChar(8), toTimeParam(computed.timeOut))
         .input('status', sql.NVarChar(30), computed.status)
@@ -1477,8 +1290,7 @@ async function upsertManualAttendance({
         .input('penaltyHours', sql.Decimal(5, 2), computed.penaltyHours)
         .query(`
           UPDATE Attendance
-          SET BiometricCode = @internalCode,
-              TimeIn = CAST(@timeIn AS TIME),
+          SET TimeIn = CAST(@timeIn AS TIME),
               TimeOut = CAST(@timeOut AS TIME),
               Status = @status,
               TotalHours = @totalHours,
@@ -1495,7 +1307,7 @@ async function upsertManualAttendance({
       });
     } else {
       const insertResult = await mk()
-        .input('biometricCode', sql.Int, internalCode(employee.EmployeeID))
+        .input('biometricCode', sql.Int, code)
         .input('logDate', sql.VarChar(10), dateStr)
         .input('timeIn', sql.VarChar(8), toTimeParam(computed.timeIn))
         .input('timeOut', sql.VarChar(8), toTimeParam(computed.timeOut))
@@ -1522,8 +1334,6 @@ async function upsertManualAttendance({
     await tx.commit();
     const record = {
       AttendanceID: attendanceIdOut,
-      EmployeeID: employee.EmployeeID,
-      BranchID: employee.BranchID ?? null,
       BiometricCode: code,
       LogDate: dateStr,
       TimeIn: computed.timeIn,
@@ -1552,15 +1362,14 @@ async function updateManualAttendance(id, { timeIn = null, timeOut = null, statu
     if (!existing) throw manualError('سجل الحضور غير موجود.', 404);
 
     let shift = { StartTime: null, EndTime: null };
-    // صاحب الصف: من مفتاحه الداخلي، أو من كوده القديم إن كان وحيدًا.
-    // الملتبس يُعدَّل صفه نفسه بمعرفه دون نسبة لموظف مخمَّن.
-    let employee = null;
-    const ownerId = employeeIdFromInternalCode(existing.BiometricCode);
-    try {
-      employee = ownerId
-        ? await fetchEmployeeIdentity(pool, ownerId)
-        : await getEmployeeByBioCode(existing.BiometricCode);
-    } catch (_) { employee = null; }
+    const empResult = await mk()
+      .input('bioCode', sql.Int, existing.BiometricCode)
+      .query(`
+        SELECT EmployeeID, BioEmployeeID, FullName
+        FROM Employees
+        WHERE BioEmployeeID = @bioCode
+      `);
+    const employee = empResult.recordset[0];
     if (employee) {
       shift = await fetchShiftWindow(mk, employee.EmployeeID, existing.LogDate);
     }
@@ -1572,8 +1381,6 @@ async function updateManualAttendance(id, { timeIn = null, timeOut = null, statu
 
     await mk()
       .input('id', sql.Int, attendanceId)
-      .input('internalCode', sql.Int,
-        employee ? internalCode(employee.EmployeeID) : existing.BiometricCode)
       .input('timeIn', sql.VarChar(8), toTimeParam(computed.timeIn))
       .input('timeOut', sql.VarChar(8), toTimeParam(computed.timeOut))
       .input('status', sql.NVarChar(30), computed.status)
@@ -1583,8 +1390,7 @@ async function updateManualAttendance(id, { timeIn = null, timeOut = null, statu
       .input('penaltyHours', sql.Decimal(5, 2), computed.penaltyHours)
       .query(`
         UPDATE Attendance
-        SET BiometricCode = @internalCode,
-            TimeIn = CAST(@timeIn AS TIME),
+        SET TimeIn = CAST(@timeIn AS TIME),
             TimeOut = CAST(@timeOut AS TIME),
             Status = @status,
             TotalHours = @totalHours,
@@ -1600,9 +1406,7 @@ async function updateManualAttendance(id, { timeIn = null, timeOut = null, statu
     await tx.commit();
     return {
       AttendanceID: attendanceId,
-      EmployeeID: employee?.EmployeeID ?? null,
-      BranchID: employee?.BranchID ?? null,
-      BiometricCode: employee?.BioEmployeeID ?? existing.BiometricCode,
+      BiometricCode: existing.BiometricCode,
       LogDate: existing.LogDate,
       TimeIn: computed.timeIn,
       TimeOut: computed.timeOut,
@@ -1646,8 +1450,6 @@ module.exports = {
   checkIn,
   checkOut,
   getBioCodeByUserId,
-  getEmployeeIdentityByUserId,
-  resolveEmployeeIdentity,
   getAttendanceByEmployee,
   getAttendanceByDate,
   getMonthlyAttendanceSummary,

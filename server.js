@@ -9,7 +9,6 @@ const { startNotificationScheduler } = require('./modules/notifications/notifica
 const { startRecoveryScheduler } = require('./modules/recovery/recovery.scheduler');
 const { startJobOrderSampleScheduler } = require('./modules/job-order/job-order.scheduler');
 const { startMaintenanceScheduler } = require('./modules/maintenance/maintenance.scheduler');
-const { ensureBiometricIdentityReady } = require('./modules/attendance/biometric-identity');
 
 // تحديد البورت
 const PORT = process.env.PORT || 8080;
@@ -18,16 +17,7 @@ const PORT = process.env.PORT || 8080;
 async function startServer() {
   try {
     // الاتصال بقاعدة البيانات أولاً
-    const pool = await connectDB();
-
-    // هوية البصمة (الفرع + الكود): تجهيز الأعمدة وتعبئة آمنة
-    // للصفوف القديمة غير الملتبسة فقط. فشلها لا يوقف الخادم؛
-    // أول استخدام للبصمة يعيد المحاولة.
-    try {
-      await ensureBiometricIdentityReady(pool);
-    } catch (err) {
-      console.error('biometric identity ready:', err.message);
-    }
+    await connectDB();
 
     // تشغيل نظام الإشعارات المجدولة
     startNotificationScheduler();

@@ -1,43 +1,5 @@
 const { sql, connectDB } = require('../../core/database');
 const { normSql, likePattern } = require('../../shared/arabic-search');
-const { relinkBranchCode } = require('../attendance/biometric-identity');
-
-// ربط كود بصمة بموظف: الهوية هي الفرع + الكود، فيلزم فرع معلوم،
-// ولا يجوز أن يحمل موظفان في الفرع نفسه الكود نفسه. التكرار في
-// فرع آخر مسموح ولا يخلط البصمات.
-async function assertBiometricLink(pool, { employeeId = null, bioEmployeeId, branchId }) {
-  if (bioEmployeeId == null || bioEmployeeId === '') return;
-  if (branchId == null || branchId === '') {
-    const err = new Error('اختر فرع الموظف أولًا لربط كود البصمة به.');
-    err.statusCode = 400;
-    throw err;
-  }
-  const dupRes = await pool.request()
-    .input('bioEmployeeId', sql.Int, Number(bioEmployeeId))
-    .input('branchId', sql.Int, Number(branchId))
-    .input('employeeId', sql.Int, employeeId ? Number(employeeId) : null)
-    .query(`
-      SELECT TOP 1 EmployeeID, FullName FROM Employees
-      WHERE BioEmployeeID = @bioEmployeeId AND BranchID = @branchId
-        AND (@employeeId IS NULL OR EmployeeID <> @employeeId)
-    `);
-  if (dupRes.recordset.length > 0) {
-    const err = new Error('كود البصمة مستخدم لموظف آخر في الفرع نفسه.');
-    err.statusCode = 409;
-    throw err;
-  }
-}
-
-// بعد الربط: البصمات غير المرتبطة في الفرع نفسه تلتحق بصاحبها إن
-// صار الكود وحيدًا فيه. فشلها لا يُسقط حفظ الموظف نفسه.
-async function relinkAfterSave(pool, bioEmployeeId, branchId) {
-  if (!bioEmployeeId || !branchId) return;
-  try {
-    await relinkBranchCode(pool, branchId, bioEmployeeId);
-  } catch (err) {
-    console.error('biometric relink after employee save:', err.message);
-  }
-}
 
 // جلب كل الموظفين (مع البحث والفلترة)
 // المدير المباشر (DirectManagerID — عمود جديد بملف penalties-schema.sql)
@@ -51,7 +13,7 @@ async function getAllEmployees(filters = {}) {
       e.EmployeeID, e.FullName, e.JobTitle, e.Department, e.NationalID,
       e.Gender, e.BirthDate, e.qualification, e.Address, e.MobilePhone,
       e.MobilePhone2, e.EmailAddress, e.HireDate, e.EndDate,
-      e.BioEmployeeID, e.BranchID, e.IsPermanentlyExempt, e.CurrentSalaryBase, e.Status, e.Notes,
+      e.BioEmployeeID, e.IsPermanentlyExempt, e.CurrentSalaryBase, e.Status, e.Notes,
       e.CreatedBy, e.CreatedAt,
       e.DirectManagerID AS directManagerId, m.FullName AS directManagerName
     FROM Employees e
@@ -86,7 +48,7 @@ async function getActiveEmployees() {
   const pool = await connectDB();
   const result = await pool.request()
     .query(`
-      SELECT EmployeeID, FullName, JobTitle, Department, MobilePhone, BioEmployeeID, BranchID
+      SELECT EmployeeID, FullName, JobTitle, Department, MobilePhone, BioEmployeeID
       FROM Employees 
       WHERE Status = N'نشط'
       ORDER BY FullName
@@ -138,9 +100,6 @@ async function getEmployeeLookups() {
 // إضافة موظف جديد
 async function createEmployee(data) {
   const pool = await connectDB();
-  await assertBiometricLink(pool, {
-    bioEmployeeId: data.bioEmployeeId, branchId: data.branchId,
-  });
   const result = await pool.request()
     .input('fullName', sql.NVarChar(150), data.fullName)
     .input('jobTitle', sql.NVarChar(100), data.jobTitle || null)
@@ -184,9 +143,7 @@ async function createEmployee(data) {
         @branchId, @yearQualification, @directManagerId
       )
     `);
-  const employeeId = result.recordset[0].EmployeeID;
-  await relinkAfterSave(pool, data.bioEmployeeId, data.branchId);
-  return employeeId;
+  return result.recordset[0].EmployeeID;
 }
 
 // تعديل موظف — داخل معاملة واحدة مع سجل تاريخ المرتب عند تغيّره
@@ -201,17 +158,6 @@ async function updateEmployee(id, data, salaryChange = null) {
   // المدير المباشر بنفس قاعدة الحضور: غياب المفتاح = اترك القائم،
   // وحضوره بقيمة فارغة = مسح صريح للمدير.
   const managerSet = data.directManagerId !== undefined ? ', DirectManagerID = @directManagerId' : '';
-  // الفرع الفعلي بعد الحفظ: المرسل إن حضر، وإلا القائم
-  let effectiveBranchId = data.branchId;
-  if (data.branchId === undefined) {
-    const currentRes = await pool.request()
-      .input('id', sql.Int, id)
-      .query(`SELECT BranchID FROM Employees WHERE EmployeeID = @id`);
-    effectiveBranchId = currentRes.recordset[0]?.BranchID ?? null;
-  }
-  await assertBiometricLink(pool, {
-    employeeId: id, bioEmployeeId: data.bioEmployeeId, branchId: effectiveBranchId,
-  });
   const tx = new sql.Transaction(pool);
   await tx.begin();
   try {
@@ -265,12 +211,11 @@ async function updateEmployee(id, data, salaryChange = null) {
     }
 
     await tx.commit();
+    return true;
   } catch (err) {
     await tx.rollback();
     throw err;
   }
-  await relinkAfterSave(pool, data.bioEmployeeId, effectiveBranchId);
-  return true;
 }
 
 // تغيير حالة الموظف

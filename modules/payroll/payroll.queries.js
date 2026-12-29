@@ -454,37 +454,26 @@ async function getAttendance(pool, employeeId, month) {
   const shift = await getEmployeeShift(pool, employeeId, start);
   const workDays = await getWorkingDays(pool, employeeId, month);
 
-  // حضور الموظف بمفتاحه الداخلي، والصف القديم بالكود العادي فقط
-  // إن كان كود الجهاز لموظف واحد في كل الفروع (الكود يتكرر بين
-  // الفروع، فلا يُحسب حضور موظف آخر له الكود نفسه).
-  const empRes = await pool.request()
-    .input('employeeId', sql.Int, employeeId)
-    .query(`SELECT BioEmployeeID FROM Employees WHERE EmployeeID = @employeeId`);
-  const bioCode = empRes.recordset[0]?.BioEmployeeID ?? shift?.BiometricCode ?? null;
+  let bioCode = shift?.BiometricCode ?? null;
+  if (bioCode == null) {
+    const empRes = await pool.request()
+      .input('employeeId', sql.Int, employeeId)
+      .query(`SELECT BioEmployeeID FROM Employees WHERE EmployeeID = @employeeId`);
+    bioCode = empRes.recordset[0]?.BioEmployeeID ?? null;
+  }
+  if (bioCode == null) {
+    return { workDays, presentDays: 0, lateMinutes: 0, isManual: false };
+  }
 
   const attRes = await pool.request()
-    .input('employeeId', sql.Int, employeeId)
     .input('bioCode', sql.Int, bioCode)
     .input('start', sql.Date, start)
     .input('next', sql.Date, next)
     .query(`
-      SELECT LogDate, LateMinutes, BiometricCode FROM Attendance
-      WHERE (BiometricCode = 10000000 + @employeeId
-             OR (@bioCode IS NOT NULL AND BiometricCode = @bioCode
-                 AND (SELECT COUNT(*) FROM Employees dup
-                      WHERE dup.BioEmployeeID = @bioCode) = 1))
-        AND LogDate >= @start AND LogDate < @next
+      SELECT LogDate, LateMinutes FROM Attendance
+      WHERE BiometricCode = @bioCode AND LogDate >= @start AND LogDate < @next
         AND TimeIn IS NOT NULL
-      ORDER BY LogDate,
-               CASE WHEN BiometricCode = 10000000 + @employeeId THEN 0 ELSE 1 END
     `);
-  const byDay = new Map();
-  for (const row of attRes.recordset) {
-    const d = row.LogDate instanceof Date ? row.LogDate : new Date(row.LogDate);
-    const key = `${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}`;
-    if (!byDay.has(key)) byDay.set(key, row);
-  }
-  attRes.recordset = [...byDay.values()];
   const offDays = shiftOffDays(shift);
   const valid = offDays.length === 0
     ? attRes.recordset
